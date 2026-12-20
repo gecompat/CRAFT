@@ -23,6 +23,8 @@ python -m pip check
 
 Use the [application settings](PILOT.md#run-the-exercise) for an **existing synthetic catalog**, its matching live authority and its model. Supply the original files directory as `CRAFT_SOURCE` and a current operator-issued session as `CRAFT_TOKEN`. Do not reuse the short-lived data removed by the guided check. Prepare the optional store through the Knowledgebase operator API. The source of a case must match its catalog label and the revision returned by `Catalog.ingest`. Give the reader an explicit knowledge grant in the target context and review the exact statement before approving it.
 
+Before taking a checkpoint, bind the knowledge store once to the **independently verified** issuer ID of the intended CRAFT authority. Use `from craft_app.knowledge import bind_authority` and call `bind_authority(knowledge_store, expected_issuer)` in trusted setup. Verify the ID against the original authority record. Do not select it automatically from whichever connection happens to be configured at startup. A missing or mismatched issuer blocks knowledge access, even if the new authority has the same user names. Preserve this binding during recovery.
+
 Supply these additional settings through the trusted launcher. They never come from the browser or a tool call.
 
 | Setting | Meaning |

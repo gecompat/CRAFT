@@ -13,7 +13,7 @@ from uuid import uuid4
 from craft_app import mcp
 from craft_app.__main__ import knowledge_service
 from craft_app.clients_check import _portal, _post
-from craft_app.knowledge import KnowledgeService
+from craft_app.knowledge import KnowledgeService, bind_authority
 from craft_app.service import Catalog, Rights, digest
 from craft_app.store import Store
 
@@ -64,7 +64,9 @@ class KnowledgeTests(unittest.TestCase):
         item = dict(file=self.source.name, revision=digest(b"synthetic"), online=True)
         self.catalog.db.commit(0, {"items": {"case": item}})
         self.generation = 1
-        self.store = SimpleNamespace(generation=lambda: self.generation, revision=item["revision"])
+        self.binding = {"craft_issuer": self.rights.store.load()[1]["issuer"]}
+        self.store = SimpleNamespace(generation=lambda: self.generation, revision=item["revision"],
+                                     read=lambda: self.binding.copy())
         with patch.dict(sys.modules, {"craft_knowledge.core": SimpleNamespace(Knowledge=Module)}):
             self.service = KnowledgeService(self.catalog, self.store, "maintenance", "south")
 
@@ -82,6 +84,21 @@ class KnowledgeTests(unittest.TestCase):
         self.source.write_bytes(b"correction")
         self.assertRaises(PermissionError, self.call, key="lesson")
         self.assertRaises(PermissionError, self.call, key="note")
+
+    def test_different_authority_with_identical_names_is_denied(self):
+        other = Rights(Store())
+        other.change("reader", ["case"])
+        token = other.issue("reader")
+        self.catalog.rights = other
+        self.assertRaises(PermissionError, self.call, "knowledge_open", token, key="lesson")
+        with patch.dict(sys.modules, {"craft_knowledge.core": SimpleNamespace(Knowledge=Module)}):
+            self.assertRaises(PermissionError, KnowledgeService, self.catalog, self.store, "a", "b")
+            self.binding.clear()
+            self.assertRaises(PermissionError, KnowledgeService, self.catalog, self.store, "a", "b")
+        self.store.update = lambda fn: fn(self.binding)
+        self.assertRaises(ValueError, bind_authority, self.store, "")
+        bind_authority(self.store, other.store.load()[1]["issuer"])
+        self.assertRaises(PermissionError, bind_authority, self.store, self.rights.store.load()[1]["issuer"])
 
     def test_retirement_precedes_catalog_removal(self):
         self.assertEqual(self.call(key="lesson")["key"], "lesson")

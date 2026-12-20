@@ -1,6 +1,21 @@
 """Optional, read-only client access to a single operator-selected context."""
 
+import re
+
 from .service import digest, source
+
+
+def bind_authority(store, expected_issuer):
+    """Trusted setup only. Use an independently verified authority ID."""
+    if not isinstance(expected_issuer, str) or not re.fullmatch("[0-9a-f]{32}", expected_issuer):
+        raise ValueError("Invalid issuer")
+
+    def bind(state):
+        if "craft_issuer" in state:
+            raise PermissionError("Already bound")
+        state["craft_issuer"] = expected_issuer
+
+    store.update(bind)
 
 
 class KnowledgeService:
@@ -13,6 +28,9 @@ class KnowledgeService:
             raise ValueError("An explicit domain and customer are required")
         self.catalog = catalog
         self.store = store
+        self._issuer = store.read().get("craft_issuer")
+        if not self._issuer or self._issuer != catalog.rights.store.load()[1].get("issuer"):
+            raise PermissionError("Unconfirmed authority")
         self.domain = domain
         self.customer = customer
         self._module = Knowledge
@@ -43,6 +61,8 @@ class KnowledgeService:
         retired = set(authority["retired"])
         version, metadata = self.catalog.db.load()
         generation = self.store.generation()
+        if self._issuer != session[2] or self.store.read().get("craft_issuer") != self._issuer:
+            raise PermissionError
         checked = set()
 
         def current(label, revision):
