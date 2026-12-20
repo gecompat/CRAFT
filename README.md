@@ -27,4 +27,4 @@ cd ..
 
 A successful run ends with `OK`. To search the generated PDFs with a real model, follow [Run the PDF pilot](docs/PILOT.md). For library code, see [CRAFT Shared](https://github.com/gecompat/CRAFT_Shared).
 
-[How search and recovery work](docs/RECOVERY.md) · [Contributor instructions](AGENTS.md) · [Apache 2.0 license](LICENSE)
+[How search and recovery work](docs/RECOVERY.md) · [Contribute](CONTRIBUTING.md) · [Report a security concern](SECURITY.md) · [Apache 2.0 license](LICENSE)
