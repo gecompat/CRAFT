@@ -3,6 +3,7 @@
 import json
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 
 from .mcp import invoke, tools_for
 
@@ -285,7 +286,27 @@ class _Handler(BaseHTTPRequestHandler):
     def send_error(self, code, message=None, explain=None):
         self._reply(code, {"error": "Request unavailable."})
 
-    def _reply(self, code, data, nonce=None):
+    def _reply(self, code, data, nonce=None, *, checks=()):
+        if not checks:
+            return self._write_reply(code, data, nonce)
+        # Stage headers and body on this handler only. No status, content
+        # length or protected payload reaches the socket before authorization.
+        output = self.wfile
+        with BytesIO() as pending:
+            try:
+                self.wfile = pending
+                self._write_reply(code, data, nonce)
+                response = pending.getvalue()
+            finally:
+                self.wfile = output
+        try:
+            for verify in checks:
+                verify()
+        except Exception:
+            return self.send_error(403)
+        output.write(response)
+
+    def _write_reply(self, code, data, nonce):
         if nonce:
             body = data.encode("utf-8")
             mime = "text/html"
@@ -346,14 +367,16 @@ class _Handler(BaseHTTPRequestHandler):
             return self.send_error(400)
         try:
             args = json.loads(raw.decode("utf-8"))
-            result = invoke(self.server.service, self.server.token, self.path[1:], args)
+            checks = []
+            result = invoke(self.server.service, self.server.token, self.path[1:], args,
+                            checks=checks)
         except (ValueError, RecursionError):
             return self.send_error(400)
         except PermissionError:
             return self.send_error(403)
         except Exception:
             return self.send_error(500)
-        self._reply(200, result)
+        self._reply(200, result, checks=checks)
 
 
 def serve(service, token, port=0):

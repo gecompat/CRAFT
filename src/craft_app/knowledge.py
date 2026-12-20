@@ -1,6 +1,9 @@
 """Optional, read-only client access to a single operator-selected context."""
 
+import math
 import re
+import time
+from inspect import signature
 
 from .service import digest, source
 
@@ -21,7 +24,7 @@ def bind_authority(store, expected_issuer):
 class KnowledgeService:
     """Keep PDF search independent of the module and its availability."""
 
-    def __init__(self, catalog, store, domain, customer):
+    def __init__(self, catalog, store, domain, customer, *, clock=None):
         from craft_knowledge.core import Knowledge
 
         if not all(isinstance(s, str) and s.strip() for s in (domain, customer)):
@@ -33,6 +36,7 @@ class KnowledgeService:
             raise PermissionError("Unconfirmed authority")
         self.domain = domain
         self.customer = customer
+        self._clock = clock if clock is not None else lambda: time.time()
         self._module = Knowledge
 
     def search(self, token, query, mode="hybrid"):
@@ -41,10 +45,14 @@ class KnowledgeService:
     def open(self, token, anchor):
         return self.catalog.open(token, anchor)
 
-    def knowledge_request(self, token, name, value):
+    def knowledge_request(self, token, name, value, *, before_send=None):
         """Return only public fields. Never expose source identifiers or diagnostics."""
         try:
-            return self._retrieve(token, name, value)
+            result, verify = self._retrieve(token, name, value)
+            if before_send is not None:
+                before_send(verify)
+            verify()
+            return result
         except Exception:
             # Missing records, denied access and unavailable knowledge all look alike.
             raise PermissionError("Unavailable.") from None
@@ -83,7 +91,20 @@ class KnowledgeService:
             return ((reader, domain, customer) == context and label in scope
                     and current(label, revision))
 
-        kb = self._module(self.store, guard=guard, current=current)
+        # A legacy module accepting arbitrary keywords might silently ignore
+        # the callback. Require the explicit contract even for unbounded data.
+        if "on_expiry" not in signature(self._module).parameters:
+            raise PermissionError
+        deadline = None
+
+        def on_expiry(value):
+            nonlocal deadline
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise PermissionError
+            deadline = value if deadline is None else min(deadline, value)
+
+        kb = self._module(self.store, guard=guard, current=current,
+                          clock=self._clock, on_expiry=on_expiry)
         if name == "knowledge_search":
             result = {"hits": [_public(item, "key", "text")
                                for item in kb.search(*context, value)]}
@@ -98,13 +119,23 @@ class KnowledgeService:
         else:
             raise PermissionError
 
+        def verify():
+            # This closure belongs to one result. A transport repeats it only
+            # after assembling its output, with the time check last.
+            if (context != (actor, self.domain, self.customer)
+                    or not all(current(*pair) for pair in checked)
+                    or version != self.catalog.db.load()[0]
+                    or self.store.read().get("craft_issuer") != session[2]
+                    or session != self.catalog.rights.session(token)
+                    or generation != self.store.generation()):
+                raise PermissionError
+            if deadline is not None:
+                now = self._clock()
+                if type(now) not in (int, float) or not math.isfinite(now) or now >= deadline:
+                    raise PermissionError
+
         self.catalog.checkpoint("before_output")
-        if (not all(current(*pair) for pair in checked)
-                or version != self.catalog.db.load()[0]
-                or generation != self.store.generation()
-                or session != self.catalog.rights.session(token)):
-            raise PermissionError
-        return result
+        return result, verify
 
 
 def _public(item, *fields):

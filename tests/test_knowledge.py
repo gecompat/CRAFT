@@ -5,12 +5,15 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import closing
+from http.client import HTTPConnection
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from craft_app import mcp
+from craft_app import mcp, portal
 from craft_app.__main__ import knowledge_service
 from craft_app.clients_check import _portal, _post
 from craft_app.knowledge import KnowledgeService, bind_authority
@@ -21,10 +24,11 @@ from craft_app.store import Store
 class Module:
     """Deliberately include private metadata to exercise output projection."""
 
-    def __init__(self, store, guard, current):
+    def __init__(self, store, guard, current, *, clock, on_expiry):
         self.store = store
         self.guard = guard
         self.current = current
+        self.on_expiry = on_expiry
 
     def open(self, actor, domain, customer, key):
         if (actor, domain, customer) != ("reader", "maintenance", "south"):
@@ -35,6 +39,8 @@ class Module:
             allowed = key == "lesson" and self.current("case", self.store.revision)
         if not allowed:
             raise KeyError("private source")
+        for deadline in self.store.deadlines:
+            self.on_expiry(deadline)
         return dict(key=key, text="Check the valve.", source="private source")
 
     def search(self, *args):
@@ -51,6 +57,31 @@ class Module:
         return self.open(*args[:-1], "lesson")
 
 
+_READS = [
+    ("knowledge_search", {"query": "valve"}, "hits"),
+    ("knowledge_open", {"key": "lesson"}, "text"),
+    ("knowledge_skills", {}, "skills"),
+    ("knowledge_skill", {"key": "skill"}, "claim"),
+    ("knowledge_run", {"key": "skill"}, "text"),
+]
+
+
+def _rpc(method, **params):
+    return json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params)).encode()
+
+
+_START = [_rpc("initialize", protocolVersion=mcp.PROTOCOL),
+          b'{"jsonrpc":"2.0","method":"notifications/initialized"}']
+
+
+def _during_encoding(action):
+    def dumps(value, **options):
+        body = json.dumps(value, **options)
+        action(value)
+        return body
+    return SimpleNamespace(loads=json.loads, dumps=dumps)
+
+
 class KnowledgeTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix=f"craft-client-{uuid4().hex}-")
@@ -64,11 +95,14 @@ class KnowledgeTests(unittest.TestCase):
         item = dict(file=self.source.name, revision=digest(b"synthetic"), online=True)
         self.catalog.db.commit(0, {"items": {"case": item}})
         self.generation = 1
+        self.now = 10
         self.binding = {"craft_issuer": self.rights.store.load()[1]["issuer"]}
         self.store = SimpleNamespace(generation=lambda: self.generation, revision=item["revision"],
+                                     deadlines=(),
                                      read=lambda: self.binding.copy())
         with patch.dict(sys.modules, {"craft_knowledge.core": SimpleNamespace(Knowledge=Module)}):
-            self.service = KnowledgeService(self.catalog, self.store, "maintenance", "south")
+            self.service = KnowledgeService(self.catalog, self.store, "maintenance", "south",
+                                            clock=lambda: self.now)
 
     def call(self, name="knowledge_open", token=None, **args):
         return mcp.invoke(self.service, token or self.token, name, args)
@@ -132,6 +166,153 @@ class KnowledgeTests(unittest.TestCase):
         self.catalog.checkpoint = lambda step: self.source.unlink()
         self.assertRaises(PermissionError, self.call, "knowledge_search", query="valve")
 
+    def test_expiry_at_output_includes_equality_and_earliest_deadline(self):
+        for name, args, _ in _READS:
+            for deadlines in [(11, 12.5), (12.5, 11)]:
+                with self.subTest(name=name, deadlines=deadlines):
+                    self.store.deadlines = deadlines
+                    self.now = 10
+                    self.catalog.checkpoint = lambda step: None
+                    self.assertTrue(self.call(name, **args))
+                    self.catalog.checkpoint = lambda step: setattr(self, "now", 11)
+                    self.assertRaises(PermissionError, self.call, name, **args)
+
+    def test_invalid_deadlines_and_missing_callback_support(self):
+        for invalid in [True, float("nan"), float("inf"), "11", None]:
+            self.store.deadlines = (invalid,)
+            self.assertRaises(PermissionError, self.call, key="lesson")
+        self.store.deadlines = ()
+        self.service._module = lambda store, **kw: Module(
+            store, kw["guard"], kw["current"], clock=kw["clock"], on_expiry=lambda _: None)
+        self.assertRaises(PermissionError, self.call, key="lesson")
+
+    def test_interleaved_outputs_do_not_share_deadlines(self):
+        first, second = [], []
+        self.store.deadlines = (11,)
+        self.service.knowledge_request(self.token, "knowledge_open", "lesson", before_send=first.append)
+        self.store.deadlines = ()
+        self.service.knowledge_request(self.token, "knowledge_open", "lesson", before_send=second.append)
+        self.now = 11
+        self.assertRaises(PermissionError, first[0])
+        second[0]()
+
+    def test_portal_serialization_never_sends_expired_success_headers(self):
+        self.store.deadlines = (11,)
+        serializer = _during_encoding(lambda value: setattr(self, "now", 11))
+        with _portal(self.service, self.token) as port, patch.object(portal, "json", serializer):
+            for name, args, _ in _READS:
+                self.now = 10
+                with self.subTest(name=name), closing(HTTPConnection("127.0.0.1", port, timeout=5)) as http:
+                    http.request("POST", "/" + name, json.dumps(args), {
+                        "Content-Type": "application/json",
+                        "Origin": f"http://127.0.0.1:{port}",
+                        "Authorization": "Bearer " + self.token,
+                    })
+                    with http.getresponse() as reply:
+                        body = reply.read()
+                        self.assertEqual(reply.status, 403)
+                        self.assertEqual(int(reply.getheader("Content-Length")), len(body))
+                        self.assertEqual(json.loads(body), {"error": "Request unavailable."})
+
+    def test_mcp_serialization_drops_structured_and_text_output(self):
+        self.store.deadlines = (11,)
+        session = mcp._Session(self.service, self.token)
+        for raw in _START:
+            session.respond(raw)
+        serializer = _during_encoding(lambda value: setattr(self, "now", 11))
+        with patch.object(mcp, "json", serializer):
+            for name, args, _ in _READS:
+                self.now = 10
+                reply = session.respond(_rpc("tools/call", name=name, arguments=args))
+                self.assertEqual(reply, mcp._unavailable(1))
+
+    def test_portal_revocation_while_preparing_headers(self):
+        finish = portal._Handler.end_headers
+        changes = []
+
+        def revoke(handler):
+            finish(handler)
+            if not changes:
+                changes.append(self.rights.change("reader", []))
+
+        with _portal(self.service, self.token) as port, patch.object(portal._Handler, "end_headers", revoke):
+            with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as http:
+                http.request("POST", "/knowledge_open", json.dumps({"key": "note"}), {
+                    "Content-Type": "application/json",
+                    "Origin": f"http://127.0.0.1:{port}",
+                    "Authorization": "Bearer " + self.token,
+                })
+                with http.getresponse() as reply:
+                    self.assertEqual(reply.status, 403)
+                    self.assertEqual(json.load(reply), {"error": "Request unavailable."})
+        self.assertEqual(len(changes), 1)
+
+    def test_stdio_expiry_during_outer_encoding(self):
+        self.store.deadlines = (11,)
+        for name, args, _ in _READS:
+            self.now = 10
+
+            def expire(envelope):
+                if "structuredContent" in envelope.get("result", {}):
+                    self.now = 11
+
+            stream = BytesIO(b"\n".join([*_START, _rpc("tools/call", name=name, arguments=args)]))
+            output = BytesIO()
+            stdio = SimpleNamespace(stdin=SimpleNamespace(buffer=stream), stdout=SimpleNamespace(buffer=output))
+            with patch.object(mcp, "sys", stdio), patch.object(mcp, "json", _during_encoding(expire)):
+                mcp.run(self.service, self.token)
+            replies = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertEqual(len(replies), 2)
+            self.assertEqual(replies[-1], mcp._unavailable(1))
+
+    def _deny_after_encoding(self, action):
+        session = mcp._Session(self.service, self.token)
+        for raw in _START:
+            session.respond(raw)
+        raw = _rpc("tools/call", name="knowledge_open", arguments={"key": "lesson"})
+        self.assertIn("structuredContent", session.respond(raw)["result"])
+        with patch.object(mcp, "json", _during_encoding(lambda _: action())):
+            self.assertEqual(session.respond(raw), mcp._unavailable(1))
+
+    def test_knowledge_change_during_encoding(self):
+        self._deny_after_encoding(lambda: setattr(self, "generation", 2))
+
+    def test_withdrawal_during_final_session_check(self):
+        session = self.rights.session
+
+        def withdraw(token):
+            result = session(token)
+            self.generation += 1
+            return result
+
+        self._deny_after_encoding(lambda: setattr(self.rights, "session", withdraw))
+        self.assertEqual(self.generation, 2)
+
+    def test_authority_binding_loss_during_encoding(self):
+        self._deny_after_encoding(self.binding.clear)
+
+    def test_rights_change_during_encoding(self):
+        self._deny_after_encoding(lambda: self.rights.change("reader", []))
+
+    def test_retirement_during_encoding(self):
+        self._deny_after_encoding(lambda: self.rights.retire("case"))
+
+    def test_source_disappears_during_encoding(self):
+        self._deny_after_encoding(self.source.unlink)
+
+    def test_session_loss_during_encoding(self):
+        def drop_session():
+            version, state = self.rights.store.load()
+            state["sessions"].clear()
+            self.rights.store.commit(version, state)
+        self._deny_after_encoding(drop_session)
+
+    def test_catalog_change_during_encoding(self):
+        def change_catalog():
+            version, data = self.catalog.db.load()
+            self.catalog.db.commit(version, data)
+        self._deny_after_encoding(change_catalog)
+
     def test_module_failure_does_not_break_pdf_search(self):
         self.store.generation = lambda: 1 / 0
         self.assertRaises(PermissionError, self.call, key="lesson")
@@ -178,13 +359,7 @@ class KnowledgeTests(unittest.TestCase):
         names = [tool["name"] for tool in request("tools/list")["result"]["tools"]]
         self.assertEqual(names, ["search", "open", *mcp.KNOWLEDGE])
         with _portal(self.service, self.token) as port:
-            for name, args, expected in [
-                ("knowledge_search", {"query": "valve"}, "hits"),
-                ("knowledge_open", {"key": "lesson"}, "text"),
-                ("knowledge_skills", {}, "skills"),
-                ("knowledge_skill", {"key": "skill"}, "claim"),
-                ("knowledge_run", {"key": "skill"}, "text"),
-            ]:
+            for name, args, expected in _READS:
                 body = _post(port, self.token, "/" + name, args)
                 reply = request("tools/call", name=name, arguments=args)["result"]
                 self.assertEqual(body, reply["structuredContent"])

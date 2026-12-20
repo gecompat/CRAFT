@@ -64,4 +64,8 @@ Both interfaces use the same operations. The HTTP path is a slash followed by th
 
 Use the key from a permitted search or skill list. A key grants no access. The service derives the actor from the live session, checks scope and source revision and rejects changes detected before output. A separately approved statement can survive loss of access to the underlying case. A changed, missing or retired original blocks the statement. A withdrawn release cannot be retrieved by reusing an old key.
 
+All five operations require a module with the explicit `on_expiry` callback. If the module lacks it, knowledge requests fail closed. Search and skill lists omit entries already expired at selection. The earliest finite deadline among the selected entries' sources and releases applies to the whole response. If that deadline arrives before handoff, the portal sends a generic 403 and MCP reports an unavailable result.
+
+The portal buffers the status, headers and body together. Standard output uses a complete JSON-RPC line. CRAFT checks the catalog, source files, rights, live session, knowledge generation and deadline again after preparing the response. These checks span independent stores and cannot provide an atomic snapshot or recall bytes already handed to the transport.
+
 The client has no tools for granting permissions, publishing, recording interactions or calling external services. Skills return live statements and cannot execute arbitrary code. Reload after changes. Revocation blocks subsequent authorized reads but cannot recall text already delivered. Close the session and dispose of its isolated test resources when finished.

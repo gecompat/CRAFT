@@ -58,7 +58,7 @@ class InvalidArguments(ValueError):
     """The request did not match a public tool schema."""
 
 
-def invoke(service, token, name, args):
+def invoke(service, token, name, args, *, checks=None):
     """Both transports accept only evidence arguments, never a delegated identity."""
     if not isinstance(args, dict) or not isinstance(name, str):
         raise InvalidArguments
@@ -74,7 +74,15 @@ def invoke(service, token, name, args):
                 value.encode("utf-8")
             except UnicodeError:
                 raise InvalidArguments from None
-        return service.knowledge_request(token, name, args.get(field))
+        if checks is None:
+            return service.knowledge_request(token, name, args.get(field))
+        try:
+            result = service.knowledge_request(token, name, args.get(field), before_send=checks.append)
+            if len(checks) != 1 or not callable(checks[0]):
+                raise PermissionError
+            return result
+        except Exception:
+            raise PermissionError from None
     if name not in ("search", "open"):
         raise InvalidArguments
     key = "query" if name == "search" else "anchor"
@@ -98,11 +106,11 @@ def invoke(service, token, name, args):
         raise PermissionError from None
 
 
-def _call(service, token, params):
+def _call(service, token, params, checks):
     name = params.get("name")
     if params.keys() - {"name", "arguments", "_meta"}:
         raise InvalidArguments
-    result = dict(invoke(service, token, name, params.get("arguments", {})))
+    result = dict(invoke(service, token, name, params.get("arguments", {}), checks=checks))
     image = result.pop("image") if name == "open" else None
     content = [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]
     if image is not None:
@@ -114,13 +122,36 @@ def _error(code, message, request_id=None):
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
+def _unavailable(request_id):
+    return {"jsonrpc": "2.0", "id": request_id, "result": {
+        "isError": True, "content": [{"type": "text", "text": "Unavailable."}]}}
+
+
+def _wire(reply):
+    return json.dumps(reply, allow_nan=False).encode("utf-8") + b"\n"
+
+
 class _Session:
     def __init__(self, service, token):
         self.service = service
         self.token = token
         self.state = "new"
 
-    def respond(self, raw):
+    def respond(self, raw, *, encode=False):
+        checks = []
+        reply = self._dispatch(raw, checks)
+        if reply is None:
+            return None
+        output = _wire(reply) if encode else reply
+        try:
+            for verify in checks:
+                verify()
+        except Exception:
+            denied = _unavailable(reply["id"])
+            return _wire(denied) if encode else denied
+        return output
+
+    def _dispatch(self, raw, checks):
         try:
             request = json.loads(raw.decode("utf-8"))
         except (ValueError, RecursionError):
@@ -157,11 +188,11 @@ class _Session:
             result = {"tools": tools_for(self.service)}
         elif method == "tools/call":
             try:
-                result = _call(self.service, self.token, params)
+                result = _call(self.service, self.token, params, checks)
             except InvalidArguments:
                 return _error(-32602, "Invalid params", request_id)
             except PermissionError:
-                result = {"isError": True, "content": [{"type": "text", "text": "Unavailable."}]}
+                return _unavailable(request_id)
             except Exception:
                 return _error(-32603, "Request failed", request_id)
         else:
@@ -173,7 +204,7 @@ def run(service, token):
     """Serve one session. Only protocol messages may reach standard output."""
     session = _Session(service, token)
     for raw in sys.stdin.buffer:
-        reply = session.respond(raw)
+        reply = session.respond(raw, encode=True)
         if reply is not None:
-            sys.stdout.buffer.write(json.dumps(reply, allow_nan=False).encode("utf-8") + b"\n")
+            sys.stdout.buffer.write(reply)
             sys.stdout.buffer.flush()
