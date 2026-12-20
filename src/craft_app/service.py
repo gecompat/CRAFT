@@ -148,12 +148,16 @@ class Rights:
         return token
 
     def check(self, token, *, touch=False):
+        return self.session(token, touch=touch)[1]
+
+    def session(self, token, *, touch=False):
+        """Bind actor and effective scope to the same live authority snapshot."""
         for _ in range(5):
             version, state = self.store.load()
             session = state.get("sessions", {}).get(digest(token.encode()))
             now = time.time()
-            if not session or not (0 <= now-session["last"] < 900 and
-                                   0 <= now-session["start"] < 28800):
+            if (not session or session["actor"] not in state["grants"]
+                    or not (0 <= now-session["last"] < 900 and 0 <= now-session["start"] < 28800)):
                 raise PermissionError()
             allowed = set(session["scope"]) & set(state["grants"].get(session["actor"], []))
             if touch and now - session["last"] > 1:
@@ -162,7 +166,7 @@ class Rights:
                     self.store.commit(version, state)
                 except RuntimeError:
                     continue
-            return allowed
+            return session["actor"], allowed, state["issuer"], state["revision"]
         raise PermissionError()
 
 

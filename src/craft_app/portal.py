@@ -4,7 +4,14 @@ import json
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .mcp import invoke
+from .mcp import invoke, tools_for
+
+_SWITCH = """
+<div id="collection" role="group" aria-label="Collection">
+<button id="pdf-tab" aria-pressed="true">PDFs</button>
+<button id="knowledge-tab" aria-pressed="false">Knowledge</button>
+<button id="skills-tab" aria-pressed="false">Skills</button>
+</div>"""
 
 _PAGE = """<!doctype html>
 <html lang="en"><head>
@@ -27,6 +34,11 @@ input{min-width:0;color:#172f33}
 #token{width:min(210px,100%);padding:7px 10px}
 #clear{background:none;color:white;padding:7px 10px}
 #clear:hover{background:#365653;border-color:white}
+#collection{display:flex;gap:6px;margin-bottom:24px;border-bottom:1px solid #c0cfcb}
+#collection button{border:0;border-bottom:3px solid transparent;background:none;border-radius:0}
+#collection button[aria-pressed=true]{color:#09564f;border-color:#09564f}
+#inspect{margin-top:16px}
+[hidden]{display:none!important}
 main{padding:36px 0 64px}
 h1,h2,p{margin:0}
 h1{font:normal clamp(2rem,4vw,2.7rem)/1.2 Georgia,serif;letter-spacing:-.03em}
@@ -66,6 +78,7 @@ img{display:block;width:100%;height:auto;margin-top:16px;border:1px solid #d5dfd
 <input id="token" type="password" autocomplete="off" spellcheck="false" required>
 <button id="clear" type="button">Clear</button></nav></header>
 <main>
+<!--collection-->
 <div class="row"><h1>Search evidence</h1>
 <fieldset><legend>Search mode</legend>
 <label><input name="mode" value="hybrid" type="radio" checked><span>Hybrid</span></label>
@@ -90,7 +103,7 @@ img{display:block;width:100%;height:auto;margin-top:16px;border:1px solid #d5dfd
 const byId = id => document.getElementById(id);
 const token = byId("token"), query = byId("query"), hits = byId("hits");
 const viewer = byId("evidence"), statusLine = byId("status");
-let pending;
+let pending, section = "pdf";
 function element(type, text, cls=""){
   const item = document.createElement(type);
   item.textContent = text;
@@ -104,8 +117,13 @@ function statusText(message, error=false){
 function resetResults(){
   pending?.abort();
   hits.replaceChildren();
-  byId("guide").hidden = false;
-  viewer.replaceChildren(element("h2","Source page"), element("p","Select a result to inspect its source."));
+  byId("guide").hidden = section!=="pdf";
+  const [title,tip] = {
+    pdf:["Source page","Select a result to inspect its source."],
+    knowledge:["Statement","Choose a result to check its current text."],
+    skills:["Skill result","Choose a skill to get its current answer."]
+  }[section];
+  viewer.replaceChildren(element("h2",title),element("p",tip));
 }
 function clearSession(){
   token.value = query.value = "";
@@ -114,7 +132,10 @@ function clearSession(){
 }
 byId("clear").onclick = () => {clearSession(); token.focus();};
 window.addEventListener("pagehide", clearSession);
-token.oninput = () => {resetResults(); statusText("Enter a query to search.");};
+token.oninput = () => {
+  resetResults();
+  statusText(section==="skills" ? "Select Skills to refresh the list." : "Enter a query to search.");
+};
 async function request(path, body, show){
   pending?.abort();
   const controller = new AbortController();
@@ -127,6 +148,7 @@ async function request(path, body, show){
     });
     if(controller.signal.aborted) return;
     if(!response.ok){
+      if(section!=="pdf") resetResults();
       statusText(response.status===401 ? "Check your access token." :
         "Request unavailable. Check your input or try again.",true);
       return;
@@ -134,7 +156,10 @@ async function request(path, body, show){
     const result = await response.json();
     if(!controller.signal.aborted) show(result);
   } catch {
-    if(!controller.signal.aborted) statusText("Could not load evidence. Check your connection and try again.",true);
+    if(!controller.signal.aborted){
+      if(section!=="pdf") resetResults();
+      statusText("Could not load results. Check your connection and try again.",true);
+    }
   }
 }
 function reference(item){
@@ -156,11 +181,72 @@ function openPage(hit, button, summary){
     viewer.focus();
   });
 }
+function selectSection(next){
+  section = next;
+  for(const name of ["pdf","knowledge","skills"]){
+    byId(name+"-tab").setAttribute("aria-pressed",String(name===section));
+  }
+  resetResults();
+  query.value = "";
+  document.querySelector("h1").textContent = {
+    pdf:"Search evidence", knowledge:"Search knowledge", skills:"Available skills"
+  }[section];
+  document.querySelector("fieldset").hidden = section!=="pdf";
+  byId("search").hidden = section==="skills";
+  if(section==="skills"){
+    statusText("Enter your access token and select Skills.");
+    if(token.reportValidity()) loadKnowledge(true);
+  }else{
+    statusText("Enter a query to search.");
+    query.focus();
+  }
+}
+if(byId("collection")){
+  for(const name of ["pdf","knowledge","skills"]){
+    byId(name+"-tab").onclick = () => selectSection(name);
+  }
+}
+function loadKnowledge(skills){
+  statusText(skills ? "Loading skills…" : "Searching…");
+  request(skills?"/knowledge_skills":"/knowledge_search",skills?{}:{query:query.value.trim()},data=>{
+    const items = skills ? data.skills : data.hits;
+    statusText(items.length ? (skills ? "Select a skill to run it." : "Select a statement to open it.")
+                            : (skills ? "No skills available." : "No results."));
+    for(const entry of items){
+      const item = element("li"), button = element("button",skills ? entry.name : entry.text,"hit");
+      button.setAttribute("aria-pressed","false");
+      button.onclick = () => {
+        for(const other of hits.querySelectorAll("button")) other.setAttribute("aria-pressed","false");
+        viewer.replaceChildren();
+        statusText("Checking access…");
+        request(skills?"/knowledge_run":"/knowledge_open",{key:entry.key},result=>{
+          button.setAttribute("aria-pressed","true");
+          const text = element("p",result.text);
+          text.id = "pageText";
+          viewer.replaceChildren(element("h2",skills ? entry.name : "Statement"),text);
+          if(skills){
+            const inspect = element("button","Inspect definition");
+            inspect.id = "inspect";
+            inspect.onclick = () => request("/knowledge_skill",{key:entry.key},info=>{
+              inspect.replaceWith(element("p","Statement reference: "+info.claim,"metadata"));
+            });
+            viewer.append(inspect);
+          }
+          statusText(skills ? "Skill complete." : "Statement opened.");
+          viewer.focus();
+        });
+      };
+      item.append(button);
+      hits.append(item);
+    }
+  });
+}
 byId("search").onsubmit = event=>{
   event.preventDefault();
   resetResults();
   if(!token.reportValidity()) return;
   if(!query.value.trim()){statusText("Enter a search query.",true);query.focus();return;}
+  if(section==="knowledge") return loadKnowledge(false);
   statusText("Searching…");
   const mode = document.querySelector("input[name=mode]:checked").value;
   request("/search",{query:query.value.trim(),mode},result=>{
@@ -235,12 +321,13 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path != "/":
             return self.send_error(404)
         nonce = secrets.token_urlsafe(24)
-        self._reply(200, _PAGE.replace("NONCE", nonce), nonce)
+        switch = _SWITCH if "/knowledge_search" in self.server.paths else ""
+        self._reply(200, _PAGE.replace("<!--collection-->", switch).replace("NONCE", nonce), nonce)
 
     def do_POST(self):
         if not self._local():
             return self.send_error(403)
-        if self.path not in ("/search", "/open"):
+        if self.path not in self.server.paths:
             return self.send_error(404)
         headers = self.headers.get_all("Authorization", [])
         if len(headers) != 1 or not secrets.compare_digest(
@@ -275,6 +362,7 @@ def serve(service, token, port=0):
         raise ValueError("A valid access token is required.")
     server = _Server(("127.0.0.1", port), _Handler)
     server.service = service
+    server.paths = {"/" + tool["name"] for tool in tools_for(service)}
     server.token = token
     server.authorization = ("Bearer " + token).encode("ascii")
     return server

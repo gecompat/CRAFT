@@ -31,6 +31,28 @@ TOOLS = [
     },
 ]
 
+KNOWLEDGE = {
+    "knowledge_search": ("query", "Find accessible knowledge in the configured context."),
+    "knowledge_open": ("key", "Read one accessible statement."),
+    "knowledge_skills": (None, "List available knowledge skills."),
+    "knowledge_skill": ("key", "Inspect a skill definition if allowed."),
+    "knowledge_run": ("key", "Read the current answer from a knowledge skill."),
+}
+
+
+def tools_for(service):
+    """Keep the original tool list when no knowledge module is bound."""
+    if not callable(getattr(service, "knowledge_request", None)):
+        return TOOLS
+    result = TOOLS.copy()
+    for name, (field, description) in KNOWLEDGE.items():
+        schema = {"type": "object", "properties": {}, "additionalProperties": False}
+        if field:
+            schema["properties"][field] = {"type": "string", "minLength": 1, "maxLength": 1024}
+            schema["required"] = [field]
+        result.append({"name": name, "description": description, "inputSchema": schema})
+    return result
+
 
 class InvalidArguments(ValueError):
     """The request did not match a public tool schema."""
@@ -38,7 +60,22 @@ class InvalidArguments(ValueError):
 
 def invoke(service, token, name, args):
     """Both transports accept only evidence arguments, never a delegated identity."""
-    if not isinstance(args, dict) or name not in ("search", "open"):
+    if not isinstance(args, dict) or not isinstance(name, str):
+        raise InvalidArguments
+    if name in KNOWLEDGE and callable(getattr(service, "knowledge_request", None)):
+        field = KNOWLEDGE[name][0]
+        if args.keys() != ({field} if field else set()):
+            raise InvalidArguments
+        if field:
+            value = args[field]
+            if not isinstance(value, str) or not value.strip() or len(value) > 1024:
+                raise InvalidArguments
+            try:
+                value.encode("utf-8")
+            except UnicodeError:
+                raise InvalidArguments from None
+        return service.knowledge_request(token, name, args.get(field))
+    if name not in ("search", "open"):
         raise InvalidArguments
     key = "query" if name == "search" else "anchor"
     value = args.get(key)
@@ -65,7 +102,7 @@ def _call(service, token, params):
     name = params.get("name")
     if params.keys() - {"name", "arguments", "_meta"}:
         raise InvalidArguments
-    result = dict(invoke(service, token, name, params.get("arguments")))
+    result = dict(invoke(service, token, name, params.get("arguments", {})))
     image = result.pop("image") if name == "open" else None
     content = [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]
     if image is not None:
@@ -117,7 +154,7 @@ class _Session:
         elif self.state != "ready":
             return _error(-32002, "Server not initialized", request_id)
         elif method == "tools/list":
-            result = {"tools": TOOLS}
+            result = {"tools": tools_for(self.service)}
         elif method == "tools/call":
             try:
                 result = _call(self.service, self.token, params)

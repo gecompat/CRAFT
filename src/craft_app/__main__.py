@@ -37,9 +37,24 @@ def database(name):
     return Store(connection_factory(name))
 
 
+def knowledge_service(catalog):
+    """Only an explicit operator request may attach a pre-existing store."""
+    from craft_knowledge.store import Store as KnowledgeStore
+    from .knowledge import KnowledgeService
+
+    path = Path(os.environ["CRAFT_KNOWLEDGE_DB"]).resolve(strict=True)
+    witness = Path(os.environ["CRAFT_KNOWLEDGE_WITNESS"]).resolve(strict=True)
+    if not path.is_file() or not witness.is_file() or path.samefile(witness):
+        raise ValueError("A separate live knowledge witness is required")
+    return KnowledgeService(catalog, KnowledgeStore.open(path, witness),
+                            os.environ["CRAFT_DOMAIN"], os.environ["CRAFT_CUSTOMER"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("transport", choices=("mcp", "portal"))
+    parser.add_argument("--knowledge", action="store_true",
+                        help="Also serve a configured knowledge store and context")
     args = parser.parse_args()
     token = os.environ["CRAFT_TOKEN"]
     auth = Rights(database(os.environ["CRAFT_AUTH_DB"]))
@@ -47,6 +62,8 @@ def main():
     catalog = Catalog(database(os.environ["CRAFT_DB"]), auth,
                       os.environ["CRAFT_SOURCE"], load_model(),
                       SqlGovernor(connection_factory(os.environ["CRAFT_AUTH_DB"])))
+    if args.knowledge:
+        catalog = knowledge_service(catalog)
     if args.transport == "mcp":
         mcp.run(catalog, token)
     else:
