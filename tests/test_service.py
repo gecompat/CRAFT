@@ -1,9 +1,10 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from craft_app.service import Rights, Catalog, source
+from craft_app.service import Rights, Catalog, RecoveryControl, source
 from craft_app.store import Store
 from craft_app.fixtures import write_fixtures
 
@@ -55,8 +56,87 @@ class LifecycleTests(unittest.TestCase):
         self.catalog.export(self.root / "backup", key)
         empty = Catalog(Store(), Rights(Store()), self.root)
         with self.assertRaises(PermissionError):
-            empty.restore(self.root / "backup", key, watermark=1)
+            empty.restore(self.root / "backup", key, control=None)
         self.assertEqual(empty.db.load(), (0, {}))
+
+    def recovery_fixture(self):
+        self.key = os.urandom(32)
+        self.other = os.urandom(32)
+        self.backup = self.root / "backup"
+        self.catalog.export(self.backup, self.key)
+        self.control = self.catalog.confirm(self.backup, self.key, self.root / "proof", self.other)
+
+    def denied(self, rights, control):
+        target = Catalog(Store(), rights, self.root)
+        with self.assertRaises(PermissionError):
+            target.restore(self.backup, self.key, control=control)
+        self.assertEqual(target.db.load(), (0, {}))
+
+    def test_equal_revision_does_not_prove_authority_or_scope(self):
+        self.recovery_fixture()
+        self.denied(Rights(Store()), self.control)
+        foreign = Rights(Store())
+        foreign.change("reader", ["Süd"])
+        self.denied(foreign, self.control)
+        different = Rights(Store())
+        state = self.control.read()["rights"]
+        state["grants"]["reader"].append("Other")
+        different.store.commit(0, state)
+        self.denied(different, self.control)
+
+    def test_retirement_rejects_old_catalog_and_old_confirmation(self):
+        self.catalog.ingest("Other", "sued.pdf")
+        self.recovery_fixture()
+        self.catalog.remove("Other")
+        self.denied(self.rights, self.control)
+        with self.assertRaises(PermissionError):
+            self.catalog.confirm(self.backup, self.key, self.root / "stale", self.other)
+        new = self.root / "new"
+        self.catalog.export(new, self.key)
+        current = self.catalog.confirm(new, self.key, self.root / "fresh", self.other)
+        self.denied(self.rights, current)
+        with self.assertRaises(PermissionError):
+            self.catalog.ingest("Other", "sued.pdf")
+        with self.assertRaises(PermissionError):
+            self.rights.change("reader", ["Other"])
+        replay = RecoveryControl(self.control.directory, self.other, current.receipt)
+        empty = Rights(Store())
+        with self.assertRaises(PermissionError):
+            empty.recover(replay)
+        self.assertEqual(empty.store.load(), (0, {}))
+
+    def test_recover_current_grants_without_sessions(self):
+        self.recovery_fixture()
+        self.rights.change("reader", [])
+        self.denied(self.rights, self.control)
+        latest = self.catalog.confirm(self.backup, self.key, self.root / "latest", self.other)
+        recovered = Rights(Store())
+        recovered.recover(latest)
+        with self.assertRaises(ValueError):
+            recovered.recover(latest)
+        with self.assertRaises(PermissionError):
+            recovered.check(self.token)
+        token = recovered.issue("reader")
+        target = Catalog(Store(), recovered, self.root)
+        target.restore(self.backup, self.key, control=latest)
+        self.assertEqual(target.search(token, "SUED-417", "exact")["hits"], [])
+
+    def test_revocation_during_file_validation_prevents_publication(self):
+        self.recovery_fixture()
+
+        def revoke(root, name):
+            self.rights.change("reader", [])
+            return source(root, name)
+
+        with patch("craft_app.service.source", side_effect=revoke):
+            self.denied(self.rights, self.control)
+
+    def test_separate_control_key_required(self):
+        self.recovery_fixture()
+        with self.assertRaises(ValueError):
+            self.catalog.confirm(self.backup, self.key, self.root / "bad", self.key)
+        self.denied(self.rights, RecoveryControl(self.control.directory, self.key,
+                                                 self.control.receipt))
 
     def test_new_source_cannot_replace_old_anchor(self):
         anchor = self.catalog.search(self.token, "SUED-417", "exact")["hits"][0]["anchor"]

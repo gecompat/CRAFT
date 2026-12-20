@@ -1,6 +1,7 @@
 """Local pilot: a versioned evidence catalog with a separate rights authority."""
 import base64
 from collections import Counter
+from dataclasses import dataclass, field
 from contextlib import closing
 from hashlib import sha256
 import io
@@ -70,6 +71,34 @@ def similarity(question, passage):
     return float(a @ b)
 
 
+def _fingerprint(package):
+    return digest(json.dumps(package, sort_keys=True, allow_nan=False,
+                             separators=(",", ":"), ensure_ascii=False).encode())
+
+
+def _authority(state):
+    """Only durable authorization decisions. Sessions are never restored."""
+    if (not state.get("issuer") or not state.get("grants")
+            or type(state.get("revision")) is not int or state["revision"] < 1):
+        raise PermissionError("Unconfirmed authority")
+    return {name: state[name] for name in ("issuer", "revision", "grants", "retired")}
+
+
+@dataclass(frozen=True)
+class RecoveryControl:
+    """The latest receipt must come from the operator, outside the backup."""
+    directory: Path
+    key: bytes = field(repr=False)
+    receipt: str
+
+    def read(self):
+        record = read_snapshot(self.directory, self.key)
+        if (record.get("format") != "recovery-1" or not self.receipt
+                or not secrets.compare_digest(_fingerprint(record), self.receipt)):
+            raise PermissionError("Unconfirmed recovery record")
+        return record
+
+
 class Rights:
     """A trusted local operator grants explicit source access to short-lived sessions."""
 
@@ -78,12 +107,36 @@ class Rights:
 
     def change(self, actor, documents):
         version, state = self.store.load()
+        if not version:
+            state.update(issuer=uuid.uuid4().hex, revision=0, retired=[])
+        if not state.get("issuer"):
+            raise PermissionError("Reconcile legacy authority before use")
+        state["revision"] += 1
         state.setdefault("grants", {})[actor] = sorted(set(documents))
+        if set(state["grants"][actor]).intersection(state["retired"]):
+            raise PermissionError("Retired document identifier")
         # Old sessions must be renewed after any reduction of scope.
         for ticket in state.get("sessions", {}).values():
             if ticket["actor"] == actor:
                 ticket["scope"] = sorted(set(ticket["scope"]) & set(documents))
         return self.store.commit(version, state)
+
+    def retire(self, label):
+        version, state = self.store.load()
+        if label in state["retired"]:
+            return
+        state["retired"].append(label)
+        state["revision"] += 1
+        for labels in state["grants"].values():
+            if label in labels:
+                labels.remove(label)
+        self.store.commit(version, state)
+
+    def recover(self, control: RecoveryControl):
+        """Bootstrap an empty authority from an independently confirmed record."""
+        if self.store.load() != (0, {}):
+            raise ValueError("Authority must be empty")
+        return self.store.commit(0, _authority(control.read()["rights"]))
 
     def issue(self, actor):
         version, state = self.store.load()
@@ -182,6 +235,8 @@ class Catalog:
         data = source(self.root, name)
         revision = digest(data)
         version, state = self.db.load()
+        if label in state.get("deleted", []):
+            raise PermissionError("Retired document identifier")
         old = state.setdefault("items", {}).get(label)
         if old and (revision, pipeline, name) == (old["revision"], old["pipeline"], old["file"]) and old["online"]:
             return revision
@@ -340,27 +395,68 @@ class Catalog:
                         "text": p["evidence"], "image": base64.b64encode(buf.getvalue()).decode()}
         raise PermissionError()
 
+    def remove(self, label):
+        """Retire an identifier without touching the operator's original file."""
+        version, state = self.db.load()
+        del state["items"][label]
+        # Revoke first. An interrupted catalog commit leaves access denied.
+        self.rights.retire(label)
+        state.get("pending", {}).pop(label, None)
+        state.setdefault("deleted", []).append(label)
+        return self.db.commit(version, state)
+
     def export(self, directory, key):
         version, state = self.db.load()
         if state.get("pending"):
             raise ValueError("Incomplete generation")
-        authority, rights = self.rights.store.load()
-        package = {"version": version, "state": state, "authority": authority,
-                   "grants": rights["grants"], "schema": 1}
+        rights = _authority(self.rights.store.load()[1])
+        package = {"version": version, "state": state, "authority": rights["revision"],
+                   "issuer": rights["issuer"], "schema": 2}
         dump_snapshot(directory, package, key)
         if read_snapshot(directory, key) != package:
             raise ValueError("Snapshot mismatch")
 
-    def restore(self, directory, key, *, watermark):
+    def confirm(self, directory, key, destination, control_key):
+        """Confirm an export against the live source before losing that source."""
+        if key == control_key or self.db is self.rights.store:
+            raise ValueError("Separate keys and stores required")
+        package = read_snapshot(directory, key)
+        with self.db.pinned() as (version, live), self.rights.store.pinned() as (_, state):
+            rights = _authority(state)
+            if live.get("pending"):
+                # Only unpublished page progress may lag behind the source.
+                live["pending"] = {}
+            elif package["version"] != version:
+                raise PermissionError("Superseded export")
+            if (package.get("schema") != 2 or package["version"] > version
+                    or package["issuer"] != rights["issuer"]
+                    or package["authority"] > rights["revision"]
+                    or not live.get("items") or package["state"] != live
+                    or set(rights["retired"]) != set(live.get("deleted", []))
+                    or set(rights["retired"]) & live["items"].keys()):
+                raise PermissionError("Export no longer matches the source")
+            record = {"format": "recovery-1", "id": uuid.uuid4().hex, "rights": rights,
+                      "snapshot": _fingerprint(package), "deleted": live.get("deleted", [])}
+            dump_snapshot(destination, record, control_key)
+            control = RecoveryControl(destination, control_key, _fingerprint(record))
+            if control.read() != record:
+                raise ValueError("Control mismatch")
+        return control
+
+    def restore(self, directory, key, *, control: RecoveryControl | None):
         version, state = self.db.load()
         if version or state:
             raise ValueError("Target must be empty")
+        if (not isinstance(control, RecoveryControl) or key == control.key
+                or self.db is self.rights.store):
+            raise PermissionError("Independent confirmation required")
+        record = control.read()
         package = read_snapshot(directory, key)
-        current, rights = self.rights.store.load()
-        if (package["schema"] != 1 or current < max(watermark, package["authority"])
-                or not rights.get("grants")):
-            raise PermissionError()
         state = package["state"]
+        if (package.get("schema") != 2 or package["issuer"] != record["rights"]["issuer"]
+                or state.get("pending") or set(record["deleted"]) & state["items"].keys()
+                or _fingerprint(package) != record["snapshot"]):
+            raise PermissionError("Unconfirmed catalog generation")
         for item in state["items"].values():
             if digest(source(self.root, item["file"])) != item["revision"]:
                 raise ValueError("Source mismatch")
@@ -368,5 +464,9 @@ class Catalog:
                 if p["embedding"]["profile"] != PROFILES[item["profile"]]:
                     raise ValueError("Wrong profile")
                 similarity(p["embedding"], p["embedding"])
-        # The independent authority remains live. Never replay the old grant list.
-        self.db.commit(0, state)
+        # A concurrent rights change must either precede this check or follow
+        # publication. Session activity does not advance the grant revision.
+        with self.rights.store.pinned() as (_, rights):
+            if _authority(rights) != record["rights"]:
+                raise PermissionError("Authority mismatch")
+            self.db.commit(0, state)

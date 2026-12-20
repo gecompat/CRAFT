@@ -106,6 +106,24 @@ class Store:
                 data = payload.encode("utf-8")
         return version, _decode(data)
 
+    @contextmanager
+    def pinned(self):
+        """Hold this row stable while a separate recovery store is published."""
+        if self._connect is None:
+            with self._lock:
+                version, data = self._row
+                yield version, _decode(data)
+            return
+        with self._transaction() as cursor:
+            cursor.execute("""
+                SELECT generation, payload FROM dbo.craft_metadata WITH (HOLDLOCK)
+                WHERE singleton = 1
+            """)
+            row = cursor.fetchone()
+            if row is None:
+                raise RuntimeError("Missing metadata row")
+            yield row[0], _decode(row[1].encode("utf-8"))
+
     def commit(self, version: int, state: dict) -> int:
         if type(version) is not int or not 0 <= version < 2**63 - 1:
             raise ValueError("Invalid generation")

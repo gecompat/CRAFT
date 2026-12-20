@@ -220,31 +220,31 @@ def run(work, windows):
     print("Restoring to a clean target", flush=True)
     target = work / "rebound"
     shutil.copytree(source, target)
-    watermark = directory.load()[0]
+    control = service.confirm(snapshot, key, work / "control", secrets.token_bytes(32))
     restored = Catalog(recovery, auth, target, service.model, service.governor)
     with rejected(PermissionError):
-        restored.restore(snapshot, key, watermark=watermark+1)
+        restored.restore(snapshot, key, control=None)
     with rejected(ValueError):
-        restored.restore(snapshot, secrets.token_bytes(32), watermark=watermark)
+        restored.restore(snapshot, secrets.token_bytes(32), control=control)
     wrong = Catalog(recovery, auth, work, service.model)
     with rejected(ValueError):
-        wrong.restore(snapshot, key, watermark=watermark)
+        wrong.restore(snapshot, key, control=control)
     part = next(snapshot.glob("part-*.bin"))
     content = part.read_bytes()
     part.unlink()
     with rejected(ValueError):
-        restored.restore(snapshot, key, watermark=watermark)
+        restored.restore(snapshot, key, control=control)
     part.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
     with rejected(ValueError):
-        restored.restore(snapshot, key, watermark=watermark)
+        restored.restore(snapshot, key, control=control)
     part.write_bytes(content)
     shutil.copyfile(source / "sued.pdf", target / "nord.pdf")
     with rejected(ValueError):
-        restored.restore(snapshot, key, watermark=watermark)
+        restored.restore(snapshot, key, control=control)
     shutil.copyfile(source / "nord.pdf", target / "nord.pdf")
     require(recovery.load() == (0, {}), "Failed restore made visible")
     started = time.monotonic()
-    restored.restore(snapshot, key, watermark=watermark)
+    restored.restore(snapshot, key, control=control)
     require(recovery.load()[1] == original, "Metadata mismatch")
     report["recovery_seconds"] = time.monotonic()-started
     with rejected(PermissionError):
