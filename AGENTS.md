@@ -1,0 +1,23 @@
+# Working on CRAFT
+
+This repository owns the search application, source references, permission checks, browser portal and MCP tools. Keep the application usable without optional knowledge or archive modules.
+
+## Documentation
+
+- Write public documentation in English. German user and installation guides may follow separately. Keep translations consistent with the English instructions.
+- Keep the [README](README.md) focused on the intended reader, what works today and a first useful step with an observable result. Distinguish proposals from working features. Keep setup in [the pilot guide](docs/PILOT.md) and recovery behavior in [the technical guide](docs/RECOVERY.md).
+- Put actionable work in issues, change rationale and verification in pull requests, and durable checks with the feature. Keep approval records, internal plans and run logs out of the README. Use only material cleared for public release.
+- Verify every changed link and example. When behavior changes, update the affected instructions in the same change.
+
+## Technical work
+
+- Keep access checks in the application. Check the current scope before retrieval, model use, opening a page and returning results. A denied document must leave no visible evidence.
+- Preserve source revision, page and anchor. Compare vectors only within compatible profiles. Respect configured processing boundaries. Never silently send data to another provider.
+- Keep original files separate from the catalog. Require current independent recovery evidence and deny stale rights or retired identifiers. Test changes with fresh stores and verify rejected imports leave the target empty.
+- Keep reusable processing in [CRAFT Shared](https://github.com/gecompat/CRAFT_Shared). Check compatibility on the affected Windows and Linux paths by required functionality.
+
+## Before submitting
+
+Run the [local checks](docs/PILOT.md#install-the-two-packages) for code changes. Exercise affected clients and recovery paths in an isolated pilot when relevant. Record what ran and what could not be verified. Use synthetic examples only. Keep credentials, private paths, real documents and local settings out of commits, logs and examples.
+
+Review the staged diff and respect branch protections. Remove your disposable test data, environments and services after use, including on failure. After integration, remove only your own unneeded worktrees and merged task branches with the appropriate permission. Preserve shared resources and other contributors' work.
