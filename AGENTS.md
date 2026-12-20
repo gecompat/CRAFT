@@ -14,7 +14,15 @@ This repository owns the search application, source references, permission check
 - Keep access checks in the application. Check the current scope before retrieval, model use, opening a page and returning results. A denied document must leave no visible evidence.
 - Preserve source revision, page and anchor. Compare vectors only within compatible profiles. Respect configured processing boundaries. Never silently send data to another provider.
 - Keep original files separate from the catalog. Require current independent recovery evidence and deny stale rights or retired identifiers. Test changes with fresh stores and verify rejected imports leave the target empty.
-- Keep reusable processing in [CRAFT Shared](https://github.com/gecompat/CRAFT_Shared). Check compatibility on the affected Windows and Linux paths by required functionality.
+- Keep reusable processing in [CRAFT Shared](https://github.com/gecompat/CRAFT_Shared).
+
+## Platform requirements
+
+Windows and Linux are equally required targets.
+
+- Avoid unnecessary operating system dependencies. Isolate platform-specific functions behind portable interfaces. Design these interfaces for future macOS support. Full macOS implementation and testing are not yet required.
+- Define acceptance criteria for both targets and run the relevant tests on each. For affected features, verify source paths and page references, access denial through the browser portal and MCP, database connectivity and recovery on a fresh target.
+- Record the checks and results separately for each target in the pull request. Explain any deviation, its impact and the follow-up needed. Mark skipped or blocked checks explicitly. A pass on one target does not establish a pass on the other.
 
 ## Before submitting
 
