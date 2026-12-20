@@ -11,7 +11,8 @@ This repository owns the search application, source references, permission check
 
 ## Technical work
 
-- Keep access checks in the application. Check the current scope before retrieval, model use, opening a page and returning results. A denied document must leave no visible evidence.
+- Bind effective access and exact source revisions together in storage once per independent request. Filter every search branch before ranking and limits. Keep that decision through model calls, pauses and output, without holding a database transaction during inference. A denied document must leave no visible evidence.
+- Obtain fresh decisions for follow-ups, opening an anchor, retries, restarts and independent jobs when they start. Test grants, withdrawals, memberships and expiry during active requests and on the next request in the same session. Preserve cancellation, source integrity, delivery restrictions and generation checks.
 - Preserve source revision, page and anchor. Compare vectors only within compatible profiles. Respect configured processing boundaries. Never silently send data to another provider.
 - Keep original files separate from the catalog. Require current independent recovery evidence and deny stale rights or retired identifiers. Test changes with fresh stores and verify rejected imports leave the target empty.
 - Keep reusable processing in [CRAFT Shared](https://github.com/gecompat/CRAFT_Shared).

@@ -7,6 +7,7 @@ credentials when constructing the state. The snapshot key is supplied separately
 import json
 import os
 import stat
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
@@ -14,6 +15,8 @@ from typing import Callable
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from .sql_search import SCHEMA, SQL_NOW, project
 
 
 _MAX_BYTES = 20 * 1024 * 1024
@@ -46,7 +49,7 @@ class Store:
     """One generation per complete state, in memory or a dedicated SQL Server DB.
 
     A connection factory must create fresh pymssql connections to the intended
-    database. Initialization creates only the metadata table and its initial row.
+    database. Initialization creates metadata and local search projection tables.
     """
 
     def __init__(self, connect: Callable | None = None):
@@ -74,6 +77,21 @@ class Store:
                         VALUES (1, 0, N'{}');
                     END;
                 """)
+                cursor.execute(SCHEMA)
+                self._database, self._identity = cursor.fetchone()
+
+    def now(self) -> float:
+        """Use the same clock for SQL session issuance and SQL request admission."""
+        if self._connect is None:
+            return time.time()
+        with self._transaction() as cursor:
+            cursor.execute("SELECT " + SQL_NOW)
+            return cursor.fetchone()[0]
+
+    def request(self, authority, token, *, action, query=None, fulltext=False, clock=None):
+        """Bind one bounded read to an independently authenticated request."""
+        from .search import request
+        return request(self, authority, token, action, query, fulltext, clock)
 
     @contextmanager
     def _transaction(self):
@@ -88,6 +106,29 @@ class Store:
             raise
         finally:
             connection.close()
+
+    def candidate(self, label: str) -> tuple[int, str | None]:
+        """Return just the generation and exact file binding before a write decision."""
+        if type(label) is not str:
+            raise ValueError("Invalid label")
+        if self._connect is None:
+            with self._lock:
+                version, data = self._row
+            return version, json.loads(data).get("items", {}).get(label, {}).get("file")
+        with self._transaction() as cursor:
+            cursor.execute("""
+                DECLARE @label nvarchar(max) = %s;
+                SELECT m.generation, (
+                    SELECT f.[file] FROM OPENJSON(m.payload, '$.items') AS i
+                    CROSS APPLY OPENJSON(i.value) WITH ([file] nvarchar(max)) AS f
+                    WHERE i.[key] COLLATE Latin1_General_100_BIN2 = @label
+                      AND DATALENGTH(i.[key]) = DATALENGTH(@label)
+                ) FROM dbo.craft_metadata AS m WHERE m.singleton=1
+            """, (label,))
+            row = cursor.fetchone()
+            if row is None:
+                raise RuntimeError("Missing metadata row")
+            return row[0], row[1]
 
     def load(self) -> tuple[int, dict]:
         if self._connect is None:
@@ -144,6 +185,8 @@ class Store:
             row = cursor.fetchone()
             if row is None:
                 raise RuntimeError("Stale generation")
+            if "items" in state or "grants" not in state:
+                project(cursor, row[0], state)
             return row[0]
 
 

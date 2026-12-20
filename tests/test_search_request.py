@@ -1,0 +1,193 @@
+"""Synthetic read contracts. The optional SQL check needs two empty disposable databases."""
+
+from contextlib import closing
+from hashlib import sha256
+from unittest import TestCase
+from unittest.mock import patch
+
+from craft_app.service import Rights
+from craft_app.sql_search import needle, phrase
+from craft_app.store import Store
+from craft_shared.documents import contains_phrase
+
+
+def _embedding(perfect=True):
+    return {"profile": "sample-space", "vector": [1., 0.] * 192 if perfect else [0., 1.] * 192}
+
+
+def _document(prefix, count, perfect):
+    pages = []
+    for number in range(1, count + 1):
+        blocks = ["Straße alpha", "beta", "", "gamma unit-17"]
+        evidence = "\n".join(blocks)
+        pages.append(dict(page=number, anchor=f"{prefix}-{number:03}", evidence=evidence,
+                          text=evidence, blocks=blocks, embedding=_embedding(perfect)))
+    return dict(online=True, revision="v1", file="sample.pdf", profile="A", pages=pages)
+
+
+def _contract(case, catalog, authority, *, sql):
+    reader = Rights(authority)
+    reader.change("reader", [])
+    token = reader.issue("reader")
+    reader.change("reader", ["Visible"])
+    reader.group("one", ["Visible", "visible"])
+    reader.group("two", ["Visible"])
+    reader.policy("reader", groups=["one", "two"], denied=["visible"])
+    items = {"Visible": _document("z", 1, False), "visible": _document("a", 105, True)}
+    items["visible"]["file"] = "other.pdf"
+    case.assertEqual(catalog.candidate("Visible"), (0, None))
+    generation = catalog.commit(0, {"items": items})
+    with patch.object(catalog, "load", side_effect=AssertionError("Catalog transfer")):
+        case.assertEqual(catalog.candidate("Visible"), (generation, "sample.pdf"))
+        case.assertEqual(catalog.candidate("visible"), (generation, "other.pdf"))
+        case.assertEqual(catalog.candidate("Visible "), (generation, None))
+        case.assertEqual(catalog.candidate("missing"), (generation, None))
+    query = dict(action="search", query="alpha", fulltext=True)
+    with catalog.request(authority, token, action="knowledge") as knowledge:
+        case.assertEqual(knowledge.actor, "reader")
+        case.assertTrue(knowledge.issuer)
+        case.assertGreater(knowledge.revision, 0)
+        case.assertGreater(knowledge.cutoff, 0)
+        case.assertEqual(knowledge.source("Visible", "v1"), "sample.pdf")
+        case.assertIsNone(knowledge.source("visible", "v1"))
+        case.assertEqual(knowledge.source("visible", "v1", independent=True), "other.pdf")
+        case.assertIsNone(knowledge.source("visible", "stale", independent=True))
+        case.assertIsNone(knowledge.source("visible ", "v1", independent=True))
+        with case.assertRaises(PermissionError):
+            knowledge.open("a-001")
+    with case.assertRaises(PermissionError):
+        knowledge.source("Visible", "v1")
+    with patch.object(catalog, "load", side_effect=AssertionError("Catalog transfer")), \
+            patch.object(authority, "load", side_effect=AssertionError("Repeated authorization")):
+        with catalog.request(authority, token, **query) as read:
+            if sql:
+                case.assertEqual(read.transaction_count(), 0)
+            case.assertEqual(read.exact(), ["z-001"])
+            case.assertEqual(read.fulltext(), ["z-001"])
+            case.assertEqual(read.semantic("A", _embedding()), ["z-001"])
+            with case.assertRaises(PermissionError):
+                read.details(["a-001"])
+            with case.assertRaises(PermissionError):
+                read.open("z-001")
+            with case.assertRaises(ValueError):
+                read.semantic("A", dict(_embedding(), profile="other"))
+    with case.assertRaises(PermissionError):
+        read.exact()
+
+    for term, hit in (("unit-17", True), ("Unit-1", False), ("STRASSE", True),
+                      ("alpha beta", True), ("beta gamma", False)):
+        with catalog.request(authority, token, action="search", query=term) as read:
+            case.assertEqual(read.exact(), ["z-001"] if hit else [], term)
+
+    with catalog.request(authority, token, **query) as first:
+        case.assertEqual(first.exact(), ["z-001"])
+        reader.policy("reader", groups=["one"], denied=["Visible"])
+        items["Visible"]["revision"] = "v2"
+        catalog.commit(generation, {"items": items})
+        case.assertEqual(first.fulltext(), ["z-001"])
+        case.assertEqual(first.semantic("A", _embedding()), ["z-001"])
+        case.assertEqual(first.details(["z-001"])[0]["revision"], "v1")
+    with catalog.request(authority, token, **query) as second:
+        case.assertNotEqual(first.request_id, second.request_id)
+        for hits in (second.exact(), second.fulltext(), second.semantic("A", _embedding())):
+            case.assertEqual(len(hits), 100)
+            case.assertTrue(all(anchor.startswith("a-") for anchor in hits))
+    with catalog.request(authority, token, action="open") as read:
+        with case.assertRaises(PermissionError):
+            read.open("z-001")
+        case.assertEqual(read.open("a-001")["document"], "visible")
+    reader.policy("reader")
+    with catalog.request(authority, token, action="open") as read:
+        case.assertEqual(read.open("z-001")["revision"], "v2")
+
+    token = reader.issue("reader")
+    issued = authority.load()[1]["sessions"][sha256(token.encode()).hexdigest()]["start"]
+    reader.policy("reader", valid_from=issued + 10, valid_until=issued + 11)
+    for offset, permitted in ((9, False), (10, True), (11, False)):
+        with catalog.request(authority, token, action="search", query="alpha",
+                             clock=lambda: issued + offset) as read:
+            case.assertEqual(bool(read.exact()), permitted)
+    last = authority.load()[1]["sessions"][sha256(token.encode()).hexdigest()]["last"]
+    case.assertEqual(last, issued + 11)
+    with case.assertRaises(PermissionError), catalog.request(
+            authority, token, **query, clock=lambda: last + 900):
+        case.fail("Expired session accepted")
+
+
+class RequestTests(TestCase):
+    def test_memory_contract(self):
+        _contract(self, Store(), Store(), sql=False)
+
+    def test_phrase_markers_match_the_shared_boundaries(self):
+        blocks = ["unit-17 example", "alpha", "", "end"]
+        encoded = phrase("unit-17 example alpha") + "\x03" + phrase("end")
+        for term in ("unit", "-17", "17", "XAMPLE", "example alpha", "alpha end", "end"):
+            self.assertEqual(needle(term) in encoded, contains_phrase(blocks, term))
+
+    def test_isolation_after_abort_and_nested_read(self):
+        catalog, authority = Store(), Store()
+        rights = Rights(authority)
+        rights.change("one", ["first"])
+        rights.change("two", [])
+        catalog.commit(0, {"items": {"first": _document("z", 1, False)}})
+        first, second = rights.issue("one"), rights.issue("two")
+        with self.assertRaises(InterruptedError):
+            with catalog.request(authority, first, action="search", query="alpha") as outer:
+                with catalog.request(authority, second, action="search", query="alpha") as inner:
+                    self.assertEqual(inner.exact(), [])
+                    with self.assertRaises(PermissionError):
+                        outer.exact()
+                self.assertEqual(outer.exact(), ["z-001"])
+                raise InterruptedError()
+        with self.assertRaises(PermissionError):
+            outer.exact()
+
+
+def exercise_sql(connect_catalog, connect_authority):
+    """Run only on fresh databases dedicated to this call. The caller owns teardown."""
+    case = TestCase()
+    for connect in (connect_catalog, connect_authority):
+        with closing(connect()) as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped=0")
+            case.assertEqual(cursor.fetchone()[0], 0, "Expected empty databases")
+    catalog, authority = Store(connect_catalog), Store(connect_authority)
+    _contract(case, catalog, authority, sql=True)
+    rights = Rights(authority)
+    rights.policy("reader")
+    rights.change("second", [])
+    first, second = rights.issue("reader"), rights.issue("second")
+    args = dict(action="search", query="alpha")
+
+    # A connection loan returns the very same SQL session to the next reader.
+    with closing(connect_catalog()) as connection:
+        class Loan:
+            autocommit = connection.autocommit
+            cursor = connection.cursor
+
+            def close(self):
+                with connection.cursor() as cursor:
+                    cursor.execute("""SELECT @@TRANCOUNT, OBJECT_ID('tempdb..#Pages'),
+                                      OBJECT_ID('tempdb..#Allowed'), OBJECT_ID('tempdb..#Binding'),
+                                      OBJECT_ID('tempdb..#Origins')""")
+                    case.assertEqual(tuple(cursor.fetchone()), (0, None, None, None, None))
+
+        with patch.object(catalog, "_connect", Loan):
+            with catalog.request(authority, second, action="knowledge") as read:
+                case.assertIsNone(read.source("Visible", "v2"))
+                case.assertEqual(read.transaction_count(), 0)
+            with case.assertRaises(InterruptedError):
+                with catalog.request(authority, first, **args) as read:
+                    case.assertEqual(read.exact(), ["z-001"])
+                    raise InterruptedError()
+            with catalog.request(authority, second, **args) as read:
+                case.assertEqual(read.exact(), [])
+            with case.assertRaises(PermissionError), catalog.request(authority, "missing", **args):
+                case.fail("Accepted an invalid session")
+    with patch.object(authority, "_connect", connect_catalog), \
+            case.assertRaises(PermissionError), catalog.request(authority, first, **args):
+        case.fail("Accepted an unrelated authority connection")
+    version, state = authority.load()
+    state["grants"]["reader "] = ["visible"]
+    authority.commit(version, state)
+    with case.assertRaises(PermissionError), catalog.request(authority, first, **args):
+        case.fail("Accepted an ambiguous actor")

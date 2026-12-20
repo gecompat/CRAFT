@@ -4,7 +4,8 @@ import json
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.1.0"
+from . import __version__ as VERSION
+
 PROTOCOL = "2025-11-25"
 
 

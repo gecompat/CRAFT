@@ -27,6 +27,8 @@ cd ..
 
 A successful run ends with `OK`. To search the generated PDFs with a real model, follow [Run the PDF pilot](docs/PILOT.md). For library code, see [CRAFT Shared](https://github.com/gecompat/CRAFT_Shared).
 
-With the optional [knowledge module](docs/KNOWLEDGE.md), a second workshop can look up an approved lesson without seeing the original case. The portal and MCP tools use the same live access checks.
+Each PDF search keeps the permissions and document versions it started with. Opening a page checks access again, even within the same session.
+
+With the optional [knowledge module](docs/KNOWLEDGE.md), a second workshop can look up an approved lesson without seeing the original case.
 
 [How search and recovery work](docs/RECOVERY.md) · [Contribute](CONTRIBUTING.md) · [Report a security concern](SECURITY.md) · [Apache 2.0 license](LICENSE)

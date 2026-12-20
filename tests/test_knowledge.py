@@ -1,6 +1,7 @@
 """Use a synthetic module boundary. No knowledge package is required."""
 
 import json
+import math
 import os
 import sys
 import tempfile
@@ -24,11 +25,13 @@ from craft_app.store import Store
 class Module:
     """Deliberately include private metadata to exercise output projection."""
 
-    def __init__(self, store, guard, current, *, clock, on_expiry):
+    def __init__(self, store, guard, released, *, clock, basis):
+        if basis != store.basis():
+            raise PermissionError
         self.store = store
         self.guard = guard
-        self.current = current
-        self.on_expiry = on_expiry
+        self.released = released
+        self.now = clock()
 
     def open(self, actor, domain, customer, key):
         if (actor, domain, customer) != ("reader", "maintenance", "south"):
@@ -36,11 +39,12 @@ class Module:
         if key == "note":
             allowed = self.guard(actor, domain, customer, "case", self.store.revision)
         else:
-            allowed = key == "lesson" and self.current("case", self.store.revision)
+            allowed = key == "lesson" and self.released("case", self.store.revision)
         if not allowed:
             raise KeyError("private source")
         for deadline in self.store.deadlines:
-            self.on_expiry(deadline)
+            if type(deadline) not in (int, float) or not math.isfinite(deadline) or self.now >= deadline:
+                raise PermissionError
         return dict(key=key, text="Check the valve.", source="private source")
 
     def search(self, *args):
@@ -90,16 +94,16 @@ class KnowledgeTests(unittest.TestCase):
         self.source.write_bytes(b"synthetic")
         self.rights = Rights(Store())
         self.rights.change("reader", ["case"])
-        self.token = self.rights.issue("reader")
+        self.now = 10
+        with patch.object(self.rights.store, "now", return_value=self.now):
+            self.token = self.rights.issue("reader")
         self.catalog = Catalog(Store(), self.rights, tmp.name)
         item = dict(file=self.source.name, revision=digest(b"synthetic"), online=True)
         self.catalog.db.commit(0, {"items": {"case": item}})
         self.generation = 1
-        self.now = 10
         self.binding = {"craft_issuer": self.rights.store.load()[1]["issuer"]}
-        self.store = SimpleNamespace(generation=lambda: self.generation, revision=item["revision"],
-                                     deadlines=(),
-                                     read=lambda: self.binding.copy())
+        self.store = SimpleNamespace(revision=item["revision"], deadlines=(),
+                                     basis=lambda: ("id", self.generation, self.binding.get("craft_issuer")))
         with patch.dict(sys.modules, {"craft_knowledge.core": SimpleNamespace(Knowledge=Module)}):
             self.service = KnowledgeService(self.catalog, self.store, "maintenance", "south",
                                             clock=lambda: self.now)
@@ -113,8 +117,9 @@ class KnowledgeTests(unittest.TestCase):
         self.assertRaises(PermissionError, self.call, key="note")
         self.assertEqual(self.call(key="lesson")["key"], "lesson")
         self.rights.change("reader", ["case"])
-        self.assertRaises(PermissionError, self.call, key="note")
-        self.assertEqual(self.call(key="note", token=self.rights.issue("reader"))["key"], "note")
+        self.assertEqual(self.call(key="note")["key"], "note")
+        with patch.object(self.rights.store, "now", return_value=self.now):
+            self.assertEqual(self.call(key="note", token=self.rights.issue("reader"))["key"], "note")
         self.source.write_bytes(b"correction")
         self.assertRaises(PermissionError, self.call, key="lesson")
         self.assertRaises(PermissionError, self.call, key="note")
@@ -122,7 +127,8 @@ class KnowledgeTests(unittest.TestCase):
     def test_different_authority_with_identical_names_is_denied(self):
         other = Rights(Store())
         other.change("reader", ["case"])
-        token = other.issue("reader")
+        with patch.object(other.store, "now", return_value=self.now):
+            token = other.issue("reader")
         self.catalog.rights = other
         self.assertRaises(PermissionError, self.call, "knowledge_open", token, key="lesson")
         with patch.dict(sys.modules, {"craft_knowledge.core": SimpleNamespace(Knowledge=Module)}):
@@ -142,7 +148,7 @@ class KnowledgeTests(unittest.TestCase):
 
     def test_session_and_context(self):
         self.assertRaises(PermissionError, self.call, key="lesson", token="other")
-        with patch("craft_app.service.time.time", return_value=10**11):
+        with patch.object(self, "now", 10**11):
             self.assertRaises(PermissionError, self.call, key="lesson")
         for field in ("actor", "domain", "customer", "source", "scope"):
             self.assertRaises(mcp.InvalidArguments, self.call, key="lesson", **{field: "other"})
@@ -152,21 +158,24 @@ class KnowledgeTests(unittest.TestCase):
         self.assertRaises(mcp.InvalidArguments, mcp.invoke, self.catalog, self.token,
                           "knowledge_open", {"key": "lesson"})
 
-    def test_changed_authority_blocks_output(self):
+    def test_changed_authority_blocks_next_open(self):
         self.catalog.checkpoint = lambda step: self.rights.change("reader", [])
+        self.assertEqual(self.call(key="note")["key"], "note")
         self.assertRaises(PermissionError, self.call, key="note")
 
-    def test_changed_knowledge_blocks_output(self):
+    def test_changed_generation_blocks_only_inconsistent_admission(self):
         def withdraw(step):
             self.generation += 1
         self.catalog.checkpoint = withdraw
-        self.assertRaises(PermissionError, self.call, "knowledge_run", key="skill")
+        self.assertEqual(self.call("knowledge_run", key="skill")["key"], "lesson")
+        with patch.object(self.store, "basis", side_effect=[self.store.basis(), ("id", 3, None)]):
+            self.assertRaises(PermissionError, self.call, "knowledge_run", key="skill")
 
     def test_changed_file_blocks_output(self):
         self.catalog.checkpoint = lambda step: self.source.unlink()
         self.assertRaises(PermissionError, self.call, "knowledge_search", query="valve")
 
-    def test_expiry_at_output_includes_equality_and_earliest_deadline(self):
+    def test_expiry_at_next_admission_includes_equality_and_earliest_deadline(self):
         for name, args, _ in _READS:
             for deadlines in [(11, 12.5), (12.5, 11)]:
                 with self.subTest(name=name, deadlines=deadlines):
@@ -175,15 +184,15 @@ class KnowledgeTests(unittest.TestCase):
                     self.catalog.checkpoint = lambda step: None
                     self.assertTrue(self.call(name, **args))
                     self.catalog.checkpoint = lambda step: setattr(self, "now", 11)
+                    self.assertTrue(self.call(name, **args))
                     self.assertRaises(PermissionError, self.call, name, **args)
 
-    def test_invalid_deadlines_and_missing_callback_support(self):
+    def test_invalid_deadlines_and_missing_admission_support(self):
         for invalid in [True, float("nan"), float("inf"), "11", None]:
             self.store.deadlines = (invalid,)
             self.assertRaises(PermissionError, self.call, key="lesson")
         self.store.deadlines = ()
-        self.service._module = lambda store, **kw: Module(
-            store, kw["guard"], kw["current"], clock=kw["clock"], on_expiry=lambda _: None)
+        self.service._module = lambda store, **kw: Module(store, **kw)
         self.assertRaises(PermissionError, self.call, key="lesson")
 
     def test_interleaved_outputs_do_not_share_deadlines(self):
@@ -193,10 +202,10 @@ class KnowledgeTests(unittest.TestCase):
         self.store.deadlines = ()
         self.service.knowledge_request(self.token, "knowledge_open", "lesson", before_send=second.append)
         self.now = 11
-        self.assertRaises(PermissionError, first[0])
+        first[0]()
         second[0]()
 
-    def test_portal_serialization_never_sends_expired_success_headers(self):
+    def test_portal_serialization_does_not_change_admitted_success_headers(self):
         self.store.deadlines = (11,)
         serializer = _during_encoding(lambda value: setattr(self, "now", 11))
         with _portal(self.service, self.token) as port, patch.object(portal, "json", serializer):
@@ -210,11 +219,12 @@ class KnowledgeTests(unittest.TestCase):
                     })
                     with http.getresponse() as reply:
                         body = reply.read()
-                        self.assertEqual(reply.status, 403)
+                        self.assertEqual(reply.status, 200)
                         self.assertEqual(int(reply.getheader("Content-Length")), len(body))
-                        self.assertEqual(json.loads(body), {"error": "Request unavailable."})
+                        self.assertTrue(json.loads(body))
+                self.assertRaises(PermissionError, self.call, name, **args)
 
-    def test_mcp_serialization_drops_structured_and_text_output(self):
+    def test_mcp_serialization_preserves_admitted_structured_and_text_output(self):
         self.store.deadlines = (11,)
         session = mcp._Session(self.service, self.token)
         for raw in _START:
@@ -224,7 +234,10 @@ class KnowledgeTests(unittest.TestCase):
             for name, args, _ in _READS:
                 self.now = 10
                 reply = session.respond(_rpc("tools/call", name=name, arguments=args))
-                self.assertEqual(reply, mcp._unavailable(1))
+                result = reply["result"]
+                self.assertEqual(result["structuredContent"], json.loads(result["content"][0]["text"]))
+                self.assertEqual(session.respond(_rpc("tools/call", name=name, arguments=args)),
+                                 mcp._unavailable(1))
 
     def test_portal_revocation_while_preparing_headers(self):
         finish = portal._Handler.end_headers
@@ -243,9 +256,10 @@ class KnowledgeTests(unittest.TestCase):
                     "Authorization": "Bearer " + self.token,
                 })
                 with http.getresponse() as reply:
-                    self.assertEqual(reply.status, 403)
-                    self.assertEqual(json.load(reply), {"error": "Request unavailable."})
+                    self.assertEqual(reply.status, 200)
+                    self.assertEqual(json.load(reply)["key"], "note")
         self.assertEqual(len(changes), 1)
+        self.assertRaises(PermissionError, self.call, key="note")
 
     def test_stdio_expiry_during_outer_encoding(self):
         self.store.deadlines = (11,)
@@ -263,61 +277,62 @@ class KnowledgeTests(unittest.TestCase):
                 mcp.run(self.service, self.token)
             replies = [json.loads(line) for line in output.getvalue().splitlines()]
             self.assertEqual(len(replies), 2)
-            self.assertEqual(replies[-1], mcp._unavailable(1))
+            self.assertIn("structuredContent", replies[-1]["result"])
+            self.assertRaises(PermissionError, self.call, name, **args)
 
-    def _deny_after_encoding(self, action):
+    def _during_delivery(self, action, *, key="lesson", blocked=False, denied_next=True):
         session = mcp._Session(self.service, self.token)
         for raw in _START:
             session.respond(raw)
-        raw = _rpc("tools/call", name="knowledge_open", arguments={"key": "lesson"})
-        self.assertIn("structuredContent", session.respond(raw)["result"])
+        raw = _rpc("tools/call", name="knowledge_open", arguments={"key": key})
+        initial = session.respond(raw)
+        self.assertIn("structuredContent", initial["result"])
         with patch.object(mcp, "json", _during_encoding(lambda _: action())):
-            self.assertEqual(session.respond(raw), mcp._unavailable(1))
+            self.assertEqual(session.respond(raw), mcp._unavailable(1) if blocked else initial)
+        self.assertEqual(session.respond(raw), mcp._unavailable(1) if denied_next else initial)
 
     def test_knowledge_change_during_encoding(self):
-        self._deny_after_encoding(lambda: setattr(self, "generation", 2))
+        self._during_delivery(lambda: setattr(self, "generation", 2), denied_next=False)
 
-    def test_withdrawal_during_final_session_check(self):
-        session = self.rights.session
-
-        def withdraw(token):
-            result = session(token)
-            self.generation += 1
-            return result
-
-        self._deny_after_encoding(lambda: setattr(self.rights, "session", withdraw))
-        self.assertEqual(self.generation, 2)
+    def test_no_final_session_check_or_catalog_load(self):
+        with patch.object(self.rights, "session", side_effect=AssertionError), patch.object(
+                self.catalog.db, "load", side_effect=AssertionError):
+            self._during_delivery(lambda: None, denied_next=False)
 
     def test_authority_binding_loss_during_encoding(self):
-        self._deny_after_encoding(self.binding.clear)
+        self._during_delivery(self.binding.clear)
 
     def test_rights_change_during_encoding(self):
-        self._deny_after_encoding(lambda: self.rights.change("reader", []))
+        self._during_delivery(lambda: self.rights.change("reader", []), key="note")
 
     def test_retirement_during_encoding(self):
-        self._deny_after_encoding(lambda: self.rights.retire("case"))
+        self._during_delivery(lambda: self.rights.retire("case"))
 
     def test_source_disappears_during_encoding(self):
-        self._deny_after_encoding(self.source.unlink)
+        self._during_delivery(self.source.unlink, blocked=True)
+
+    def test_delivery_context_change_during_encoding(self):
+        self._during_delivery(lambda: setattr(self.service, "domain", "other"), blocked=True)
 
     def test_session_loss_during_encoding(self):
         def drop_session():
             version, state = self.rights.store.load()
             state["sessions"].clear()
             self.rights.store.commit(version, state)
-        self._deny_after_encoding(drop_session)
+        self._during_delivery(drop_session)
 
     def test_catalog_change_during_encoding(self):
         def change_catalog():
             version, data = self.catalog.db.load()
+            data["items"]["case"]["online"] = False
             self.catalog.db.commit(version, data)
-        self._deny_after_encoding(change_catalog)
+        self._during_delivery(change_catalog)
 
     def test_module_failure_does_not_break_pdf_search(self):
-        self.store.generation = lambda: 1 / 0
+        self.store.basis = lambda: 1 / 0
         self.assertRaises(PermissionError, self.call, key="lesson")
         self.rights.change("reader", [])
-        result = mcp.invoke(self.service, self.token, "search", {"query": "x", "mode": "exact"})
+        result = mcp.invoke(self.service, self.rights.issue("reader"), "search", {"query": "x", "mode": "exact"})
         self.assertEqual(result["hits"], [])
 
     def test_operator_binding(self):
@@ -330,7 +345,7 @@ class KnowledgeTests(unittest.TestCase):
                    "craft_knowledge.core": SimpleNamespace(Knowledge=Module)}
         with patch.dict(os.environ, env), patch.dict(sys.modules, modules):
             service = knowledge_service(self.catalog)
-            self.assertEqual(service.knowledge_request(self.token, "knowledge_open", "lesson")["key"],
+            self.assertEqual(service.knowledge_request(self.rights.issue("reader"), "knowledge_open", "lesson")["key"],
                              "lesson")
             os.environ["CRAFT_CUSTOMER"] = ""
             self.assertRaises(ValueError, knowledge_service, self.catalog)

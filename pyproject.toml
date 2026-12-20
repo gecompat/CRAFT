@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "craft-evidence"
-version = "0.2.0.dev0"
+version = "0.2.0.dev1"
 description = "An isolated PDF search pilot with page-level evidence"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 dependencies = [
-  "craft-evidence-shared==0.2.0.dev0",
+  "craft-evidence-shared==0.2.0.dev1",
   "cryptography>=44",
   "pymssql>=2.3,<3",
   "reportlab>=4,<6"

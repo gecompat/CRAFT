@@ -6,6 +6,7 @@ from contextlib import closing
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
 import secrets
 from functools import wraps
@@ -15,9 +16,11 @@ import time
 import uuid
 
 import numpy as np
-from craft_shared.documents import contains_phrase, extract_pdf, virtual_chunks
+from craft_shared.documents import extract_pdf, virtual_chunks
 from craft_shared.governor import Governor
 from craft_shared.policy import Route, Limits, Policy, Step
+from craft_shared.request import RequestScope
+from .authority import identifier, identifiers, resolve_session, window
 from .store import dump_snapshot, read_snapshot
 
 PROFILES = {"A": "e5-small-fd1525a9:prefix-v1:mean:384:cos:v1",
@@ -25,6 +28,7 @@ PROFILES = {"A": "e5-small-fd1525a9:prefix-v1:mean:384:cos:v1",
 
 
 _request = ContextVar("request", default="")
+_binding = ContextVar("binding")
 
 
 def measured(method):
@@ -36,7 +40,13 @@ def measured(method):
         start = time.monotonic()
         outcome = "failed"
         try:
-            result = method(self, *args, **kwargs)
+            with RequestScope() as scope:
+                active = _binding.set(scope)
+                try:
+                    result = method(self, *args, **kwargs)
+                    scope.check()
+                finally:
+                    _binding.reset(active)
             outcome = "completed"
             return result
         finally:
@@ -53,13 +63,31 @@ def digest(data):
     return sha256(data).hexdigest()
 
 
-def source(root, name):
+def _source_path(root, name):
     if not name or Path(name).name != name or any(x in name for x in ("/", "\\", ":", "\0")):
         raise ValueError("Invalid source reference")
     path = root / name
     if path.is_symlink() or path.resolve().parent != root or not path.is_file():
         raise ValueError("Unavailable source")
-    return path.read_bytes()
+    return path
+
+
+def _stamp(info):
+    # Windows path and handle APIs can disagree on the meaning of ctime.
+    change = getattr(info, "st_birthtime_ns", None) if os.name == "nt" else info.st_ctime_ns
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, change
+
+
+def source(root, name, *, expected=None):
+    path = _source_path(root, name)
+    with path.open("rb") as stream:
+        if expected is not None and _stamp(os.fstat(stream.fileno())) != expected:
+            raise PermissionError("Changed source")
+        data = stream.read()
+        if expected is not None and (_stamp(os.fstat(stream.fileno())) != expected
+                                     or _stamp(path.stat()) != expected):
+            raise PermissionError("Changed source")
+        return data
 
 
 def similarity(question, passage):
@@ -81,7 +109,11 @@ def _authority(state):
     if (not state.get("issuer") or not state.get("grants")
             or type(state.get("revision")) is not int or state["revision"] < 1):
         raise PermissionError("Unconfirmed authority")
-    return {name: state[name] for name in ("issuer", "revision", "grants", "retired")}
+    rights = {name: state[name] for name in ("issuer", "revision", "grants", "retired")}
+    for name in ("memberships", "groups", "denied", "validity"):
+        if name in state:
+            rights[name] = state[name]
+    return rights
 
 
 @dataclass(frozen=True)
@@ -106,19 +138,41 @@ class Rights:
         self.store = store
 
     def change(self, actor, documents):
+        """Replace direct grants only. Restrictions and memberships are independent."""
+        identifier(actor)
         version, state = self.store.load()
         if not version:
             state.update(issuer=uuid.uuid4().hex, revision=0, retired=[])
         if not state.get("issuer"):
             raise PermissionError("Reconcile legacy authority before use")
         state["revision"] += 1
-        state.setdefault("grants", {})[actor] = sorted(set(documents))
+        state.setdefault("grants", {})[actor] = sorted(identifiers(documents))
         if set(state["grants"][actor]).intersection(state["retired"]):
             raise PermissionError("Retired document identifier")
-        # Old sessions must be renewed after any reduction of scope.
-        for ticket in state.get("sessions", {}).values():
-            if ticket["actor"] == actor:
-                ticket["scope"] = sorted(set(ticket["scope"]) & set(documents))
+        return self.store.commit(version, state)
+
+    def group(self, name, documents):
+        """Replace one group's document grants without changing its members."""
+        version, state = self.store.load()
+        _authority(state)
+        labels = identifiers(documents)
+        if labels.intersection(state["retired"]):
+            raise PermissionError("Retired document identifier")
+        state.setdefault("groups", {})[identifier(name)] = sorted(labels)
+        state["revision"] += 1
+        return self.store.commit(version, state)
+
+    def policy(self, actor, *, groups=(), denied=(), valid_from=None, valid_until=None):
+        """Replace a reader's memberships, absolute denials and overall access window."""
+        version, state = self.store.load()
+        _authority(state)
+        names = identifiers(groups)
+        if identifier(actor) not in state["grants"] or not names <= state.get("groups", {}).keys():
+            raise ValueError("Unknown reader or group")
+        state.setdefault("memberships", {})[actor] = sorted(names)
+        state.setdefault("denied", {})[actor] = sorted(identifiers(denied))
+        state.setdefault("validity", {})[actor] = window(valid_from, valid_until)
+        state["revision"] += 1
         return self.store.commit(version, state)
 
     def retire(self, label):
@@ -127,9 +181,10 @@ class Rights:
             return
         state["retired"].append(label)
         state["revision"] += 1
-        for labels in state["grants"].values():
-            if label in labels:
-                labels.remove(label)
+        for grants in (state["grants"], state.get("groups", {})):
+            for labels in grants.values():
+                if label in labels:
+                    labels.remove(label)
         self.store.commit(version, state)
 
     def recover(self, control: RecoveryControl):
@@ -140,10 +195,12 @@ class Rights:
 
     def issue(self, actor):
         version, state = self.store.load()
+        if identifier(actor) not in state.get("grants", {}):
+            raise PermissionError()
         token = secrets.token_urlsafe(32)
+        now = self.store.now()
         state.setdefault("sessions", {})[digest(token.encode())] = {
-            "actor": actor, "scope": state["grants"][actor], "start": time.time(),
-            "last": time.time()}
+            "actor": actor, "start": now, "last": now}
         self.store.commit(version, state)
         return token
 
@@ -154,19 +211,16 @@ class Rights:
         """Bind actor and effective scope to the same live authority snapshot."""
         for _ in range(5):
             version, state = self.store.load()
-            session = state.get("sessions", {}).get(digest(token.encode()))
-            now = time.time()
-            if (not session or session["actor"] not in state["grants"]
-                    or not (0 <= now-session["last"] < 900 and 0 <= now-session["start"] < 28800)):
-                raise PermissionError()
-            allowed = set(session["scope"]) & set(state["grants"].get(session["actor"], []))
+            now = self.store.now()
+            result = resolve_session(state, token, now)
+            session = state["sessions"][digest(token.encode())]
             if touch and now - session["last"] > 1:
                 session["last"] = now
                 try:
                     self.store.commit(version, state)
                 except RuntimeError:
                     continue
-            return session["actor"], allowed, state["issuer"], state["revision"]
+            return result
         raise PermissionError()
 
 
@@ -195,11 +249,6 @@ class Catalog:
                 or selection.max_tokens < 512):
             raise PermissionError("No compatible local route")
 
-    def _active(self, state, scope):
-        for label, item in state.get("items", {}).items():
-            if label in scope and item.get("online", False):
-                yield label, item
-
     def preview(self, target):
         if target not in PROFILES:
             raise ValueError("Unknown profile")
@@ -216,12 +265,15 @@ class Catalog:
         self.checkpoint("switch")
         self.db.commit(generation, state)
 
-    def _encode(self, text, profile, query, guard):
+    def _model_guard(self, profile):
+        return _binding.get().guard(lambda: profile in self.available & self.allowed_profiles)
+
+    def _encode(self, text, profile, query):
         if profile not in self.available & self.allowed_profiles or not self.model:
             raise ValueError("Profile unavailable")
         with self.governor.slot(_request.get() + "/" + uuid.uuid4().hex,
                                 kind="interactive" if query else "background",
-                                allowed=guard, timeout=60) as lease:
+                                allowed=self._model_guard(profile), timeout=60) as lease:
             lease.check()
             self._authorize_route("query" if query else "index")
             start = time.monotonic()
@@ -231,16 +283,31 @@ class Catalog:
             lease.check()
         return {"vector": vector, "profile": PROFILES[profile]}
 
+    def _admit_input(self, label, guard, *, name=None):
+        # Inspect metadata only until the operator admits this independent job.
+        generation, previous = self.db.candidate(label)
+        if name is None:
+            name = previous
+        if not name:
+            raise PermissionError()
+        stamp = _stamp(_source_path(self.root, name).stat())
+        if guard() is not True:
+            raise PermissionError()
+        version, state = self.db.load()
+        if version != generation or label in state.get("deleted", []):
+            raise PermissionError("Unavailable generation")
+        data = source(self.root, name, expected=stamp)
+        if self.db.candidate(label)[0] != version:
+            raise PermissionError("Changed generation")
+        return version, state, data, stamp
+
     @measured
     def ingest(self, label, name, *, pipeline="v1", guard=lambda: True):
         """Keep unfinished page results separate from the published collection."""
-        if not guard():
-            raise PermissionError()
-        data = source(self.root, name)
+        if not name:
+            raise ValueError("Invalid source reference")
+        version, state, data, stamp = self._admit_input(label, guard, name=name)
         revision = digest(data)
-        version, state = self.db.load()
-        if label in state.get("deleted", []):
-            raise PermissionError("Retired document identifier")
         old = state.setdefault("items", {}).get(label)
         if old and (revision, pipeline, name) == (old["revision"], old["pipeline"], old["file"]) and old["online"]:
             return revision
@@ -261,17 +328,16 @@ class Catalog:
         if old and old["pipeline"] == pipeline and old["profile"] == profile:
             cache.update({p["digest"]: p["embedding"] for p in old["pages"]})
         for chunk in chunks:
-            if not guard():
-                raise PermissionError()
+            _binding.get().check()
             if chunk["digest"] not in cache:
-                cache[chunk["digest"]] = self._encode(chunk["text"], profile, False, guard)
+                cache[chunk["digest"]] = self._encode(chunk["text"], profile, False)
                 version = self.db.commit(version, state)
             chunk["embedding"] = cache[chunk["digest"]]
             chunk["anchor"] = digest(json.dumps(
                 [label, revision, pipeline, profile, chunk["anchor"]]).encode())
             self.checkpoint("page")
-        if (not guard() or profile not in self.available & self.allowed_profiles
-                or digest(source(self.root, name)) != revision):
+        if (profile not in self.available & self.allowed_profiles
+                or digest(source(self.root, name, expected=stamp)) != revision):
             raise PermissionError()
         state["items"][label] = {"revision": revision, "file": name, "profile": profile,
                                  "pages": chunks, "pipeline": pipeline, "online": True}
@@ -282,15 +348,15 @@ class Catalog:
     @measured
     def rebuild(self, label, profile, *, guard):
         """Publish a new profile only after all stored inputs were processed."""
-        generation, state = self.db.load()
+        generation, state, data, stamp = self._admit_input(label, guard)
         item = state["items"][label]
-        if not guard() or not item["online"] or profile not in PROFILES:
+        if not item["online"] or profile not in PROFILES or digest(data) != item["revision"]:
             raise PermissionError()
         for page in item["pages"]:
-            page["embedding"] = self._encode(page["text"], profile, False, guard)
+            page["embedding"] = self._encode(page["text"], profile, False)
             self.checkpoint("rebuild")
-        if (not guard() or profile not in self.available & self.allowed_profiles
-                or digest(source(self.root, item["file"])) != item["revision"]):
+        if (profile not in self.available & self.allowed_profiles
+                or digest(source(self.root, item["file"], expected=stamp)) != item["revision"]):
             raise PermissionError()
         item["profile"] = profile
         self.db.commit(generation, state)
@@ -308,96 +374,82 @@ class Catalog:
     def search(self, token, query, mode="hybrid"):
         if mode not in ("exact", "semantic", "hybrid") or not query.strip() or len(query) > 1024:
             raise ValueError("Invalid search")
-        permitted = self.rights.check(token, touch=True)
-        generation, state = self.db.load()
-        items = dict(self._active(state, permitted))
-        profiles = {item["profile"] for item in items.values()}
-        selected = profiles & self.available & self.allowed_profiles
-        partial = bool(profiles - selected) and mode != "exact"
-        rankings = []
-        if mode != "semantic":
-            matches = [p["anchor"] for item in items.values() for p in item["pages"]
-                       if contains_phrase(p["blocks"], query)]
-            rankings.append(sorted(matches))
-        if mode != "exact":
-            for profile in sorted(selected):
-                self.checkpoint("before_model")
-                def guard():
-                    return (selected <= self.available & self.allowed_profiles and
-                            items.keys() <= self.rights.check(token))
-                question = self._encode(query, profile, True, guard)
-                scores = [(similarity(question, p["embedding"]), p["anchor"])
-                          for item in items.values() if item["profile"] == profile
-                          for p in item["pages"]]
-                rankings.append([a for _, a in sorted(scores, reverse=True)])
-        scores = Counter()
-        for ranking in rankings:
-            for rank, anchor in enumerate(ranking, 1):
-                scores[anchor] += 1/(60+rank)
-        # A rank-one singleton in a small partition otherwise wins every
-        # tie by identifier. Re-score tied candidates in one transient
-        # space. Never compare raw distances from different indexes.
+        with self.db.request(self.rights.store, token, action="search", query=query,
+                             fulltext=mode == "hybrid") as request:
+            self.checkpoint("after_scope")
+            profiles = set(request.profiles)
+            selected = profiles & self.available & self.allowed_profiles
+            rankings = []
+            if mode != "semantic":
+                rankings.append(request.exact())
+            if mode == "hybrid":
+                self.checkpoint("between_branches")
+                rankings.append(request.fulltext())
+            if mode != "exact":
+                for profile in sorted(selected):
+                    self.checkpoint("before_model")
+                    question = self._encode(query, profile, True)
+                    rankings.append(request.semantic(profile, question))
+            scores = Counter()
+            for ranking in rankings:
+                for rank, anchor in enumerate(ranking, 1):
+                    scores[anchor] += 1 / (60 + rank)
+            pages = request.details(list(scores)) if scores else []
+
         tie_scores = {}
         if mode != "exact" and len(selected) > 1:
             frequencies = Counter(scores.values())
-            tied = [p for item in items.values() for p in item["pages"]
-                    if scores[p["anchor"]] and frequencies[scores[p["anchor"]]] > 1]
+            tied = [page for page in pages if frequencies[scores[page["anchor"]]] > 1]
             if tied:
-                # Use the last authorized query vector, with its own profile.
-                with self.governor.slot(_request.get() + "/" + uuid.uuid4().hex, kind="interactive",
-                                        allowed=guard, timeout=60) as lease:
+                # Compare tied passages in one transient space, using the last
+                # query vector and its profile. Never compare raw index scores.
+                with self.governor.slot(_request.get() + "/" + uuid.uuid4().hex,
+                                        kind="interactive", allowed=self._model_guard(profile),
+                                        timeout=60) as lease:
                     lease.check()
                     self._authorize_route("rerank")
                     start = time.monotonic()
-                    vectors = self.model.encode([p["text"] for p in tied], profile)
-                    lease.record(model_seconds=time.monotonic()-start)
+                    vectors = self.model.encode([p["passage"] for p in tied], profile)
+                    lease.record(model_seconds=time.monotonic() - start)
                     self.stats["reranked"] += len(tied)
                     lease.check()
-                    for p, vector in zip(tied, vectors, strict=True):
-                        tie_scores[p["anchor"]] = similarity(
+                    for page, vector in zip(tied, vectors, strict=True):
+                        tie_scores[page["anchor"]] = similarity(
                             question, {"profile": PROFILES[profile], "vector": vector})
-        self.checkpoint("before_output")
-        current = self.rights.check(token)
-        if (not items.keys() <= current or generation != self.db.load()[0]
-                or (mode != "exact" and not selected <= self.available & self.allowed_profiles)):
-            raise PermissionError()
         hits = []
-        for label, item in items.items():
-            for page in item["pages"]:
-                if page["anchor"] in scores:
-                    hits.append({"document": label, "revision": item["revision"],
-                                 "page": page["page"], "text": page["evidence"],
-                                 "anchor": page["anchor"], "score": scores[page["anchor"]],
-                                 "summary": page["evidence"].splitlines()[-1][:160],
-                                 "summary_origin": "machine-extracted"})
-        return {"hits": sorted(hits, key=lambda h: (
-                    -h["score"], -tie_scores.get(h["anchor"], 0), h["anchor"])),
-                "partial": partial}
+        for page in pages:
+            hit = {k: page[k] for k in ("document", "revision", "page", "text", "anchor")}
+            hit.update(score=scores[page["anchor"]], summary=page["text"].splitlines()[-1][:160],
+                       summary_origin="machine-extracted")
+            hits.append(hit)
+        hits.sort(key=lambda hit: (
+            -hit["score"], -tie_scores.get(hit["anchor"], 0), hit["anchor"]))
+        self.checkpoint("before_output")
+        if mode != "exact" and not selected <= self.available & self.allowed_profiles:
+            raise PermissionError("Model route unavailable")
+        return {"hits": hits, "partial": bool(profiles - selected) and mode != "exact"}
 
     @measured
     def open(self, token, anchor):
         import pypdfium2 as pdfium
         from craft_shared.documents import _PDF_LOCK
-        version, state = self.db.load()
-        for label, item in self._active(state, self.rights.check(token, touch=True)):
-            for p in item["pages"]:
-                if not secrets.compare_digest(p["anchor"], anchor):
-                    continue
-                try:
-                    data = source(self.root, item["file"])
-                except (ValueError, OSError):
-                    raise PermissionError() from None
-                if digest(data) != item["revision"]:
-                    raise PermissionError()
-                with _PDF_LOCK, closing(pdfium.PdfDocument(data)) as pdf, closing(pdf[p["page"]-1]) as page:
-                    buf = io.BytesIO()
-                    with closing(page.render(scale=1.5)) as bitmap:
-                        bitmap.to_pil().save(buf, "PNG")
-                if label not in self.rights.check(token) or version != self.db.load()[0]:
-                    raise PermissionError()
-                return {"document": label, "page": p["page"], "revision": item["revision"], "anchor": anchor,
-                        "text": p["evidence"], "image": base64.b64encode(buf.getvalue()).decode()}
-        raise PermissionError()
+        with self.db.request(self.rights.store, token, action="open") as request:
+            self.checkpoint("after_scope")
+            page = request.open(anchor)
+        try:
+            data = source(self.root, page["file"])
+        except (ValueError, OSError):
+            raise PermissionError() from None
+        if digest(data) != page["revision"]:
+            raise PermissionError()
+        with _PDF_LOCK, closing(pdfium.PdfDocument(data)) as pdf, closing(pdf[page["page"]-1]) as view:
+            buf = io.BytesIO()
+            with closing(view.render(scale=1.5)) as bitmap, closing(bitmap.to_pil()) as image:
+                image.save(buf, "PNG")
+        result = {k: page[k] for k in ("document", "revision", "page", "anchor", "text")}
+        result["image"] = base64.b64encode(buf.getvalue()).decode()
+        self.checkpoint("before_output")
+        return result
 
     def remove(self, label):
         """Retire an identifier without touching the operator's original file."""
@@ -425,7 +477,7 @@ class Catalog:
         if key == control_key or self.db is self.rights.store:
             raise ValueError("Separate keys and stores required")
         package = read_snapshot(directory, key)
-        with self.db.pinned() as (version, live), self.rights.store.pinned() as (_, state):
+        with self.rights.store.pinned() as (_, state), self.db.pinned() as (version, live):
             rights = _authority(state)
             if live.get("pending"):
                 # Only unpublished page progress may lag behind the source.

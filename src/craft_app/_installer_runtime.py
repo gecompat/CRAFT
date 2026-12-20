@@ -22,7 +22,7 @@ def main():
             import craft_app.__main__  # noqa: F401
             if "knowledge" in config.get("modules", []):
                 from craft_knowledge.core import Knowledge
-                if "on_expiry" not in signature(Knowledge).parameters:
+                if not {"basis", "released"} <= signature(Knowledge).parameters.keys():
                     raise ValueError
     except NetworkError as error:
         print(json.dumps({"error": str(error)}))

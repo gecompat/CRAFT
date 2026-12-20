@@ -84,7 +84,6 @@ class KnowledgeValidityTests(unittest.TestCase):
         self.revision = digest(data)
         rights = Rights(Store())
         rights.change("reader", [])
-        self.token = rights.issue("reader")
         self.catalog = Catalog(Store(), rights, tmp.name)
         item = dict(file=note.name, revision=self.revision, online=True)
         self.catalog.db.commit(0, {"items": {"private-case": item}})
@@ -100,6 +99,8 @@ class KnowledgeValidityTests(unittest.TestCase):
     @contextmanager
     def clients(self, deadline=None):
         self.clock = Clock()
+        with patch.object(self.catalog.rights.store, "now", side_effect=self.clock):
+            self.token = self.catalog.rights.issue("reader")
         db = KnowledgeStore()
         bind_authority(db, self.catalog.rights.store.load()[1]["issuer"])
         self.kb = Knowledge(db, clock=self.clock)
@@ -167,7 +168,7 @@ class KnowledgeValidityTests(unittest.TestCase):
     def test_simultaneous_withdrawal_in_existing_sessions(self):
         for method in _METHODS:
             with self.subTest(method=method), self.clients() as clients:
-                args, _ = self.case(method)
+                args, expected = self.case(method)
                 revoked = []
 
                 def withdraw():
@@ -186,8 +187,10 @@ class KnowledgeValidityTests(unittest.TestCase):
                     calls = {name: pool.submit(clients.call, name, method, args)
                              for name in _CHANNELS}
                     for name, result in calls.items():
-                        self.assert_response(name, result.result())
+                        self.assert_response(name, result.result(), expected)
                 self.assertEqual(revoked, [True])
+                self.catalog.checkpoint = lambda step: None
+                self.check_all(clients, False)
 
     def change_access(self, reason):
         if reason == "withdraw":
@@ -205,14 +208,15 @@ class KnowledgeValidityTests(unittest.TestCase):
                             if reason != "withdraw":
                                 # Time advances at the same boundary, still within the grant.
                                 self.check_at_output(clients, channel, method, args, "valid", expected)
-                            self.check_at_output(clients, channel, method, args, reason)
+                            self.check_at_output(clients, channel, method, args, reason, expected)
+                            self.check_all(clients, False)
 
                 for method, field in (("knowledge_search", "hits"), ("knowledge_skills", "skills")):
                     with self.subTest(mixed=method, channel=channel, reason=reason):
                         with self.clients(reason) as clients:
                             self.check_mixed_list(clients, channel, method, field, reason)
 
-    def check_at_output(self, clients, channel, method, args, reason, expected=None):
+    def check_at_output(self, clients, channel, method, args, reason, expected):
         changes = []
 
         def checkpoint(step):
@@ -238,8 +242,8 @@ class KnowledgeValidityTests(unittest.TestCase):
         surviving = ({"key": other, "text": text} if field == "hits"
                      else {"key": skill, "name": "Seal test"})
         self.assertCountEqual(body[field], original[field] + [surviving])
-        # Never salvage part of a stale response. A fresh request sees the survivor.
-        self.check_at_output(clients, channel, method, args, reason)
+        # A running request keeps the whole response. A fresh request sees the survivor.
+        self.check_at_output(clients, channel, method, args, reason, body)
         self.assert_response(channel, clients.call(channel, method, args), {field: [surviving]})
 
     def test_expiry_or_withdrawal_after_response_encoding(self):
@@ -248,7 +252,7 @@ class KnowledgeValidityTests(unittest.TestCase):
                 for method in _METHODS:
                     with self.subTest(reason=reason, channel=channel, method=method):
                         with self.clients(reason) as clients:
-                            args, _ = self.case(method)
+                            args, expected = self.case(method)
                             module = mcp if channel == "mcp" else portal
                             encoded = []
 
@@ -264,7 +268,8 @@ class KnowledgeValidityTests(unittest.TestCase):
                                 codec.dumps.side_effect = encode
                                 response = clients.call(channel, method, args)
                             self.assertEqual(encoded, [True])
-                            self.assert_response(channel, response)
+                            self.assert_response(channel, response, expected)
+                            self.check_all(clients, False)
 
     def test_concurrent_requests_have_independent_deadlines(self):
         for deadline in ("source", "release"):
@@ -284,7 +289,11 @@ class KnowledgeValidityTests(unittest.TestCase):
                             expired = pool.submit(clients.call, expiring, "knowledge_open",
                                                   {"key": self.release})
                             live = pool.submit(clients.call, valid, "knowledge_open", {"key": other})
-                            self.assert_response(expiring, expired.result())
+                            self.assert_response(expiring, expired.result(),
+                                                 {"key": self.release, "text": _TEXT})
                             self.assert_response(valid, live.result(),
                                                  {"key": other, "text": "Inspect the regulator"})
                         self.assertEqual(self.clock.now, _DEADLINE)
+                        self.catalog.checkpoint = lambda step: None
+                        self.assert_response(expiring, clients.call(
+                            expiring, "knowledge_open", {"key": self.release}))

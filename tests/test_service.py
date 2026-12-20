@@ -36,20 +36,25 @@ class LifecycleTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 self.catalog.search(self.token, "SUED-417", "exact")
 
-    def test_lost_grant_does_not_revive_with_later_regrant(self):
+    def test_each_request_uses_current_grants_without_a_new_login(self):
         self.rights.change("reader", [])
-        self.rights.change("reader", ["Süd"])
         self.assertEqual(self.catalog.search(self.token, "SUED-417", "exact")["hits"], [])
+        self.rights.change("reader", ["Süd"])
+        self.assertEqual(len(self.catalog.search(self.token, "SUED-417", "exact")["hits"]), 1)
         fresh = self.rights.issue("reader")
         self.assertEqual(len(self.catalog.search(fresh, "SUED-417", "exact")["hits"]), 1)
 
-    def test_access_revoked_before_output(self):
+    def test_access_revoked_before_output_applies_to_the_next_request(self):
         def revoke(step):
             if step == "before_output":
                 self.rights.change("reader", [])
         self.catalog.checkpoint = revoke
+        hits = self.catalog.search(self.token, "SUED-417", "exact")["hits"]
+        self.assertEqual([h["document"] for h in hits], ["Süd"])
+        self.catalog.checkpoint = lambda step: None
+        self.assertFalse(self.catalog.search(self.token, "SUED-417", "exact")["hits"])
         with self.assertRaises(PermissionError):
-            self.catalog.search(self.token, "SUED-417", "exact")
+            self.catalog.open(self.token, hits[0]["anchor"])
 
     def test_snapshot_without_authority_stays_closed(self):
         key = bytes(range(32))

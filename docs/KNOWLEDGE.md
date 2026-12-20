@@ -2,6 +2,8 @@
 
 The optional [CRAFT Knowledgebase](https://github.com/gecompat/CRAFT_Knowledgebase) adds statements and lookup skills to the [local PDF pilot](PILOT.md). A workshop might share “Check the valve model before applying frost instructions” while keeping its maintenance record private. Use synthetic data only.
 
+The same [request rules](RECOVERY.md#when-access-changes) apply to PDF and knowledge reads. A permission change affects the next independent request.
+
 ## Check the adapter
 
 After [installing the base packages](PILOT.md#install-the-two-packages), run this command from the application checkout.
@@ -14,7 +16,7 @@ These tests use a simulated knowledge module and real application sessions. They
 
 ## Connect a prepared pilot
 
-Install the reviewed local Knowledgebase checkout in the same disposable Python environment. In this example the three project directories are siblings.
+Install the matching local Knowledgebase checkout (`0.1.1.dev0`, SQLite JSON functions required) in the same disposable Python environment. In this example the three project directories are siblings.
 
 ```sh
 python -m pip install ../CRAFT_Knowledgebase
@@ -62,10 +64,10 @@ Both interfaces use the same operations. The HTTP path is a slash followed by th
 | `knowledge_run` | `{"key":"…"}` | Skill key and current answer |
 | `knowledge_skill` | `{"key":"…"}` | Skill key, name and target statement reference |
 
-Use the key from a permitted search or skill list. A key grants no access. The service derives the actor from the live session, checks scope and source revision and rejects changes detected before output. A separately approved statement can survive loss of access to the underlying case. A changed, missing or retired original blocks the statement. A withdrawn release cannot be retrieved by reusing an old key.
+Use the key from a permitted search or skill list. A key grants no access. Each of the five calls binds the session identity, effective permissions, source revisions and time once. A separately approved statement can survive loss of access to the underlying case. It still needs a valid origin. A new request cannot retrieve a withdrawn release with an old key.
 
-All five operations require a module with the explicit `on_expiry` callback. If the module lacks it, knowledge requests fail closed. Search and skill lists omit entries already expired at selection. The earliest finite deadline among the selected entries' sources and releases applies to the whole response. If that deadline arrives before handoff, the portal sends a generic 403 and MCP reports an unavailable result.
+The adapter records the knowledge identity, generation and issuer before admitting the SQL request. The knowledge module verifies the same generation before selecting statements or skills at the SQL cutoff. An inconsistent generation or incompatible module blocks access. Only an independently approved release can use origin verification without case rights.
 
-The portal buffers the status, headers and body together. Standard output uses a complete JSON-RPC line. CRAFT checks the catalog, source files, rights, live session, knowledge generation and deadline again after preparing the response. These checks span independent stores and cannot provide an atomic snapshot or recall bytes already handed to the transport.
+Search and skill lists omit results already expired at admission. A withdrawal, grant or deadline crossed during selection or response encoding affects the next call. The portal buffers the status, headers and body together. Standard output uses a complete JSON-RPC line. A changed delivery context or a missing or physically altered original still blocks handoff.
 
 The client has no tools for granting permissions, publishing, recording interactions or calling external services. Skills return live statements and cannot execute arbitrary code. Reload after changes. Revocation blocks subsequent authorized reads but cannot recall text already delivered. Close the session and dispose of its isolated test resources when finished.

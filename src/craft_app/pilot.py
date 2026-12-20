@@ -123,59 +123,68 @@ def run(work, windows):
     anchor = nord["pages"][1]["anchor"]
     key = secrets.token_bytes(32)
     snapshot = work / "export"
-    for barrier in ["before_model", "before_output"]:
+    for barrier in ["between_branches", "before_model", "before_output"]:
         auth.change("V", both)
-        old = auth.issue("V")
-        require(service.open(old, anchor)["page"] == 2, "Temporary grant")
+        require(service.open(v, anchor)["page"] == 2, "Temporary grant")
         if barrier == "before_output":
             service.export(snapshot, key)
 
-        def revoke(step):
-            if step == barrier:
-                auth.change("V", ["Süd"])
-        service.checkpoint = revoke
-        calls = service.stats["queries"]
-        with rejected(PermissionError):
-            service.search(old, "Einlassventil", "semantic")
-        if barrier == "before_model":
-            require(calls == service.stats["queries"], "No model call after revocation")
-        service.checkpoint = lambda _: None
-        with rejected(PermissionError):
-            service.open(old, anchor)
-        require(not service.search(old, "NORD-417", "exact")["hits"], "Old session")
-    report["revocation"] = "passed"
-    # Keep both channels alive across a grant reduction. The browser-side
-    # request crosses the barrier just as the live scope is reduced.
-    auth.change("V", both)
-    ticket = auth.issue("V")
-    with _http(service, ticket) as http, _mcp(command, env, ticket) as mcp:
+        for before, after in ((both, ["Süd"]), (["Süd"], both)):
+            changed = []
+
+            def switch(step):
+                if step == barrier and not changed:
+                    auth.change("V", after)
+                    changed.append(step)
+
+            service.checkpoint = switch
+            try:
+                running = service.search(v, "Einlassventil")
+            finally:
+                service.checkpoint = lambda _: None
+            require(changed == [barrier], "Expected request boundary")
+            require({h["document"] for h in running["hits"]} == set(before), "Active request changed")
+            require(bool(service.search(v, "NORD-417", "exact")["hits"]) == ("Nord" in after),
+                    "Next search used a stale grant")
+            if "Nord" not in after:
+                with rejected(PermissionError):
+                    service.open(v, anchor)
+    report["request_scope"] = "passed"
+    # Keep both channels alive across a grant reduction and a regrant.
+    with _http(service, v) as http, _mcp(command, env, v) as mcp:
         for search in (http, mcp):
             require({h["document"] for h in search()["hits"]} == set(both), "Initial scope")
-        service.checkpoint = revoke
-        try:
-            with rejected(PermissionError):
-                http()
-        finally:
-            service.checkpoint = lambda _: None
-        for search in (http, mcp):
-            require({h["document"] for h in search()["hits"]} == {"Süd"}, "Stale channel")
+        for before, after in ((both, ["Süd"]), (["Süd"], both)):
+            service.checkpoint = lambda step: auth.change("V", after) if step == "before_output" else None
+            try:
+                require({h["document"] for h in http()["hits"]} == set(before), "Active HTTP request")
+            finally:
+                service.checkpoint = lambda _: None
+            for search in (http, mcp):
+                require({h["document"] for h in search()["hits"]} == set(after), "Stale channel")
+    auth.change("V", ["Süd"])
     report["live_channels"] = "passed"
     if windows:
         return report
     print("Testing load and resumability", flush=True)
     report["capacity"] = check_pool(connect)
     report["load"] = measure(service, tokens, command, env)
-    variants = Catalog(Store(), auth, source, service.model, service.governor)
+    # The disposable in-memory variants need a matching in-memory authority.
+    local = Rights(Store())
+    local.change("U", both)
+    local.change("V", ["Süd"])
+    reader = local.issue("U")
+    variants = Catalog(Store(), local, source, service.model, service.governor)
     variants.ingest("Nord", "nord.pdf")
     variants.ingest("Nord", "nord-title.pdf")
     require(variants.stats["ocr"] == 1 and variants.stats["passages"] == 4,
             "Reuse OCR but replace context-sensitive vectors")
     with rejected(PermissionError):
-        variants.open(u, anchor)
+        variants.open(reader, anchor)
     variants.ingest("Nord", "nord-v2.pdf")
-    require(variants.search(u, "NORD-417", "exact")["hits"][0]["page"] == 3, "Shifted page")
+    require(variants.search(reader, "NORD-417", "exact")["hits"][0]["page"] == 3, "Shifted page")
     for pipeline, expected in (("v1", 3), ("v2", 5)):
-        resumed = Catalog(Store(), auth, source, service.model, service.governor)
+        resumed = Catalog(Store(), local, source, service.model, service.governor)
         visits = []
         def stop(step):
             visits.append(step)
@@ -184,7 +193,7 @@ def run(work, windows):
         resumed.checkpoint = stop
         with rejected(InterruptedError):
             resumed.ingest("Nord", "nord-v2.pdf")
-        require(not resumed.search(u, "NORD-417", "exact")["hits"], "Unpublished")
+        require(not resumed.search(reader, "NORD-417", "exact")["hits"], "Unpublished")
         resumed.checkpoint = lambda _: None
         resumed.ingest("Nord", "nord-v2.pdf", pipeline=pipeline)
         require(resumed.stats["passages"] == expected, "Checkpoint compatibility")
@@ -205,9 +214,9 @@ def run(work, windows):
     # A second physical occurrence has its own independent permissions.
     shutil.copyfile(source / "nord.pdf", source / "copy.pdf")
     variants.ingest("Copy", "copy.pdf")
-    require(len(variants.search(u, "NORD-417", "exact")["hits"]) == 1, "Hidden copy")
-    auth.change("V", ["Copy", "Süd"])
-    separate = auth.issue("V")
+    require(len(variants.search(reader, "NORD-417", "exact")["hits"]) == 1, "Hidden copy")
+    local.change("V", ["Copy", "Süd"])
+    separate = local.issue("V")
     require([h["document"] for h in variants.search(separate, "NORD-417", "exact")["hits"]]
             == ["Copy"], "Wrong source")
     (source / "copy.pdf").unlink()
@@ -216,7 +225,6 @@ def run(work, windows):
     shutil.copyfile(source / "sued.pdf", source / "copy.pdf")
     variants.check_sources()
     require(not variants.search(separate, "NORD-417", "exact")["hits"], "Changed source")
-    auth.change("V", ["Süd"])
     print("Restoring to a clean target", flush=True)
     target = work / "rebound"
     shutil.copytree(source, target)
@@ -248,7 +256,7 @@ def run(work, windows):
     require(recovery.load()[1] == original, "Metadata mismatch")
     report["recovery_seconds"] = time.monotonic()-started
     with rejected(PermissionError):
-        restored.open(old, anchor)
+        restored.open(v, anchor)
     env.update(CRAFT_DB=env["CRAFT_RECOVERY"], CRAFT_SOURCE=str(target))
     report["replay"] = verify(restored, tokens, command, env)
     require(not restored.stats["ocr"] and not restored.stats["passages"], "Reindex")

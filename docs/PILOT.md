@@ -18,7 +18,7 @@ For the optional browser check, include the browser extra by replacing the final
 
 ## Reproduce the pilot
 
-1. Use a disposable SQL Server 2025 Standard Developer instance. Create three **empty, dedicated** databases for the catalog, live permissions and recovery. Use an isolated test login limited to these databases. Setup uses CREATE TABLE, ALTER on the test schema, SELECT, INSERT, UPDATE and session/transaction application locks. Never point this exercise at an existing collection. Run the server locally or through a protected tunnel.
+1. Use a disposable SQL Server 2025 Standard Developer instance with Full-Text Search installed. Create three **empty, dedicated** databases on this instance for the catalog, live permissions and recovery. Use one isolated test login limited to these databases. Allow schema setup, full-text catalog and index creation, data reads and writes, and session and transaction application locks. See [SQL search](SEARCH.md) for requirements. Never point this exercise at an existing collection. Run the server locally or through a protected tunnel.
 2. Provide Tesseract 5 and German trained data on the process path. The synthetic scan renderer uses DejaVu Sans on Ubuntu or Arial on Windows. The full exercise was tested on Linux and the supplementary browser path on Windows. Select an environment by its capabilities. The tested OS versions are examples. CPU inference needs no external model service.
 3. Supply the following two files from the [pinned model revision](https://huggingface.co/intfloat/multilingual-e5-small/tree/fd1525a9fd15316a2d503bf26ab031a61d056e98) after checking applicable terms. Place both directly in one local model directory. The loader verifies SHA-256 before use.
 
@@ -35,6 +35,8 @@ For the optional browser check, include the browser extra by replacing the final
 ## Check the result and clean up
 
 The complete run should exit successfully and print a JSON report. Check `clients` for the HTTP and MCP results, including the denied search and denied direct open. The full exercise also checks `replay` after recovery. The optional Windows run adds browser checks and stops after the permission checks. It does not run the full load and recovery exercise.
+
+Check that `request_scope` and `live_channels` both report `passed`. When a grant changes during a search, that search finishes with its original documents. The next search or page open uses current permissions in the same session. Check both removal and restoration of access.
 
 After the run, remove the disposable environment, temporary package builds and any model copies created only for this check. Retain the report only if needed and safe to share. See [search and recovery](RECOVERY.md) for the limits of the result.
 

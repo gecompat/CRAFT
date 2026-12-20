@@ -5,6 +5,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from threading import Event, Lock
 
 from craft_app.pool import SqlGovernor, check_pool
+from craft_shared.request import RequestScope, admission
 
 
 class Database:
@@ -85,14 +86,45 @@ class SqlGovernorTests(unittest.TestCase):
     def slot(self, key, timeout=2, allowed=lambda: True):
         return self.governor.slot(key, kind="interactive", timeout=timeout, allowed=allowed)
 
-    def test_recheck_after_acquire_blocks_stale_execution(self):
+    def test_recheck_after_acquire_blocks_unavailable_route(self):
         permitted = Event()
         permitted.set()
         self.database.after_acquire = permitted.clear
-        with self.assertRaises(PermissionError):
-            with self.slot("revoked", allowed=permitted.is_set):
-                self.fail("Revoked work ran")
+        with RequestScope() as scope, self.assertRaises(PermissionError):
+            with self.slot("blocked", allowed=scope.guard(permitted.is_set)):
+                self.fail("Unavailable route was used")
         self.assertTrue(self.database.sessions[0].released)
+
+    def test_new_job_decides_once_after_both_queues_and_again_on_restart(self):
+        decisions = []
+        permitted = Event()
+        permitted.set()
+
+        def decide():
+            self.assertTrue(self.database.lock.locked())
+            decisions.append(permitted.is_set())
+            return decisions[-1]
+
+        check = admission(decide)
+        self.database.after_acquire = permitted.clear
+        with self.assertRaises(PermissionError):
+            with self.slot("first", allowed=check):
+                self.fail("An expired grant admitted new work")
+        self.database.after_acquire = permitted.set
+        with self.slot("next", allowed=check) as lease:
+            permitted.clear()
+            lease.check()
+            lease.check()
+        self.database.after_acquire = None
+        with self.assertRaises(PermissionError):
+            with self.slot("restart", allowed=check):
+                self.fail("A restarted job reused the old decision")
+        self.assertEqual(decisions, [False, True, False])
+
+    def test_timeout_does_not_admit_a_waiting_job(self):
+        with self.database.lock, self.assertRaises(TimeoutError):
+            with self.slot("pending", timeout=0, allowed=admission(self.fail)):
+                self.fail("Busy slot admitted new work")
 
     def test_busy_slot_timeout_does_not_release_another_session(self):
         with self.database.lock:
@@ -143,6 +175,6 @@ class SqlGovernorTests(unittest.TestCase):
         report = check_pool(self.database.connect)
         self.assertEqual(report["max_active"], 1)
         self.assertEqual(report["completed"], 2)
-        self.assertTrue(report["failure_released"] and report["revoked"])
+        self.assertTrue(report["failure_released"] and report["route_blocked"])
         self.assertLess(report["elapsed_seconds"], 30)
         self.assertEqual(len(self.database.sessions), 4)

@@ -3,6 +3,8 @@
 import json
 import sys
 
+from . import __version__
+
 PROTOCOL = "2025-11-25"
 MODES = ("hybrid", "exact", "semantic")
 TOOLS = [
@@ -178,7 +180,7 @@ class _Session:
             result = {
                 "protocolVersion": PROTOCOL,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "craft", "version": "0.1.0"},
+                "serverInfo": {"name": "craft", "version": __version__},
             }
         elif method == "ping":
             result = {}

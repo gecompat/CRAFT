@@ -8,6 +8,7 @@ from time import monotonic
 from typing import Callable, Iterator
 
 from craft_shared.governor import Governor, Lease
+from craft_shared.request import RequestScope, _Admission
 
 
 _ACQUIRE = """
@@ -42,7 +43,7 @@ class SqlGovernor(Governor):
             remaining = deadline - monotonic()
             if remaining <= 0 and not immediate:
                 raise TimeoutError("Model slot wait expired")
-            # Short waits allow cancellation and permission checks while blocked.
+            # Short waits allow cancellation and delivery checks while blocked.
             wait_ms = 0 if immediate else min(250, ceil(remaining * 1000))
             cursor.execute(_ACQUIRE, (wait_ms,))
             result = cursor.fetchone()[0]
@@ -61,7 +62,11 @@ class SqlGovernor(Governor):
     def slot(self, attempt_id: str, *, kind: str, allowed: Callable[[], bool],
              timeout: float = 60) -> Iterator[Lease]:
         started = monotonic()
-        with super().slot(attempt_id, kind=kind, allowed=allowed, timeout=timeout) as lease:
+        # Shared's pinned admission marker distinguishes an unstarted job from
+        # work already in progress. This adapter has a second queue in SQL.
+        pending = isinstance(allowed, _Admission)
+        guard = (lambda: True) if pending else allowed
+        with super().slot(attempt_id, kind=kind, allowed=guard, timeout=timeout) as lease:
             deadline = started + timeout
             connection = self._connect()
             try:
@@ -72,6 +77,10 @@ class SqlGovernor(Governor):
                         lease.check()
                         if timeout and monotonic() >= deadline:
                             raise TimeoutError("Model slot wait expired")
+                        if pending:
+                            if allowed() is not True:
+                                raise PermissionError("Access denied")
+                            lease.check()
                         yield lease
                     finally:
                         cursor.execute(_RELEASE)
@@ -129,14 +138,16 @@ def check_pool(connect: Callable) -> dict:
                 with counter:
                     completed += 1
 
-    def contender(ready, revoke):
+    def contender(ready, blocked):
         nonlocal completed
         wait(ready)
-        with foreground.slot("revoked" if revoke else "recovery", kind="interactive",
-                             allowed=permitted.is_set, timeout=remaining()):
+        with RequestScope() as scope, foreground.slot(
+            "blocked" if blocked else "recovery", kind="interactive",
+            allowed=scope.guard(permitted.is_set), timeout=remaining()
+        ):
             with running():
-                if revoke:
-                    raise RuntimeError("Revoked work entered the model slot")
+                if blocked:
+                    raise RuntimeError("Unavailable route entered the model slot")
                 with counter:
                     completed += 1
 
@@ -167,5 +178,5 @@ def check_pool(connect: Callable) -> dict:
     remaining()
     if maximum != 1 or active or completed != 2 or background.active or foreground.active:
         raise RuntimeError("Pool probe did not recover cleanly")
-    return {"max_active": maximum, "revoked": True, "failure_released": True,
+    return {"max_active": maximum, "route_blocked": True, "failure_released": True,
             "completed": completed, "elapsed_seconds": monotonic() - started}
