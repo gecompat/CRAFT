@@ -1,13 +1,16 @@
 """Start a local portal or stdio client session with operator-supplied settings."""
 import argparse
+from ipaddress import ip_address
 import os
 from pathlib import Path
 import sys
+from threading import Thread
 
 import pymssql
 
 from craft_shared.embeddings import Embedder
-from . import portal, mcp
+from craft_shared.network import NetworkError
+from . import gateway, portal, mcp
 from .service import Catalog, Rights, digest
 from .store import Store
 from .pool import SqlGovernor
@@ -50,20 +53,80 @@ def knowledge_service(catalog):
                             os.environ["CRAFT_DOMAIN"], os.environ["CRAFT_CUSTOMER"])
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("transport", choices=("mcp", "portal"))
-    parser.add_argument("--knowledge", action="store_true",
-                        help="Also serve a configured knowledge store and context")
-    args = parser.parse_args()
+def _session(knowledge):
     token = os.environ["CRAFT_TOKEN"]
     auth = Rights(database(os.environ["CRAFT_AUTH_DB"]))
     auth.check(token)
     catalog = Catalog(database(os.environ["CRAFT_DB"]), auth,
                       os.environ["CRAFT_SOURCE"], load_model(),
                       SqlGovernor(connection_factory(os.environ["CRAFT_AUTH_DB"])))
-    if args.knowledge:
+    if knowledge:
         catalog = knowledge_service(catalog)
+    return catalog, token
+
+
+def _probe(knowledge):
+    """Isolate a package check from all operator settings and persistent data."""
+    rights = Rights(Store())
+    rights.change("reader", [])
+    token = rights.issue("reader")
+    catalog = Catalog(Store(), rights, Path(__file__).parent)
+    if knowledge:
+        from craft_knowledge.core import Knowledge
+        from craft_knowledge.store import Store as KnowledgeStore
+        from .knowledge import KnowledgeService, bind_authority
+
+        store = KnowledgeStore()
+        bind_authority(store, rights.session(token)[2])
+        Knowledge(store).grant("reader", "example", "sample", "read")
+        catalog = KnowledgeService(catalog, store, "example", "sample")
+    return catalog, token
+
+
+def _configured(server, supervised):
+    worker = Thread(target=server.serve_forever, args=(0.05,))
+    worker.start()
+    try:
+        gateway.check_listener(server)
+        print('{"ready":true}', flush=True)
+        if supervised:
+            while sys.stdin.buffer.read(1):
+                pass
+        else:
+            while worker.is_alive():
+                worker.join(0.5)
+    finally:
+        server.shutdown()
+        worker.join()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("transport", choices=("mcp", "portal"))
+    parser.add_argument("--knowledge", action="store_true",
+                        help="Also serve a configured knowledge store and context")
+    parser.add_argument("--config", type=Path, help="Portal network configuration")
+    parser.add_argument("--supervised", action="store_true", help="Stop at end of standard input")
+    parser.add_argument("--probe", action="store_true", help="Isolated package check only")
+    args = parser.parse_args()
+    if args.config is not None:
+        if args.transport != "portal" or args.knowledge:
+            parser.error("Use --config with portal and select modules only in the file.")
+        config = gateway.load_config(args.config)
+        address, _ = gateway.endpoint(config)
+        knowledge = "knowledge" in config.get("modules", ())
+        if args.probe:
+            if not args.supervised or not ip_address(address).is_loopback:
+                parser.error("A package probe requires supervision and loopback.")
+            catalog, token = _probe(knowledge)
+        else:
+            catalog, token = _session(knowledge)
+        with portal.serve(catalog, token, config=config) as server:
+            _configured(server, args.supervised)
+        return
+    if args.supervised or args.probe:
+        parser.error("Supervision and package probes require a configured portal.")
+    catalog, token = _session(args.knowledge)
     if args.transport == "mcp":
         mcp.run(catalog, token)
     else:
@@ -75,5 +138,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except NetworkError as error:
+        sys.exit(str(error))
     except Exception as error:
         sys.exit("Session unavailable: " + type(error).__name__)

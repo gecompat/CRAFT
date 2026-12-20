@@ -1,10 +1,15 @@
-"""Loopback-only evidence portal. All assets are included in this module."""
+"""Evidence portal with local assets and an optional trusted intermediary."""
 
 import json
 import secrets
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
+from socketserver import TCPServer
 
+from craft_shared.network import NetworkError, configure_socket, validate
+
+from .gateway import Gateway, check_access, endpoint
 from .mcp import invoke, tools_for
 
 _SWITCH = """
@@ -142,7 +147,7 @@ async function request(path, body, show){
   const controller = new AbortController();
   pending = controller;
   try {
-    const response = await fetch(path, {
+    const response = await fetch(path.slice(1), {
       method:"POST", signal:controller.signal, redirect:"error", credentials:"omit",
       headers:{"Content-Type":"application/json","Authorization":"Bearer "+token.value},
       body:JSON.stringify(body)
@@ -270,9 +275,22 @@ byId("search").onsubmit = event=>{
 
 
 class _Server(ThreadingHTTPServer):
+    allow_reuse_address = False
+    allow_reuse_port = False
+
+    def server_bind(self):
+        configure_socket(self.socket)
+        # Skip HTTPServer's reverse lookup. Only numeric bind addresses are used.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
     def handle_error(self, request, client_address):
         # Socket failures must not produce tracebacks or access logs.
         pass
+
+
+class _V6Server(_Server):
+    address_family = socket.AF_INET6
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -330,45 +348,60 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _local(self):
-        host = f"127.0.0.1:{self.server.server_port}"
-        origins = self.headers.get_all("Origin", [])
-        return (self.headers.get_all("Host") == [host]
-                and (origins == ["http://" + host] or (self.command == "GET" and not origins)))
+    def _permitted(self, *, health=False):
+        # BaseHTTPRequestHandler normalizes a leading double slash. Require
+        # the same exact path before and after parsing.
+        return (self.requestline.split()[1] == self.path
+                and self.server.gateway.permits(self.client_address[0], self.command,
+                                                self.headers, health=health))
 
     def do_GET(self):
-        if not self._local():
+        if self.path == "/health" and self.server.gateway.configured:
+            if not self._permitted(health=True):
+                return self.send_error(403)
+            # A supervisor must never keep an idle operator session alive.
+            service = self.server.service
+            catalog = service.catalog if "/knowledge_search" in self.server.paths else service
+            try:
+                catalog.rights.check(self.server.token)
+            except Exception:
+                return self.send_error(503)
+            return self._reply(200, {"ready": True})
+        if not self._permitted():
             return self.send_error(403)
-        if self.path != "/":
+        if self.path != self.server.gateway.prefix + "/":
             return self.send_error(404)
         nonce = secrets.token_urlsafe(24)
         switch = _SWITCH if "/knowledge_search" in self.server.paths else ""
         self._reply(200, _PAGE.replace("<!--collection-->", switch).replace("NONCE", nonce), nonce)
 
     def do_POST(self):
-        if not self._local():
+        # Drain a single bounded body before an early rejection. Windows may
+        # otherwise reset the connection before the error reaches the caller.
+        sizes = self.headers.get_all("Content-Length", [])
+        size = None
+        if ("Transfer-Encoding" not in self.headers and len(sizes) == 1
+                and sizes[0].isascii() and sizes[0].isdigit() and len(sizes[0]) <= 5):
+            size = int(sizes[0])
+        raw = self.rfile.read(min(size, 65537)) if size is not None else b""
+        if not self._permitted():
             return self.send_error(403)
-        if self.path not in self.server.paths:
+        prefix = self.server.gateway.prefix
+        path = self.path.removeprefix(prefix)
+        if not self.path.startswith(prefix) or path not in self.server.paths:
             return self.send_error(404)
         headers = self.headers.get_all("Authorization", [])
         if len(headers) != 1 or not secrets.compare_digest(
             headers[0].encode("latin-1"), self.server.authorization
         ):
             return self.send_error(401)
-        sizes = self.headers.get_all("Content-Length", [])
-        if ("Transfer-Encoding" in self.headers or len(sizes) != 1
-                or not sizes[0].isascii() or not sizes[0].isdigit() or len(sizes[0]) > 5
+        if (size is None or size > 65536 or len(raw) != size
                 or self.headers.get_content_type() != "application/json"):
-            return self.send_error(400)
-        size = int(sizes[0])
-        # Consume the bounded body before closing to avoid a reset on Windows.
-        raw = self.rfile.read(min(size, 65537))
-        if size > 65536 or len(raw) != size:
             return self.send_error(400)
         try:
             args = json.loads(raw.decode("utf-8"))
             checks = []
-            result = invoke(self.server.service, self.server.token, self.path[1:], args,
+            result = invoke(self.server.service, self.server.token, path[1:], args,
                             checks=checks)
         except (ValueError, RecursionError):
             return self.send_error(400)
@@ -379,13 +412,38 @@ class _Handler(BaseHTTPRequestHandler):
         self._reply(200, result, checks=checks)
 
 
-def serve(service, token, port=0):
-    """Bind the local portal. The caller owns serve_forever, shutdown and close."""
+def serve(service, token, port=0, *, config=None):
+    """Bind exactly one listener. The caller owns serve_forever, shutdown and close."""
     if not token or not token.isascii() or not token.isprintable() or " " in token:
         raise ValueError("A valid access token is required.")
-    server = _Server(("127.0.0.1", port), _Handler)
-    server.service = service
-    server.paths = {"/" + tool["name"] for tool in tools_for(service)}
-    server.token = token
-    server.authorization = ("Bearer " + token).encode("ascii")
+    address = "127.0.0.1"
+    if config is not None:
+        if port:
+            raise ValueError("Specify the portal port only in the configuration.")
+        config = validate(config)
+        address, port = endpoint(config)
+        if ("knowledge" in config.get("modules", ())) != callable(
+                getattr(service, "knowledge_request", None)):
+            raise ValueError("Knowledge configuration does not match the service.")
+    paths = {"/" + tool["name"] for tool in tools_for(service)}
+    server_type = _V6Server if ":" in address else _Server
+    try:
+        server = server_type((address, port), _Handler)
+    except OSError:
+        if config is None:
+            raise
+        family = "IPv6" if ":" in address else "IPv4"
+        raise NetworkError(f"portal {family} port {port}: cannot listen. "
+                           "Check the address and permissions or choose another port.") from None
+    try:
+        server.gateway = Gateway(address, server.server_port, config)
+        server.service = service
+        server.paths = paths
+        server.token = token
+        server.authorization = ("Bearer " + token).encode("ascii")
+        if config is not None:
+            check_access(server)
+    except BaseException:
+        server.server_close()
+        raise
     return server

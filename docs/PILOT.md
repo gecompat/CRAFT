@@ -2,6 +2,8 @@
 
 This guided check generates the [two workshop documents](../README.md#start-with-one-question), indexes them and compares the results for two readers. The runner starts and closes its own clients. It does not leave a portal running. Work only in a disposable environment.
 
+To install, supervise or update a portal from approved wheels on Windows or Linux, follow the [installer guide](INSTALL.md).
+
 ## Install the two packages
 
 Use Python 3.10+ in an empty virtual environment. The commands assume the [shared library](https://github.com/gecompat/CRAFT_Shared) and this checkout are in sibling directories named `CRAFT_Shared` and `CRAFT`. Adjust the relative path if needed. The sample PDFs use DejaVu Sans or Arial. From the project root, install both local packages in one operation. Do not fetch an unrelated package with a similar name.
@@ -35,3 +37,30 @@ For the optional browser check, include the browser extra by replacing the final
 The complete run should exit successfully and print a JSON report. Check `clients` for the HTTP and MCP results, including the denied search and denied direct open. The full exercise also checks `replay` after recovery. The optional Windows run adds browser checks and stops after the permission checks. It does not run the full load and recovery exercise.
 
 After the run, remove the disposable environment, temporary package builds and any model copies created only for this check. Retain the report only if needed and safe to share. See [search and recovery](RECOVERY.md) for the limits of the result.
+
+## Start the configured portal
+
+The original `python -m craft_app portal` selects a temporary IPv4 loopback port. To choose a fixed address and port, save a private UTF-8 file named `network.json` (maximum 64 KiB). Keep credentials out of this file.
+
+```json
+{
+  "schema": 1,
+  "services": [
+    {"name": "portal", "bind": "127.0.0.1", "port": 8181}
+  ]
+}
+```
+
+Use the existing catalog, live permissions database and verified model settings described above. Supply `CRAFT_SOURCE` for the source directory and `CRAFT_TOKEN` for a current session via the trusted launcher. `CRAFT_PORT` still selects the SQL port. Start the portal with `python -m craft_app portal --config network.json`. Open `http://127.0.0.1:8181/` only after the process prints `{"ready":true}`. For IPv6 use `::1` and open `http://[::1]:8181/`. On a binding error, check the selected local address, permissions and port. The portal never changes ports automatically.
+
+The configured process checks an authorized exact search, rejects an invalid session and calls its own HTTP listener. Readiness covers those checks. Full semantic search, external access and recovery need separate verification. To add [Knowledgebase](KNOWLEDGE.md), supply its existing operator settings and set `"modules": ["knowledge"]` at the top level. The configured session must also pass a knowledge search in that context. Omit `--knowledge` when using a file. Archive has no runtime yet.
+
+With `--supervised`, keep standard input open until shutdown. The supervisor checks `GET /health` locally at the bound address with the internal Host and no forwarding headers or Origin. It reports session availability without refreshing idle time. For a disposable package check, add `--probe` to the supervised command. This requires loopback and uses only empty in-memory stores and a temporary session. It cannot verify operator data, SQL or a model.
+
+## Optional HTTPS intermediary
+
+An operator can add both `"external_url": "https://portal.example:8443/library"` and `"trusted_proxy": "127.0.0.1"` to the configuration. Use the public address with a trailing slash, here `https://portal.example:8443/library/`. The intermediary must preserve the complete path and browser Origin. With this configuration, the internal address no longer serves direct browser requests. The operator owns TLS, proxy configuration, firewall rules and protection of the internal HTTP hop.
+
+- Forward requests from the single configured peer IP. Strip incoming forwarding headers. Set both `Host` and `X-Forwarded-Host` to the canonical public authority (here `portal.example:8443`, omit port 443). Set `X-Forwarded-Proto` to `https`. Optional `X-Forwarded-Port` and `X-Forwarded-Prefix` must match the effective port and exact base path. Omit all other forwarding headers, including `Forwarded` and `X-Forwarded-For`.
+- POST requires the public origin without a path. Keep the bearer token private. The peer address identifies a trusted network hop. Only use this mode if untrusted processes cannot connect from that address, including on loopback or through address translation. A shared source address cannot identify an individual proxy process.
+- Use a separate plan inside each target network. For example, inside a private container network, configure the portal with `"network": "host"` for that namespace, its own private address and the actual trusted peer on the protected hop. The process refuses a portal assigned to another network. Other services can declare a named private network and an optional host-loopback publication in a host plan. These declarations do not create containers, publish ports or start other services. Verify isolation, actual peer addresses and reachability in each context before use.

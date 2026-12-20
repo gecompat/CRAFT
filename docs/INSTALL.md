@@ -1,0 +1,206 @@
+# Install and update a local portal from approved wheels
+
+Use this procedure to run one CRAFT portal with Shared on Windows or Linux.
+The installer maintains a private directory and supervises a child process.
+It does not register a system service, create databases, migrate data or
+configure a proxy, firewall or container runtime.
+
+## Prepare a target
+
+- Use an approved checkout with Python 3.10 or later, `venv` and `ensurepip`.
+  Run the commands below from its `src` directory. The bootstrap uses the
+  standard library. Keep this checkout separate from the managed environments.
+- Use a dedicated operator account. Choose a new local directory under a
+  protected parent, without links, on storage supporting exclusive locks
+  and atomic replacement. Restrict its contents, the wheelhouse and the
+  approval record to trusted operators. On Windows, set restrictive inherited
+  ACLs beforehand. On Linux, an existing empty root must belong to the
+  operator and allow no group or other access. The installer does not change
+  existing permissions. Anyone able to change these files can control the service.
+- Allow space for the active and previous installations, a candidate, the
+  copied wheels and temporary installation files. Keep Python and native
+  runtime dependencies available for both the candidate and the fallback.
+- Obtain a target-specific directory of wheels and an independently approved
+  UTF-8 manifest. Use one compatible wheel per distribution, including all
+  dependencies. Do not mix builds for different platforms or include pip.
+  Never generate approval from an unverified download.
+
+The manifest is one JSON object. The following is a template. Replace every
+placeholder and list all dependency wheels.
+
+```json
+{
+  "schema": 1,
+  "release": "workshop-1",
+  "commits": {
+    "craft-evidence": "<approved source commit>",
+    "craft-evidence-shared": "<approved source commit>"
+  },
+  "wheels": {
+    "<application wheel filename>": "<approved SHA-256>",
+    "<shared wheel filename>": "<approved SHA-256>",
+    "<dependency wheel filename>": "<approved SHA-256>"
+  }
+}
+```
+
+Use a public release label of up to 64 letters, digits, periods, underscores
+or hyphens starting with a letter or digit. Commit IDs and SHA-256 digests
+use 40 and 64 lowercase hexadecimal characters respectively. Include the
+`craft-knowledge` commit when its wheel is present. The operator attests
+the link between the source commits and the approved builds. The installer
+checks the copied bytes against the manifest and records the inventory in
+the private slot receipt. It cannot authenticate the manifest itself.
+
+## Check the packages without operator data
+
+Save this complete example as `network.json` in your private working area.
+Replace the example paths in each command. Select a free loopback port.
+
+```json
+{
+  "schema": 1,
+  "services": [
+    {"name": "portal", "bind": "127.0.0.1", "port": 8181}
+  ]
+}
+```
+
+```text
+python -B -m craft_app.installer install --root PRIVATE_ROOT --config network.json --wheelhouse WHEELS --manifest approved.json --probe
+python -B -m craft_app.installer serve --root PRIVATE_ROOT
+```
+
+Installation creates a separate virtual environment. It installs only the
+listed wheels offline with hashes, checks dependencies with `pip check`,
+compares installed versions and loads the entry point. Knowledge requires
+the explicit expiry callback contract. The installer validates the network
+plan with the candidate's Shared package, probes host bindings and starts
+the real worker. It requires the worker's readiness response and a successful
+local HTTP health request before committing the generation. The install
+command leaves the portal stopped. A successful report shows `"probe": true`,
+`"running": false`, versions, origins and binding summaries.
+
+The foreground `serve` command prints `{"ready": true}` after startup.
+The probe uses an empty in-memory catalog and a temporary session. It
+requires loopback, offers no operator login and cannot verify SQL, models
+or access to operator data. The choice is fixed for the lifetime of the root.
+Exercise the following commands in another terminal from the same checkout.
+
+```text
+python -B -m craft_app.installer status --root PRIVATE_ROOT
+python -B -m craft_app.installer restart --root PRIVATE_ROOT
+python -B -m craft_app.installer stop --root PRIVATE_ROOT
+```
+
+Wait for the foreground command to exit. Remove the disposable root only
+after checking that the process has stopped and the directory contains
+only this exercise.
+
+## Configure a working portal
+
+Use a fresh private root and omit `--probe`. Follow the
+[portal prerequisites](PILOT.md#start-the-configured-portal) for the existing
+catalog, permissions, source, model and session. Supply settings through a
+trusted launcher for the foreground supervisor and each offline operation
+that starts a worker. Live switches use the supervisor's environment. Stop
+and start it with a new environment to change those settings. Keep secrets
+out of arguments, network plans, manifests, diagnostics and source control.
+
+Use a full UTF-8 plan up to 64 KiB. Each service needs a unique name, a
+specific IP and an integer TCP port from 1 to 65535. Wildcards are rejected.
+The portal's port is independent of the SQL target. A schema 0 file with
+top-level `bind` and `port` migrates to a single portal service in schema 1,
+retaining explicitly supplied modules, URL and proxy. Unknown settings are
+rejected. An update without a configuration preserves the current plan.
+
+- Use `"modules": ["knowledge"]` only with its approved wheel and
+  [operator settings](KNOWLEDGE.md). Archive has no runtime. Neither a
+  library nor a standard input/output session needs its own TCP port.
+- Follow the [HTTPS intermediary rules](PILOT.md#optional-https-intermediary)
+  before setting both `external_url` and `trusted_proxy`. Check the actual
+  direct peer and isolation. Add `--confirm-proxy` to install, configure,
+  update with a supplied plan or rollback when the selected plan uses a
+  proxy. This flag records an operator decision. A health check cannot
+  establish ownership of a peer IP or validate the external route.
+- Run the installer in the portal's target network. Use `"network": "host"`
+  or omit it there. In a separate host plan other services may specify
+  named private networks and optional host-loopback publications. For
+  example, a private worker could declare `"network": "workers"` and
+  `"publish": {"bind": "127.0.0.1", "port": 8282}`. These entries are
+  checked for conflicts without holding any ports. The installer starts only the portal.
+  It cannot probe another namespace's internal bindings. Check each namespace,
+  actual published ports and network isolation separately in mixed deployments.
+
+## Update and recover
+
+Pause incoming work before switching. Expect a service interruption.
+The supervisor closes its own worker's input, waits for shutdown and can
+terminate that child if it fails to exit. It never signals a process by
+looking up the owner of a port. Use a separate deployment procedure for
+changes that require a data migration or a different supervisor contract.
+
+```text
+python -B -m craft_app.installer export --root PRIVATE_ROOT --config saved.json
+python -B -m craft_app.installer update --root PRIVATE_ROOT --wheelhouse NEXT_WHEELS --manifest next.json
+python -B -m craft_app.installer configure --root PRIVATE_ROOT --config replacement.json
+python -B -m craft_app.installer rollback --root PRIVATE_ROOT
+```
+
+Each successful update or configuration change retains its immediate
+predecessor. Rollback swaps that pair after validation. In this example
+rollback undoes the configuration change. To revert a package update, roll
+back before making another change. Pass `--config` to update when replacing
+packages and configuration together. Restart retains the generation.
+If a different validator would change a saved value, restart, rollback and
+update without a plan refuse the change. Review the differences and use
+configure or update with an explicit `--config` file.
+
+While serving, the controller sends a generation-bound request through the
+private directory. When the portal address or port changes, the controller
+checks the candidate's host bindings before stopping the worker. When the
+portal retains its endpoint, its own listener is still in use, so checks
+of other host ports and publications wait until shutdown. In both cases
+the installer checks all host bindings after shutdown. The candidate
+must still bind and pass health checks.
+If it fails after shutdown, the supervisor attempts to restart the last
+confirmed worker. If that also fails, inspect the saved configuration and
+resolve the conflict before using `serve`. With no supervisor, installation,
+update, configuration and rollback run the same startup checks and leave
+the service stopped. Use `status` to inspect the generation and probe a live
+worker. A failed operation requires checking the result before retrying.
+
+If interrupted, check the supervisor, then run `status` before any retry.
+Kernel locks release when their owner exits. An abandoned request cannot
+start a new supervisor. Cleanup uses the recorded transaction and ownership
+markers. A missing or inconsistent confirmation blocks activation. Preserve
+both slots and consult the independently approved inventory and protected
+configuration export. If commands are blocked by damaged state, interrupt
+the foreground supervisor with Ctrl+C to stop its own worker. Never edit
+the records to force acceptance. The local
+generation digest detects mismatches, not replacement of all records together.
+
+Export writes a new configuration file without overwriting an existing file.
+Treat it as private plaintext and use an access-controlled destination.
+To restore on another target, run `install` with that file as `--config`, a
+new root and approved wheels for the new target. Recheck the addresses and
+proxy trust first. Recover application data and permissions separately using
+the [recovery guide](RECOVERY.md). Never copy a virtual environment across hosts.
+
+## Verify the target
+
+From the checkout root with `src` on the Python import path, run
+`python -B -m unittest discover -s tests -p test_installer.py`. For the offline
+package cycle, set `CRAFT_TEST_WHEELHOUSE` and `CRAFT_TEST_MANIFEST` to the
+approved inputs and run
+`python -B -m unittest discover -s tests -p test_installer_packages.py`.
+This second test skips when both inputs are absent. It creates private
+temporary installations, checks a real loopback worker, conflicts, live
+update, rollback and restoration, then closes the worker and removes
+the installations. Record results for Windows and Linux separately.
+With the same two variables, run
+`python -B -m unittest discover -s tests -p test_installer_recovery.py`
+to verify that a failing synthetic replacement releases the listener and
+the previous portal returns at its original endpoint.
+Check the configured portal, denied access and actual recovery with the
+intended dependencies before authorizing use.
