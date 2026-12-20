@@ -1,0 +1,280 @@
+"""Loopback-only evidence portal. All assets are included in this module."""
+
+import json
+import secrets
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from .mcp import invoke
+
+_PAGE = """<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CRAFT · Evidence search</title>
+<style nonce="NONCE">
+*{box-sizing:border-box}
+body{margin:0;color:#172f33;background:#f6f7f4;font:1rem/1.5 system-ui,sans-serif}
+header{background:#19393a;color:white}
+nav,main{width:min(1200px,93%);margin:auto}
+nav,form,.row,.metadata{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+nav{padding:18px 0}
+strong{font-size:1.2rem;letter-spacing:.13em;margin-right:auto}
+strong span{color:#ffb071}
+button,input{font:inherit;border:1px solid #899b99;border-radius:6px;padding:10px 14px}
+button{color:inherit;background:white;cursor:pointer;font-weight:600}
+button:hover{border-color:#106a60;background:#ecf7f4}
+input{min-width:0;color:#172f33}
+:focus-visible,input[type=radio]:focus-visible+span{outline:3px solid #bb580d;outline-offset:3px}
+#token{width:min(210px,100%);padding:7px 10px}
+#clear{background:none;color:white;padding:7px 10px}
+#clear:hover{background:#365653;border-color:white}
+main{padding:36px 0 64px}
+h1,h2,p{margin:0}
+h1{font:normal clamp(2rem,4vw,2.7rem)/1.2 Georgia,serif;letter-spacing:-.03em}
+h2{font-size:1.15rem;overflow-wrap:anywhere}
+.row{justify-content:space-between}
+fieldset{display:flex;padding:3px;background:#e4e9e5;border:0;border-radius:8px;margin:0}
+fieldset span{display:block;cursor:pointer;padding:7px 14px;border-radius:5px;font-weight:600}
+input:checked+span{background:white;color:#09564f;box-shadow:0 1px 3px #18313030}
+input[type=radio],legend,.hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+form{margin-top:22px;gap:8px}
+#query{flex:1;padding:13px 15px;font-size:1.1rem;width:100%}
+#submit{padding:14px 22px;background:#096457;border-color:#096457;color:white}
+#submit:hover{background:#094f46}
+#status{padding:14px 0;color:#45605e}
+#status.error{color:#9e340f;font-weight:600}
+#workspace{display:grid;grid-template-columns: minmax(0,2fr) minmax(0,3fr);gap:24px;align-items:start}
+section,article{background:white;border:1px solid #d5dfda;border-radius:9px;padding:20px;min-width:0}
+section p,article p{margin-top:10px}
+ol{list-style:none;padding:0;margin:0}
+li+li{margin-top:10px}
+.hit{width:100%;text-align:left;padding:16px;border-color:#d5dfda;font-weight:400;overflow-wrap:anywhere}
+.hit[aria-pressed=true]{background:#e2f2eb;border-color:#11685d;box-shadow:inset 4px 0 #11685d}
+.metadata{font-size:.875rem;gap:6px;color:#405f5b;margin:4px 0 8px;overflow-wrap:anywhere}
+.hit b{display:block}
+#pageText{white-space:pre-wrap;overflow-wrap:anywhere}
+img{display:block;width:100%;height:auto;margin-top:16px;border:1px solid #d5dfda}
+@media(max-width:720px){
+  nav{gap:8px}strong{width:100%}#token{flex:1}
+  #workspace{grid-template-columns:minmax(0,1fr);gap:12px}
+  main{padding-top:24px}fieldset span{padding:7px 10px}
+  #submit{padding-inline:14px}
+}
+</style></head>
+<body>
+<header><nav aria-label="Session"><strong><span>◩</span> CRAFT</strong>
+<label for="token">Access token</label>
+<input id="token" type="password" autocomplete="off" spellcheck="false" required>
+<button id="clear" type="button">Clear</button></nav></header>
+<main>
+<div class="row"><h1>Search evidence</h1>
+<fieldset><legend>Search mode</legend>
+<label><input name="mode" value="hybrid" type="radio" checked><span>Hybrid</span></label>
+<label><input name="mode" value="exact" type="radio"><span>Exact</span></label>
+<label><input name="mode" value="semantic" type="radio"><span>Semantic</span></label>
+</fieldset></div>
+<form id="search"><label class="hidden" for="query">Search query</label>
+<input id="query" type="search" autocomplete="off" placeholder="Enter a phrase or topic" required>
+<button id="submit">Search</button></form>
+<p id="status" role="status">Enter your access token and a search query.</p>
+<div id="workspace">
+<div><section id="guide"><h2>Choose a search mode</h2>
+<p><b>Hybrid</b> combines terms and meaning.</p>
+<p><b>Exact</b> looks for matching text.</p>
+<p><b>Semantic</b> finds related concepts.</p></section>
+<ol id="hits" aria-label="Search results"></ol></div>
+<article id="evidence" aria-label="Evidence viewer" tabindex="-1">
+<h2>Source page</h2><p>Select a result to read its text and see the original page.</p>
+</article></div></main>
+<script nonce="NONCE">
+"use strict";
+const byId = id => document.getElementById(id);
+const token = byId("token"), query = byId("query"), hits = byId("hits");
+const viewer = byId("evidence"), statusLine = byId("status");
+let pending;
+function element(type, text, cls=""){
+  const item = document.createElement(type);
+  item.textContent = text;
+  if(cls) item.className = cls;
+  return item;
+}
+function statusText(message, error=false){
+  statusLine.textContent = message;
+  statusLine.classList.toggle("error", error);
+}
+function resetResults(){
+  pending?.abort();
+  hits.replaceChildren();
+  byId("guide").hidden = false;
+  viewer.replaceChildren(element("h2","Source page"), element("p","Select a result to inspect its source."));
+}
+function clearSession(){
+  token.value = query.value = "";
+  resetResults();
+  statusText("Enter your access token and a search query.");
+}
+byId("clear").onclick = () => {clearSession(); token.focus();};
+window.addEventListener("pagehide", clearSession);
+token.oninput = () => {resetResults(); statusText("Enter a query to search.");};
+async function request(path, body, show){
+  pending?.abort();
+  const controller = new AbortController();
+  pending = controller;
+  try {
+    const response = await fetch(path, {
+      method:"POST", signal:controller.signal, redirect:"error", credentials:"omit",
+      headers:{"Content-Type":"application/json","Authorization":"Bearer "+token.value},
+      body:JSON.stringify(body)
+    });
+    if(controller.signal.aborted) return;
+    if(!response.ok){
+      statusText(response.status===401 ? "Check your access token." :
+        "Request unavailable. Check your input or try again.",true);
+      return;
+    }
+    const result = await response.json();
+    if(!controller.signal.aborted) show(result);
+  } catch {
+    if(!controller.signal.aborted) statusText("Could not load evidence. Check your connection and try again.",true);
+  }
+}
+function reference(item){
+  return element("span","Revision "+item.revision+" · Page "+item.page,"metadata");
+}
+function openPage(hit, button, summary){
+  for(const other of hits.querySelectorAll("button")) other.setAttribute("aria-pressed","false");
+  viewer.replaceChildren(element("h2","Source page"));
+  statusText("Opening page…");
+  request("/open",{anchor:hit.anchor},page=>{
+    button.setAttribute("aria-pressed","true");
+    const text = element("p",page.text), image = document.createElement("img");
+    text.id = "pageText";
+    image.alt = "Source image of page "+page.page+" in "+page.document;
+    image.onerror = () => image.replaceWith(element("p","Page image unavailable."));
+    image.src = "data:image/png;base64,"+page.image;
+    viewer.replaceChildren(element("h2",page.document),reference(page),text,image);
+    statusText(summary);
+    viewer.focus();
+  });
+}
+byId("search").onsubmit = event=>{
+  event.preventDefault();
+  resetResults();
+  if(!token.reportValidity()) return;
+  if(!query.value.trim()){statusText("Enter a search query.",true);query.focus();return;}
+  statusText("Searching…");
+  const mode = document.querySelector("input[name=mode]:checked").value;
+  request("/search",{query:query.value.trim(),mode},result=>{
+    const count = result.hits.length;
+    const summary = (count ? count+" result"+(count===1?"":"s") : "No results. Try a different query or mode.")
+      +(result.partial?" · Partial results. Some sources were unavailable.":"");
+    statusText(summary);
+    byId("guide").hidden = count>0;
+    for(const hit of result.hits){
+      const item = document.createElement("li"), button = element("button","","hit");
+      button.setAttribute("aria-pressed","false");
+      button.append(element("b",hit.document),reference(hit),element("span",hit.text));
+      button.onclick = () => openPage(hit,button,summary);
+      item.append(button);
+      hits.append(item);
+    }
+  });
+};
+</script></body></html>"""
+
+
+class _Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # Socket failures must not produce tracebacks or access logs.
+        pass
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(10)
+
+    def log_message(self, *args):
+        pass
+
+    def send_error(self, code, message=None, explain=None):
+        self._reply(code, {"error": "Request unavailable."})
+
+    def _reply(self, code, data, nonce=None):
+        if nonce:
+            body = data.encode("utf-8")
+            mime = "text/html"
+        else:
+            body = json.dumps(data, allow_nan=False).encode("utf-8")
+            mime = "application/json"
+        policy = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        if nonce:
+            policy += (f"; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'"
+                       "; connect-src 'self'; img-src data:")
+        self.send_response_only(code)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", policy)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if code == 401:
+            self.send_header("WWW-Authenticate", "Bearer")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _local(self):
+        host = f"127.0.0.1:{self.server.server_port}"
+        origins = self.headers.get_all("Origin", [])
+        return (self.headers.get_all("Host") == [host]
+                and (origins == ["http://" + host] or (self.command == "GET" and not origins)))
+
+    def do_GET(self):
+        if not self._local():
+            return self.send_error(403)
+        if self.path != "/":
+            return self.send_error(404)
+        nonce = secrets.token_urlsafe(24)
+        self._reply(200, _PAGE.replace("NONCE", nonce), nonce)
+
+    def do_POST(self):
+        if not self._local():
+            return self.send_error(403)
+        if self.path not in ("/search", "/open"):
+            return self.send_error(404)
+        headers = self.headers.get_all("Authorization", [])
+        if len(headers) != 1 or not secrets.compare_digest(
+            headers[0].encode("latin-1"), self.server.authorization
+        ):
+            return self.send_error(401)
+        sizes = self.headers.get_all("Content-Length", [])
+        if ("Transfer-Encoding" in self.headers or len(sizes) != 1
+                or not sizes[0].isascii() or not sizes[0].isdigit() or len(sizes[0]) > 5
+                or self.headers.get_content_type() != "application/json"):
+            return self.send_error(400)
+        size = int(sizes[0])
+        # Consume the bounded body before closing to avoid a reset on Windows.
+        raw = self.rfile.read(min(size, 65537))
+        if size > 65536 or len(raw) != size:
+            return self.send_error(400)
+        try:
+            args = json.loads(raw.decode("utf-8"))
+            result = invoke(self.server.service, self.server.token, self.path[1:], args)
+        except (ValueError, RecursionError):
+            return self.send_error(400)
+        except PermissionError:
+            return self.send_error(403)
+        except Exception:
+            return self.send_error(500)
+        self._reply(200, result)
+
+
+def serve(service, token, port=0):
+    """Bind the local portal. The caller owns serve_forever, shutdown and close."""
+    if not token or not token.isascii() or not token.isprintable() or " " in token:
+        raise ValueError("A valid access token is required.")
+    server = _Server(("127.0.0.1", port), _Handler)
+    server.service = service
+    server.token = token
+    server.authorization = ("Bearer " + token).encode("ascii")
+    return server

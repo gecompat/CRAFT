@@ -1,0 +1,142 @@
+"""A single-user MCP server over UTF-8, newline-delimited JSON-RPC."""
+
+import json
+import sys
+
+PROTOCOL = "2025-11-25"
+MODES = ("hybrid", "exact", "semantic")
+TOOLS = [
+    {
+        "name": "search",
+        "description": "Search accessible evidence. Use a returned anchor with open.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "minLength": 1},
+                "mode": {"type": "string", "enum": list(MODES), "default": "hybrid"},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "open",
+        "description": "Read one accessible evidence page by its search anchor.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"anchor": {"type": "string", "minLength": 1}},
+            "required": ["anchor"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+class InvalidArguments(ValueError):
+    """The request did not match a public tool schema."""
+
+
+def invoke(service, token, name, args):
+    """Both transports accept only evidence arguments, never a delegated identity."""
+    if not isinstance(args, dict) or name not in ("search", "open"):
+        raise InvalidArguments
+    key = "query" if name == "search" else "anchor"
+    value = args.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise InvalidArguments
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        raise InvalidArguments from None
+    if name == "search":
+        mode = args.get("mode", "hybrid")
+        if args.keys() - {"query", "mode"} or mode not in MODES:
+            raise InvalidArguments
+        return service.search(token, value, mode)
+    if args.keys() != {"anchor"}:
+        raise InvalidArguments
+    try:
+        return service.open(token, value)
+    except (LookupError, ValueError, FileNotFoundError):
+        raise PermissionError from None
+
+
+def _call(service, token, params):
+    name = params.get("name")
+    if params.keys() - {"name", "arguments", "_meta"}:
+        raise InvalidArguments
+    result = dict(invoke(service, token, name, params.get("arguments")))
+    image = result.pop("image") if name == "open" else None
+    content = [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]
+    if image is not None:
+        content.append({"type": "image", "mimeType": "image/png", "data": image})
+    return {"content": content, "structuredContent": result}
+
+
+def _error(code, message, request_id=None):
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+
+
+class _Session:
+    def __init__(self, service, token):
+        self.service = service
+        self.token = token
+        self.state = "new"
+
+    def respond(self, raw):
+        try:
+            request = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            return _error(-32700, "Parse error")
+        if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
+            return _error(-32600, "Invalid request")
+        method = request.get("method")
+        if not isinstance(method, str):
+            return _error(-32600, "Invalid request")
+        params = request.get("params", {})
+        if "id" not in request:
+            if method == "notifications/initialized" and self.state == "starting":
+                self.state = "ready"
+            return None
+        request_id = request["id"]
+        if type(request_id) not in (str, int):
+            return _error(-32600, "Invalid request")
+        if not isinstance(params, dict):
+            return _error(-32602, "Invalid params", request_id)
+        if method == "initialize" and self.state == "new":
+            if not isinstance(params.get("protocolVersion"), str):
+                return _error(-32602, "Invalid params", request_id)
+            self.state = "starting"
+            result = {
+                "protocolVersion": PROTOCOL,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "craft", "version": "0.1.0"},
+            }
+        elif method == "ping":
+            result = {}
+        elif self.state != "ready":
+            return _error(-32002, "Server not initialized", request_id)
+        elif method == "tools/list":
+            result = {"tools": TOOLS}
+        elif method == "tools/call":
+            try:
+                result = _call(self.service, self.token, params)
+            except InvalidArguments:
+                return _error(-32602, "Invalid params", request_id)
+            except PermissionError:
+                result = {"isError": True, "content": [{"type": "text", "text": "Unavailable."}]}
+            except Exception:
+                return _error(-32603, "Request failed", request_id)
+        else:
+            return _error(-32601, "Method not found", request_id)
+        return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+def run(service, token):
+    """Serve one session. Only protocol messages may reach standard output."""
+    session = _Session(service, token)
+    for raw in sys.stdin.buffer:
+        reply = session.respond(raw)
+        if reply is not None:
+            sys.stdout.buffer.write(json.dumps(reply, allow_nan=False).encode("utf-8") + b"\n")
+            sys.stdout.buffer.flush()
