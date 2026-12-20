@@ -16,7 +16,7 @@ from .pool import SqlGovernor, check_pool
 from .positions import monthly_totals
 from .clients_check import verify
 from .fixtures import write_fixtures
-from .load_check import measure
+from .load_check import measure, _http, _mcp
 from .service import Catalog, Rights, similarity
 from .store import Store
 from craft_shared.documents import contains_phrase
@@ -144,6 +144,22 @@ def run(work, windows):
             service.open(old, anchor)
         require(not service.search(old, "NORD-417", "exact")["hits"], "Old session")
     report["revocation"] = "passed"
+    # Keep both channels alive across a grant reduction. The browser-side
+    # request crosses the barrier just as the live scope is reduced.
+    auth.change("V", both)
+    ticket = auth.issue("V")
+    with _http(service, ticket) as http, _mcp(command, env, ticket) as mcp:
+        for search in (http, mcp):
+            require({h["document"] for h in search()["hits"]} == set(both), "Initial scope")
+        service.checkpoint = revoke
+        try:
+            with rejected(PermissionError):
+                http()
+        finally:
+            service.checkpoint = lambda _: None
+        for search in (http, mcp):
+            require({h["document"] for h in search()["hits"]} == {"Süd"}, "Stale channel")
+    report["live_channels"] = "passed"
     if windows:
         return report
     print("Testing load and resumability", flush=True)
@@ -202,7 +218,6 @@ def run(work, windows):
     require(not variants.search(separate, "NORD-417", "exact")["hits"], "Changed source")
     auth.change("V", ["Süd"])
     print("Restoring to a clean target", flush=True)
-    started = time.monotonic()
     target = work / "rebound"
     shutil.copytree(source, target)
     watermark = directory.load()[0]
@@ -228,6 +243,7 @@ def run(work, windows):
         restored.restore(snapshot, key, watermark=watermark)
     shutil.copyfile(source / "nord.pdf", target / "nord.pdf")
     require(recovery.load() == (0, {}), "Failed restore made visible")
+    started = time.monotonic()
     restored.restore(snapshot, key, watermark=watermark)
     require(recovery.load()[1] == original, "Metadata mismatch")
     report["recovery_seconds"] = time.monotonic()-started

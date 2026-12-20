@@ -5,6 +5,7 @@ import statistics
 import subprocess
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from http.client import HTTPConnection
@@ -32,6 +33,8 @@ def _http(service, token):
                     "Authorization": "Bearer " + token,
                 })
                 reply = connection.getresponse()
+                if reply.status == 403:
+                    raise PermissionError("Access denied")
                 if reply.status != 200:
                     raise RuntimeError("HTTP search failed.")
                 return json.loads(reply.read())
@@ -113,7 +116,7 @@ def _timed(search, role):
 def _background(service, ready):
     try:
         with service.governor.slot(
-            "load-background", kind="background", allowed=lambda: True, timeout=_LIMIT
+            "load-" + uuid.uuid4().hex, kind="background", allowed=lambda: True, timeout=_LIMIT
         ):
             ready.set()
             time.sleep(1)
