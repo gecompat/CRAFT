@@ -77,7 +77,7 @@ compares installed versions and loads the entry point. Knowledge requires
 the explicit expiry callback contract. The installer validates the network
 plan with the candidate's Shared package, probes host bindings and starts
 the real worker. It requires the worker's readiness response and a successful
-local HTTP health request before committing the generation. The install
+local health request over the selected transport before committing the generation. The install
 command leaves the portal stopped. A successful report shows `"probe": true`,
 `"running": false`, versions, origins and binding summaries.
 
@@ -117,6 +117,17 @@ rejected. An update without a configuration preserves the current plan.
 - Use `"modules": ["knowledge"]` only with its approved wheel and
   [operator settings](KNOWLEDGE.md). Archive has no runtime. Neither a
   library nor a standard input/output session needs its own TCP port.
+- For [direct HTTPS](PILOT.md#optional-direct-https), optionally run
+  `python -B -m craft_app.local_tls portal-private` from a private working
+  directory with the matching application and Shared dependencies installed.
+  Pass the resulting `portal-private/network.json` to `--config`. Alternatively
+  provide your own certificate and key. Use absolute paths outside all slots.
+  Keep prior files available for rollback. The supervisor connects to the
+  bound address and checks TLS against the configured name and certificate.
+  Verify trust separately on client devices. Status shows `tls` for direct TLS.
+- Review [the LAN HTTP warning](PILOT.md#explicit-lan-http) before selecting
+  `lan_http_acknowledged`. The `lan_http` status field indicates this choice.
+  A setup error never opts you into cleartext.
 - Follow the [HTTPS intermediary rules](PILOT.md#optional-https-intermediary)
   before setting both `external_url` and `trusted_proxy`. Check the actual
   direct peer and isolation. Add `--confirm-proxy` to install, configure,

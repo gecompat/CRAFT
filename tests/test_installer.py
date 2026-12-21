@@ -3,9 +3,12 @@
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 from io import StringIO
+from importlib.util import find_spec
 import json
 from pathlib import Path
+import socket
 import tempfile
+from threading import Thread
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -236,3 +239,54 @@ class InstallerTests(unittest.TestCase):
         report = json.dumps(app._summary(self.root, state, False))
         for value in ("synthetic-private", "example.org", "127.0.0.1", "127.0.0.2"):
             self.assertNotIn(value, report)
+
+    def test_lan_warning_and_transport_summary(self):
+        state = self.state()
+        record = state["current"]
+        config = record["config"]
+        config.update(external_url="http://localhost:8500", lan_http_acknowledged=True)
+        warnings = StringIO()
+        with patch.object(app, "inspect_config", return_value=config), redirect_stderr(warnings):
+            app._validate(self.root, record, True, False)
+        self.assertIn("credentials, sessions and content", json.loads(warnings.getvalue())["warning"])
+        report = app._summary(self.root, state, False)
+        self.assertTrue(report["lan_http"])
+        self.assertFalse(report["tls"] or report["proxy"])
+        del config["lan_http_acknowledged"]
+        config.update(external_url="https://localhost:8500",
+                      tls={"certfile": "private-cert", "keyfile": "private-key"})
+        report = app._summary(self.root, state, False)
+        self.assertTrue(report["tls"])
+        self.assertFalse(report["lan_http"] or report["proxy"])
+        self.assertNotIn("private-", json.dumps(report))
+
+    @unittest.skipUnless(find_spec("craft_shared") and find_spec("cryptography"),
+                         "Requires portal runtime dependencies")
+    def test_supervisor_tls_health_uses_configured_identity(self):
+        from craft_app import local_tls, portal
+
+        endpoint = self.profile["services"][0]
+        with socket.socket() as available:
+            available.bind((endpoint["bind"], 0))
+            endpoint["port"] = available.getsockname()[1]
+        tls = local_tls.create(self.area / "tls", "portal.example")
+        self.profile.update(tls=tls, external_url=f"https://portal.example:{endpoint['port']}")
+        service = Mock(spec=["rights", "search"])
+        service.search.side_effect = [{"hits": [], "partial": False}, PermissionError()]
+        worker = Mock()
+        worker.poll.return_value = None
+        with portal.serve(service, uuid4().hex, config=self.profile) as server:
+            thread = Thread(target=server.serve_forever, args=(0.02,))
+            thread.start()
+            try:
+                app._health(worker, endpoint, self.profile)
+                wrong = dict(self.profile, external_url=f"https://other.example:{endpoint['port']}")
+                with self.assertRaises(app.InstallationError):
+                    app._health(worker, endpoint, wrong)
+                other = local_tls.create(self.area / "other", "portal.example")
+                with self.assertRaises(app.InstallationError):
+                    app._health(worker, endpoint, dict(self.profile, tls=other))
+                service.rights.check.assert_called_once()
+            finally:
+                server.shutdown()
+                thread.join()

@@ -12,7 +12,7 @@ import threading
 import unittest
 from uuid import uuid4
 
-from craft_app.installer import _health
+from craft_app.installer import _health, interpreter
 
 
 @unittest.skipUnless(os.getenv("CRAFT_TEST_WHEELHOUSE") or os.getenv("CRAFT_TEST_MANIFEST"),
@@ -44,7 +44,42 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
         self.assertNotEqual(result.returncode, 0)
-        return json.loads(result.stderr)["error"]
+        return json.loads(result.stderr.splitlines()[-1])["error"]
+
+    def check_direct_modes(self, endpoint):
+        # Generate the certificate inside the installed environment, not bootstrap.
+        state = json.loads((self.root / "state.json").read_text())
+        slot = self.root / ("slot-" + state["current"]["slot"])
+        directory = self.area / "tls"
+        subprocess.run([interpreter(slot), "-I", "-B", "-m", "craft_app.local_tls",
+                        directory, "--host", "portal.example", "--bind", endpoint["bind"],
+                        "--port", str(endpoint["port"])], check=True, timeout=30,
+                       env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        path = directory / "network.json"
+        tls = json.loads(path.read_text())
+        configured = self.invoke("configure", "--config", path)
+        self.assertTrue(configured["tls"])
+        self.assertFalse(configured["proxy"] or configured["lan_http"])
+        self.assertEqual(self.invoke("status"), configured)
+        _health(self.server, endpoint, tls)
+
+        # A mismatched certificate must restore the verified TLS generation.
+        invalid = dict(tls, external_url=f"https://other.example:{endpoint['port']}")
+        self.plan.write_text(json.dumps(invalid))
+        self.invoke("configure", "--config", self.plan, succeeds=False)
+        self.assertEqual(self.invoke("status"), configured)
+        _health(self.server, endpoint, tls)
+
+        lan = {"schema": 1, "services": [endpoint], "lan_http_acknowledged": True,
+               "external_url": f"http://localhost:{endpoint['port']}"}
+        self.plan.write_text(json.dumps(lan))
+        changed = self.invoke("configure", "--config", self.plan)
+        self.assertTrue(changed["lan_http"])
+        self.assertFalse(changed["tls"] or changed["proxy"])
+        _health(self.server, endpoint, lan)
+        self.assertTrue(self.invoke("rollback")["tls"])
+        self.assertTrue(self.invoke("restart")["tls"])
+        _health(self.server, endpoint, tls)
 
     def stop(self):
         if self.server.poll() is None:
@@ -118,6 +153,7 @@ class PackageTests(unittest.TestCase):
             self.assertFalse(self.invoke("status")["running"])
             self.serve()
             _health(self.server, endpoint)
+            self.check_direct_modes(endpoint)
             self.stop()
             self.root = self.area / "restored"
             restored = self.invoke("install", *self.packages, "--config", exported,

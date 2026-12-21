@@ -12,10 +12,12 @@ import queue
 import re
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ._installer_packages import InstallationError, inspect_config, interpreter, provision, read
@@ -241,6 +243,11 @@ def _validate(root, record, probe, confirmed):
         raise InstallationError("Run the installer inside the portal's own network using host.")
     if probe and not ip_address(endpoint["bind"]).is_loopback:
         raise InstallationError("A synthetic probe requires a loopback portal.")
+    if config.get("lan_http_acknowledged") is True:
+        print(json.dumps({"warning": "LAN HTTP is unencrypted. Others on the network can read "
+                                     "or change credentials, sessions and content. "
+                                     "Keep this listener off the Internet."}),
+              file=sys.stderr, flush=True)
     return dict(record, config=config)
 
 
@@ -255,12 +262,27 @@ def _diagnosis(endpoint):
             "Check runtime settings and local binding or select another port.")
 
 
-def _health(worker, endpoint):
+def _health(worker, endpoint, config=None):
     host, port = endpoint["bind"], endpoint["port"]
+    tls = (config or {}).get("tls")
     authority = f"[{host}]" if ":" in host else host
-    if port != 80:
+    if port != (443 if tls else 80):
         authority += f":{port}"
     with closing(HTTPConnection(host, port, timeout=5, source_address=(host, 0))) as client:
+        if tls:
+            # Bootstrap runs without site packages. Match the gateway's local
+            # probe and authenticate the configured name without a DNS lookup.
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+            context.hostname_checks_common_name = False
+            try:
+                context.load_verify_locations(cafile=tls["certfile"])
+                client.connect()
+                client.sock = context.wrap_socket(
+                    client.sock, server_hostname=urlsplit(config["external_url"]).hostname)
+            except (OSError, ValueError):
+                raise InstallationError(_diagnosis(endpoint)) from None
         client.request("GET", "/health", headers={"Host": authority})
         with client.getresponse() as response:
             if (response.status != 200 or json.loads(response.read(256)) != {"ready": True}
@@ -305,7 +327,7 @@ def _start(root, record, probe):
         reader.start()
         if json.loads(ready.get(timeout=60)) != {"ready": True}:
             raise InstallationError(_diagnosis(endpoint))
-        _health(worker, endpoint)
+        _health(worker, endpoint, config)
         _retry_access(path.unlink)
         return worker
     except BaseException as exc:
@@ -389,7 +411,8 @@ class Supervisor:
                     self.close()
                     stop = True
                 elif message["action"] == "status":
-                    _health(self.worker, _portal(state["current"]["config"]))
+                    config = state["current"]["config"]
+                    _health(self.worker, _portal(config), config)
                 else:
                     self.switch(state, message["candidate"])
             except Exception as exc:
@@ -459,6 +482,7 @@ def _summary(root, state, running):
         "running": running, "probe": state["probe"], "generation": state["generation"],
         "release": receipt["manifest"]["release"], "commits": receipt["manifest"]["commits"],
         "versions": receipt["versions"], "proxy": "trusted_proxy" in config,
+        "tls": "tls" in config, "lan_http": config.get("lan_http_acknowledged") is True,
         "modules": config.get("modules", []),
         "bindings": [{"service": "portal" if item["name"] == "portal" else f"service #{index}",
                       "family": ip_address(item["bind"]).version, "port": item["port"],
