@@ -118,9 +118,8 @@ python -B -m craft_app.installer restart --root PRIVATE_ROOT
 python -B -m craft_app.installer stop --root PRIVATE_ROOT
 ```
 
-Wait for the foreground command to exit. Remove the disposable root only
-after checking that the process has stopped and the directory contains
-only this exercise.
+Wait for the foreground command to exit. Follow the [uninstall preview and confirmation](UNINSTALL.md#remove-the-installation)
+to remove the disposable root.
 
 ## Configure a working portal
 
@@ -224,11 +223,18 @@ new root and approved wheels for the new target. Recheck the addresses and
 proxy trust first. Recover application data and permissions separately using
 the [recovery guide](RECOVERY.md). Never copy a virtual environment across hosts.
 
+## Remove the portal
+
+Use the [uninstallation guide](UNINSTALL.md) to review installer-owned files,
+remove the portal bundle or the entire dedicated root, and resume after an interruption.
+
 ## Verify the target
 
 From the checkout root with `src` on the Python import path, run
 `python -B -m unittest discover -s tests -p test_installer.py` and
 `python -B -m unittest discover -s tests -p test_installer_preflight.py`.
+Run `python -B -m unittest discover -s tests -p test_installer_uninstall.py`
+for the isolated removal, remnant scan and restart cases.
 For the offline package cycle, set `CRAFT_TEST_WHEELHOUSE` and `CRAFT_TEST_MANIFEST` to the
 approved inputs and run
 `python -B -m unittest discover -s tests -p test_installer_packages.py`.

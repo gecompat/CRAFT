@@ -3,7 +3,6 @@
 import argparse
 from contextlib import ExitStack, closing, contextmanager
 from http.client import HTTPConnection
-import hashlib
 from ipaddress import ip_address
 import json
 import os
@@ -21,6 +20,8 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ._installer_packages import InstallationError, inspect_config, interpreter, provision, read
+from ._installer_uninstall import (COMPONENTS, DATA, JOURNAL, digest as _digest, new_marker,
+                                   run as _uninstall, seal_slot)
 
 
 def _write(path, value):
@@ -60,9 +61,9 @@ class Busy(InstallationError):
 
 
 @contextmanager
-def _lock(path):
+def _lock(path, existing=False):
     # Kernel locks vanish on process exit. Never reclaim a lock by killing a PID.
-    with open(path, "a+b", opener=_private) as stream:
+    with open(path, "r+b" if existing else "a+b", opener=_private) as stream:
         stream.seek(0)
         try:
             if os.name == "nt":
@@ -93,12 +94,14 @@ def _root(path, create):
             path.stat().st_mode & 0o077 or path.stat().st_uid != os.geteuid())):
         raise InstallationError("Use a private installation directory owned by the operator.")
     identity = path / "installation.json"
+    if (path / JOURNAL).exists() or (path / JOURNAL).is_symlink():
+        raise InstallationError("Confirmed removal is pending. Use scan-remnants or uninstall --resume.")
     if create and not any(path.iterdir()):
-        _write(identity, {"craft": uuid4().hex})
+        _write(identity, new_marker(path, uuid4().hex))
     if not identity.is_file() or identity.is_symlink():
         raise InstallationError("Unknown directory. Select an empty private installation root.")
     owner = read(identity)
-    if set(owner) != {"craft"}:
+    if set(owner) not in ({"craft"}, {"craft", "root", "locks"}):
         raise InstallationError("Unrecognized installation marker.")
     _id(owner["craft"])
     for entry in path.iterdir():
@@ -119,10 +122,6 @@ def _slot(root, key):
             or read(directory / "owner.json") != dict(read(root / "installation.json"), slot=key)):
         raise InstallationError("Installation slot ownership could not be verified.")
     return directory
-
-
-def _digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode("ascii")).hexdigest()
 
 
 def _validate_state(root, state):
@@ -401,7 +400,7 @@ class Supervisor:
             if not request.exists():
                 continue
             message = read(request)
-            reply = {"id": message["id"]}
+            reply = {"id": message["id"], "craft": read(self.root / "installation.json")["craft"]}
             stop = False
             try:
                 state = _state(self.root)
@@ -435,7 +434,8 @@ def _send(root, action, state, candidate):
             raise InstallationError("Unconfirmed operation. Check supervisor and status before retrying.")
         time.sleep(0.1)
     result = read(reply)
-    if result["id"] != nonce:
+    if result["id"] != nonce or ("craft" in result and
+            result["craft"] != read(root / "installation.json")["craft"]):
         raise InstallationError("Unconfirmed reply. Reconcile current status.")
     if "error" in result:
         raise InstallationError(result["error"])
@@ -468,6 +468,10 @@ def _candidate(root, state, args):
         raise InstallationError("Validator changed the saved plan. Review the settings "
                                 "and use configure or update with explicit --config.")
     record = checked
+    if args.action in {"install", "update"}:
+        receipt = seal_slot(root, slot, receipt, _write)
+        _replace(slot / "receipt.json", receipt)
+        record = dict(record, receipt=_digest(receipt))
     if args.action == "restart":
         return state
     return {"schema": 1, "probe": probe, "generation": state["generation"] + 1 if state else 1,
@@ -544,19 +548,26 @@ def execute(args):
         from ._installer_preflight import preflight
 
         return preflight(args.wheelhouse, args.manifest)
+    if args.action in {"uninstall", "scan-remnants"}:
+        return _uninstall(args, _lock, _write)
     root = _root(args.root, args.action == "install")
+    existing_locks = "locks" in read(root / "installation.json")
     supervisor = Supervisor(root)
     try:
         if args.action != "serve":
-            with _lock(root / "control.lock"):
+            with _lock(root / "control.lock", existing=existing_locks):
+                if (root / JOURNAL).exists():
+                    raise InstallationError("Confirmed removal is pending. Use uninstall --resume.")
                 return _control(root, args, supervisor)
         stopping = threading.Event()
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGTERM, lambda *_: stopping.set())
         with ExitStack() as lifetime:
             try:
-                with _lock(root / "control.lock"):
-                    lifetime.enter_context(_lock(root / "server.lock"))
+                with _lock(root / "control.lock", existing=existing_locks):
+                    if (root / JOURNAL).exists():
+                        raise InstallationError("Confirmed removal is pending. Use uninstall --resume.")
+                    lifetime.enter_context(_lock(root / "server.lock", existing=existing_locks))
                     (root / "request.json").unlink(missing_ok=True)
                     state = _state(root)
                     _collect(root)
@@ -577,7 +588,7 @@ def main():
     parser = _Parser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
     for name in ("preflight", "install", "update", "configure", "export", "serve", "restart",
-                 "rollback", "status", "stop"):
+                 "rollback", "status", "stop", "uninstall", "scan-remnants"):
         command = commands.add_parser(name, allow_abbrev=False)
         if name != "preflight":
             command.add_argument("--root", required=True, type=Path)
@@ -590,10 +601,20 @@ def main():
             command.add_argument("--probe", action="store_true")
         if name in {"install", "update", "configure", "rollback"}:
             command.add_argument("--confirm-proxy", action="store_true")
+        if name == "uninstall":
+            command.add_argument("--all", action="store_true", help="select all installer-owned resources")
+            command.add_argument("--component", choices=COMPONENTS, action="append", default=[])
+            command.add_argument("--data", choices=DATA, action="append", default=[],
+                                 help="review a separate data selection")
+            command.add_argument("--confirm", metavar="PREVIEW_TOKEN")
+            command.add_argument("--confirm-exclusive-use", action="store_true")
+            command.add_argument("--resume", action="store_true", help="resume a journaled removal")
     try:
         result = execute(parser.parse_args())
         if result is not None:
             print(json.dumps(result, sort_keys=True))
+            if result.get("status") == "blocked":
+                return 1
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
