@@ -45,6 +45,7 @@ def run(work, windows):
     stores = [database(env[k]) for k in ("CRAFT_DB", "CRAFT_AUTH_DB", "CRAFT_RECOVERY")]
     require(all(x.load() == (0, {}) for x in stores), "Use fresh dedicated stores")
     db, directory, recovery = stores
+    env.update(CRAFT_DB_ID=db._identity, CRAFT_AUTH_DB_ID=directory._identity)
     auth = Rights(directory)
     both = ["Nord", "Süd"]
     auth.change("U", both)
@@ -257,7 +258,8 @@ def run(work, windows):
     report["recovery_seconds"] = time.monotonic()-started
     with rejected(PermissionError):
         restored.open(v, anchor)
-    env.update(CRAFT_DB=env["CRAFT_RECOVERY"], CRAFT_SOURCE=str(target))
+    env.update(CRAFT_DB=env["CRAFT_RECOVERY"], CRAFT_DB_ID=recovery._identity,
+               CRAFT_SOURCE=str(target))
     report["replay"] = verify(restored, tokens, command, env)
     require(not restored.stats["ocr"] and not restored.stats["passages"], "Reindex")
     report["restore_counts"] = dict(restored.stats)

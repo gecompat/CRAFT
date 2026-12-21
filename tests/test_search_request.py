@@ -158,6 +158,13 @@ def exercise_sql(connect_catalog, connect_authority):
     first, second = rights.issue("reader"), rights.issue("second")
     args = dict(action="search", query="alpha")
 
+    def reopen():
+        return (Store.open(connect_catalog, database=catalog._database,
+                           store_id=catalog._identity, role="catalog"),
+                Store.open(connect_authority, database=authority._database,
+                           store_id=authority._identity, role="authority"))
+
+    catalog, authority = reopen()
     # A connection loan returns the very same SQL session to the next reader.
     with closing(connect_catalog()) as connection:
         class Loan:
@@ -186,6 +193,13 @@ def exercise_sql(connect_catalog, connect_authority):
     with patch.object(authority, "_connect", connect_catalog), \
             case.assertRaises(PermissionError), catalog.request(authority, first, **args):
         case.fail("Accepted an unrelated authority connection")
+    case.assertTrue(rights.sign_out(first))
+    catalog, authority = reopen()
+    with case.assertRaises(PermissionError), catalog.request(authority, first, **args):
+        case.fail("Accepted a signed-out session after reopening")
+    with catalog.request(authority, second, **args) as read:
+        case.assertEqual(read.exact(), [])
+    first = rights.issue("reader")
     version, state = authority.load()
     state["grants"]["reader "] = ["visible"]
     authority.commit(version, state)

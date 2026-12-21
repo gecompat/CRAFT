@@ -37,6 +37,7 @@ def connection_factory(name):
 
 
 def database(name):
+    """Provision a SQL store for explicit setup and operator tools."""
     return Store(connection_factory(name))
 
 
@@ -55,11 +56,22 @@ def knowledge_service(catalog):
 
 def _session(knowledge):
     token = os.environ["CRAFT_TOKEN"]
-    auth = Rights(database(os.environ["CRAFT_AUTH_DB"]))
+    catalog_name, authority_name = os.environ["CRAFT_DB"], os.environ["CRAFT_AUTH_DB"]
+    catalog_id, authority_id = os.environ["CRAFT_DB_ID"], os.environ["CRAFT_AUTH_DB_ID"]
+    if catalog_name == authority_name:
+        raise ValueError("Separate SQL databases required")
+    connect_authority = connection_factory(authority_name)
+    auth_store = Store.open(connect_authority, database=authority_name, store_id=authority_id,
+                            role="authority")
+    catalog_store = Store.open(connection_factory(catalog_name), database=catalog_name,
+                               store_id=catalog_id, role="catalog")
+    if catalog_store._identity == auth_store._identity:
+        raise ValueError("Separate SQL store identities required")
+    auth = Rights(auth_store)
     auth.check(token)
-    catalog = Catalog(database(os.environ["CRAFT_DB"]), auth,
+    catalog = Catalog(catalog_store, auth,
                       os.environ["CRAFT_SOURCE"], load_model(),
-                      SqlGovernor(connection_factory(os.environ["CRAFT_AUTH_DB"])))
+                      SqlGovernor(connect_authority, verify=auth_store._verify_connection))
     if knowledge:
         catalog = knowledge_service(catalog)
     return catalog, token

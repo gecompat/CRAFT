@@ -7,24 +7,73 @@ the next request, including another page lookup with the same login.
 
 ## Prepare SQL Server
 
-Use SQL Server 2025, compatibility level 170, on one instance with separate
-dedicated catalog and authority databases. Use the same trusted application
-principal for both. It needs access to the metadata and the search projection,
-cross-database reads, updates to session metadata, local temporary tables and
-application locks. Setup creates tables and indexes. Hybrid lookup additionally
-requires the Full-Text Search component and permission to create a full-text
-catalog and index. No automatic substitution of another mode occurs if the
-component is missing or population is incomplete.
+Use SQL Server 2025 with compatibility level 170 and separate dedicated
+catalog and authority databases on one instance.
 
-For a new installation start with empty databases. A pre-existing metadata
-database does not have a confirmed search projection. Opening a store creates
-the additional schema but leaves an older nonempty catalog unavailable for
-search until a verified rebuild publishes a matching generation. Use a fresh
-catalog and the [controlled restore procedure](RECOVERY.md), or repeat the
-approved ingestion into an empty catalog. Check the original revisions,
-authority, counts, denied cases and all search modes before switching.
-Preserve the previous installation until the replacement passes those checks.
-Do not reset generation markers or reuse old full-text keys manually.
+### Provision outside the serving process
+
+Start with empty databases and use `Store(connect)` in the operator's
+setup code. It creates and seeds the permanent tables and indexes. For
+hybrid lookup install Full-Text Search and run
+`craft_app.sql_search.ensure_fulltext(cursor)` on a catalog connection in
+autocommit mode under the setup identity. Wait for successful population.
+Provisioning and login or user grants belong to the operator.
+
+Keep the setup identity separate from the serving identity. For dedicated
+databases that already exist, setup uses `CREATE TABLE` on each database,
+`ALTER` on its `dbo` schema, and the reads and seed inserts used by
+`Store(connect)`. The hybrid setup also uses `CREATE FULLTEXT CATALOG`
+on the catalog database, `REFERENCES` on the full-text catalog and
+`ALTER` on `dbo.craft_passages`. [Full-text index permissions](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-fulltext-index-transact-sql#permissions).
+
+Use a separate operator identity for publishing and replacing catalog data.
+In addition to reads on the three catalog tables, publishing uses `UPDATE`
+on `craft_metadata(generation,payload)` and
+`craft_search_state(generation)`, and `INSERT` and `DELETE` on
+`craft_passages`. Keeping authority policy and issuing sessions are
+operator actions. The pilot stores those changes in the same authority
+metadata row used for session updates.
+
+### Open the verified databases at runtime
+
+The portal and MCP session use `Store.open(connect, database=..., store_id=...,
+role=...)` with the catalog or authority role. Record each expected ID
+under independent operator control after verifying the installation.
+In each verified database the operator can obtain the name and ID with
+this query.
+
+```sql
+SELECT DB_NAME(), CONVERT(varchar(36),store_id)
+FROM dbo.craft_search_state WHERE singleton=1;
+```
+
+Supply the names as `CRAFT_DB` and `CRAFT_AUTH_DB` and their respective
+IDs as `CRAFT_DB_ID` and `CRAFT_AUTH_DB_ID` through the trusted launcher.
+Use the exact database names. If upgrading an existing deployment,
+verify and record both IDs before restarting with the new application.
+Keep the previous launch settings available for rollback. Missing or
+wrong settings, a missing singleton, an incompatible structure or a
+stale catalog projection stop startup. The serving process performs
+no schema setup or migration. A legacy catalog needs a verified rebuild
+or the [controlled restore procedure](RECOVERY.md) into a fresh catalog.
+
+Map the same serving login to both databases so the catalog connection
+can also read the authority and touch its current session. Grant the
+serving user the following permissions within those databases.
+
+| Database | Required permissions for portal and MCP |
+| --- | --- |
+| Catalog | `CONNECT` and `SELECT` on `dbo.craft_metadata`, `dbo.craft_search_state` and `dbo.craft_passages` |
+| Authority | `CONNECT`, `SELECT` on `dbo.craft_metadata` and `dbo.craft_search_state`, and `UPDATE` on the `generation` and `payload` columns of `dbo.craft_metadata` |
+
+Use normal `public` access to local temporary tables, object metadata
+for the granted tables, and SQL Server application locks. The serving
+login needs no persistent DDL, role administration, catalog writes,
+authority projection access or full-text setup privileges. Authority
+updates are still privileged because the session data and policy share
+one payload. Keep the connection factory and serving credentials private.
+Hybrid lookup refuses missing, incompatible or incomplete full-text
+indexes and never substitutes another search mode.
 
 ## How a read works
 

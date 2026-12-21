@@ -126,8 +126,9 @@ only this exercise.
 
 Use a fresh private root and omit `--probe`. Follow the
 [portal prerequisites](PILOT.md#start-the-configured-portal) for the existing
-catalog, permissions, source, model and session. Supply settings through a
-trusted launcher for the foreground supervisor and each offline operation
+catalog, permissions, source, model and session. Set `CRAFT_DB_ID` and
+`CRAFT_AUTH_DB_ID` from the [verified SQL stores](SEARCH.md#open-the-verified-databases-at-runtime).
+Supply settings through a trusted launcher for the foreground supervisor and each offline operation
 that starts a worker. Live switches use the supervisor's environment. Stop
 and start it with a new environment to change those settings. Keep secrets
 out of arguments, network plans, manifests, diagnostics and source control.

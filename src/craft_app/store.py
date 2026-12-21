@@ -12,11 +12,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 from typing import Callable
+from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .sql_search import SCHEMA, SQL_NOW, project
+from .sql_search import SCHEMA, SQL_NOW, _database, project, verify_store
 
 
 _MAX_BYTES = 20 * 1024 * 1024
@@ -49,11 +50,12 @@ class Store:
     """One generation per complete state, in memory or a dedicated SQL Server DB.
 
     A connection factory must create fresh pymssql connections to the intended
-    database. Initialization creates metadata and local search projection tables.
+    database. The SQL constructor provisions schema. Use open for runtime access.
     """
 
     def __init__(self, connect: Callable | None = None):
         self._connect = connect
+        self._runtime = None
         if connect is None:
             self._lock = Lock()
             self._row = (0, b"{}")
@@ -80,6 +82,36 @@ class Store:
                 cursor.execute(SCHEMA)
                 self._database, self._identity = cursor.fetchone()
 
+    @classmethod
+    def open(cls, connect: Callable, *, database: str, store_id: str, role: str):
+        """Verify and open an existing SQL catalog or authority without provisioning."""
+        _database(database)
+        if not callable(connect) or role not in ("catalog", "authority"):
+            raise ValueError("Invalid SQL store settings")
+        if type(store_id) is not str:
+            raise ValueError("Expected a configured SQL store identifier")
+        store_id = UUID(store_id)
+        if not store_id.int:
+            raise ValueError("Invalid SQL store identifier")
+        store = cls.__new__(cls)
+        store._connect = connect
+        store._runtime = role
+        store._database, store._identity = database, str(store_id)
+        with store._transaction() as cursor:
+            verify_store(cursor, catalog=role == "catalog")
+        return store
+
+    def _verify_connection(self, cursor):
+        if self._runtime is not None:
+            cursor.execute("""
+                SELECT DB_NAME(), CONVERT(varchar(36),store_id)
+                FROM dbo.craft_search_state WHERE singleton=1;
+            """)
+            rows = cursor.fetchmany(2)
+            if (len(rows) != 1 or rows[0][0] != self._database
+                    or not isinstance(rows[0][1], str) or rows[0][1].lower() != self._identity):
+                raise PermissionError("Unconfirmed SQL store")
+
     def now(self) -> float:
         """Use the same clock for SQL session issuance and SQL request admission."""
         if self._connect is None:
@@ -99,6 +131,7 @@ class Store:
         try:
             connection.autocommit(False)
             with connection.cursor() as cursor:
+                self._verify_connection(cursor)
                 yield cursor
             connection.commit()
         except BaseException:

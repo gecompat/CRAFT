@@ -33,9 +33,10 @@ class SqlGovernor(Governor):
     capacity of one. Use finite connection and query timeouts in the factory.
     """
 
-    def __init__(self, connect: Callable):
+    def __init__(self, connect: Callable, *, verify: Callable | None = None):
         super().__init__(capacity=1)
         self._connect = connect
+        self._verify = verify
         self._contended = Event()
 
     def _acquire(self, cursor, lease: Lease, deadline: float, immediate: bool):
@@ -72,6 +73,8 @@ class SqlGovernor(Governor):
             try:
                 connection.autocommit(True)
                 with connection.cursor() as cursor:
+                    if self._verify is not None:
+                        self._verify(cursor)
                     self._acquire(cursor, lease, deadline, timeout == 0)
                     try:
                         lease.check()

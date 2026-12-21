@@ -246,6 +246,7 @@ SET LOCK_TIMEOUT -1;
 def request(catalog, authority, token, action, query, fulltext, clock):
     if (catalog is authority or action not in ("search", "open", "knowledge")
             or bool(catalog._connect) != bool(authority._connect)
+            or (catalog._runtime, authority._runtime) not in ((None, None), ("catalog", "authority"))
             or not isinstance(token, str) or not token):
         raise PermissionError()
     if action == "search" and (not isinstance(query, str) or not query.strip() or len(query) > 1024):
@@ -264,6 +265,7 @@ def request(catalog, authority, token, action, query, fulltext, clock):
         try:
             connection.autocommit(True)
             with connection.cursor() as cursor:
+                catalog._verify_connection(cursor)
                 try:
                     cursor.execute(_CLEAN)
                     try:

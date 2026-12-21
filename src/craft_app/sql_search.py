@@ -45,6 +45,83 @@ SELECT DB_NAME(), CONVERT(varchar(36),store_id) FROM dbo.craft_search_state WHER
 """
 
 
+_COLUMNS = """
+SELECT OBJECT_NAME(c.object_id), c.name,
+    CASE WHEN t.name='vector' THEN CONCAT(t.name,':',c.vector_dimensions,':',c.vector_base_type)
+         WHEN t.name IN ('nvarchar','char') THEN CONCAT(t.name,':',c.max_length)
+         ELSE t.name END,
+    c.is_identity, c.collation_name
+FROM sys.columns c JOIN sys.types t ON t.user_type_id=c.user_type_id
+WHERE c.object_id IN (OBJECT_ID('dbo.craft_metadata','U'),
+                      OBJECT_ID('dbo.craft_search_state','U'), OBJECT_ID('dbo.craft_passages','U'))
+AND c.is_nullable=0 AND c.is_computed=0 AND t.is_user_defined=0;
+"""
+
+_METADATA_COLUMNS = {
+    "craft_metadata": {"singleton": "tinyint", "generation": "bigint", "payload": "nvarchar:-1"},
+    "craft_search_state": {"singleton": "tinyint", "store_id": "uniqueidentifier",
+                           "generation": "bigint"},
+}
+_PASSAGE_COLUMNS = {"id": "bigint", "fingerprint": "char:64", "document": "nvarchar:800",
+                    "revision": "nvarchar:256", "anchor": "nvarchar:512", "page": "int",
+                    "filename": "nvarchar:-1", "profile": "nvarchar:256", "space": "nvarchar:512",
+                    "embedding": "vector:384:0", "phrase": "nvarchar:-1", "passage": "nvarchar:-1",
+                    "evidence": "nvarchar:-1", "marker": "nvarchar:64"}
+_BINARY_COLUMNS = {"document", "revision", "anchor", "profile", "space", "phrase"}
+
+_KEYS = """
+SELECT OBJECT_NAME(i.object_id), MAX(c.name) FROM sys.indexes i
+JOIN sys.index_columns k ON k.object_id=i.object_id AND k.index_id=i.index_id AND k.key_ordinal>0
+JOIN sys.columns c ON c.object_id=k.object_id AND c.column_id=k.column_id
+WHERE i.object_id IN (OBJECT_ID('dbo.craft_metadata','U'),
+                      OBJECT_ID('dbo.craft_search_state','U'), OBJECT_ID('dbo.craft_passages','U'))
+AND i.is_unique=1 AND i.is_disabled=0 AND i.is_hypothetical=0 AND i.has_filter=0
+GROUP BY i.object_id,i.index_id HAVING COUNT(*)=1;
+"""
+
+_STORE_STATE = """
+SELECT TOP (2) m.singleton,s.singleton,m.generation,s.generation,ISJSON(m.payload,OBJECT)
+FROM dbo.craft_metadata m CROSS JOIN dbo.craft_search_state s;
+"""
+_CATALOG_ACCESS = "SELECT HAS_PERMS_BY_NAME('dbo.craft_passages','OBJECT','SELECT');"
+_AUTHORITY_ACCESS = """
+SELECT HAS_PERMS_BY_NAME('dbo.craft_metadata','OBJECT','UPDATE','generation','COLUMN'),
+       HAS_PERMS_BY_NAME('dbo.craft_metadata','OBJECT','UPDATE','payload','COLUMN');
+"""
+
+
+def verify_store(cursor, *, catalog):
+    """Validate the existing role-specific schema and initialized singleton rows."""
+    cursor.execute(_COLUMNS)
+    columns = {(table, column): (data_type, identity, collation)
+               for table, column, data_type, identity, collation in cursor.fetchall()}
+    tables = dict(_METADATA_COLUMNS)
+    keys = {("craft_metadata", "singleton"), ("craft_search_state", "singleton")}
+    if catalog:
+        tables["craft_passages"] = _PASSAGE_COLUMNS
+        keys.update({("craft_passages", "id"), ("craft_passages", "anchor")})
+    for table, required in tables.items():
+        for column, data_type in required.items():
+            observed = columns.get((table, column))
+            if (not observed or observed[:2] != (data_type, column == "id")
+                    or column in _BINARY_COLUMNS and observed[2] != "Latin1_General_100_BIN2"):
+                raise RuntimeError("Unexpected SQL store schema")
+    cursor.execute(_KEYS)
+    if not keys <= {tuple(row) for row in cursor.fetchall()}:
+        raise RuntimeError("Missing SQL store keys")
+    cursor.execute(_STORE_STATE)
+    rows = cursor.fetchall()
+    if len(rows) != 1:
+        raise RuntimeError("Missing or ambiguous SQL store state")
+    singleton, marker, generation, projected, valid = rows[0]
+    if (singleton != 1 or marker != 1 or valid != 1 or not 0 <= projected <= generation
+            or catalog and projected != generation):
+        raise RuntimeError("Invalid SQL store state")
+    cursor.execute(_CATALOG_ACCESS if catalog else _AUTHORITY_ACCESS)
+    if cursor.fetchone() != ((1,) if catalog else (1, 1)):
+        raise PermissionError("Insufficient SQL store permissions")
+
+
 def _normalized(text):
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
@@ -136,6 +213,23 @@ def _ready(cursor):
     return cursor.fetchone()[0] == 1
 
 
+def _require_fulltext(cursor):
+    """Check that hybrid search has the preconfigured index and word breaker."""
+    cursor.execute("""
+        SELECT c.name, f.language_id
+        FROM sys.fulltext_indexes i
+        JOIN sys.indexes k ON k.object_id=i.object_id AND k.index_id=i.unique_index_id
+        JOIN sys.fulltext_index_columns f ON f.object_id=i.object_id
+        JOIN sys.columns c ON c.object_id=f.object_id AND c.column_id=f.column_id
+        WHERE i.object_id=OBJECT_ID('dbo.craft_passages','U')
+          AND k.name='craft_passage_id' AND i.stoplist_id IS NULL;
+    """)
+    if {tuple(row) for row in cursor.fetchall()} != {("evidence", 0), ("marker", 0)}:
+        raise RuntimeError("Missing or incompatible full-text projection")
+    if not _ready(cursor):
+        raise RuntimeError("Full-text projection is changing. Start a new request.")
+
+
 def ensure_fulltext(cursor):
     """Run outside a user transaction. Never substitute another search mode."""
     cursor.execute("SELECT FULLTEXTSERVICEPROPERTY('IsFullTextInstalled')")
@@ -171,7 +265,9 @@ def ensure_fulltext(cursor):
 
 
 def _database(name):
-    if not name or "%" in name:
+    if type(name) is not str or not name or len(name.encode("utf-16-le")) > 256 or any(
+        char in name for char in ("%", "\x00")
+    ):
         raise ValueError("Invalid database name")
     return "[" + name.replace("]", "]]") + "]"
 
@@ -302,7 +398,7 @@ def admit(cursor, catalog, authority, token, clock, query, fulltext, action):
     """Lock both generations, touch the session and copy matching revisions once."""
     if catalog._identity == authority._identity:
         raise PermissionError("Separate stores required")
-    if fulltext:
+    if fulltext and catalog._runtime is None:
         ensure_fulltext(cursor)
     ticket = '$.sessions."' + sha256(token.encode()).hexdigest() + '"'
     proof = "request-" + uuid4().hex
@@ -310,6 +406,7 @@ def admit(cursor, catalog, authority, token, clock, query, fulltext, action):
     try:
         witness.autocommit(True)
         with witness.cursor() as other:
+            authority._verify_connection(other)
             other.execute("""
                 DECLARE @result int;
                 EXEC @result=sys.sp_getapplock @Resource=%s, @LockMode='Exclusive',
@@ -348,7 +445,9 @@ def admit(cursor, catalog, authority, token, clock, query, fulltext, action):
             WHERE singleton=1;
         """, (ticket, json.dumps(session, sort_keys=True, ensure_ascii=False, separators=(",", ":"))))
     if fulltext:
-        if not _ready(cursor):
+        if catalog._runtime is not None:
+            _require_fulltext(cursor)
+        elif not _ready(cursor):
             raise RuntimeError("Full-text projection is changing. Start a new request.")
         # A global ready flag alone cannot prove that a recently changed row
         # is searchable. IDs belong to immutable projection versions.
