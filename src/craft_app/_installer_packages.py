@@ -1,5 +1,6 @@
-"""Build a self-contained candidate from an operator-approved wheel inventory."""
+"""Read approved wheel inventories and build self-contained candidates."""
 
+from contextlib import ExitStack
 from email.parser import BytesParser
 import hashlib
 import json
@@ -10,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 
 class InstallationError(Exception):
@@ -82,48 +83,83 @@ def _index(document):
     return document
 
 
-def _copy_verified(source, target, digest):
+def _verified_metadata(source, digest, target=None):
     if not source.is_file() or source.is_symlink():
         raise InstallationError("Required wheel absent. Restore the approved wheelhouse.")
     checksum = hashlib.sha256()
-    with source.open("rb") as src, target.open("xb") as dst:
+    with ExitStack() as stack:
+        src = stack.enter_context(source.open("rb"))
+        dst = stack.enter_context(target.open("x+b")) if target is not None else None
         while block := src.read(1024 * 1024):
             checksum.update(block)
-            dst.write(block)
-    if checksum.hexdigest() != digest:
-        raise InstallationError("Wheel checksum mismatch. Verify the approved source.")
-    with ZipFile(target) as wheel:
-        records = [name for name in wheel.namelist()
-                   if name.count("/") == 1 and name.endswith(".dist-info/METADATA")]
-        if len(records) != 1:
-            raise InstallationError("Expected one top-level wheel metadata record.")
-        metadata = records[0]
-        fields = BytesParser().parsebytes(wheel.read(metadata), headersonly=True)
-    name = re.sub(r"[-_.]+", "-", fields["Name"]).lower()
-    version = fields["Version"]
+            if dst is not None:
+                dst.write(block)
+        if checksum.hexdigest() != digest:
+            raise InstallationError("Wheel checksum mismatch. Verify the approved source.")
+        try:
+            with ZipFile(dst if dst is not None else src) as wheel:
+                records = [item for item in wheel.infolist() if item.filename.count("/") == 1
+                           and item.filename.endswith(".dist-info/METADATA")]
+                if len(records) != 1 or records[0].file_size > 1024 * 1024:
+                    raise InstallationError("Expected one top-level wheel metadata record up to 1 MiB.")
+                metadata = records[0]
+                dist_info = metadata.filename.rsplit("/", 1)[0]
+                paths = wheel.namelist()
+                if any(paths.count(f"{dist_info}/{name}") != 1 for name in ("WHEEL", "RECORD")):
+                    raise InstallationError("Incomplete wheel metadata. Check the approved release.")
+                wheel_info = wheel.getinfo(f"{dist_info}/WHEEL")
+                if wheel_info.file_size > 64 * 1024:
+                    raise InstallationError("Wheel header too large. Check the approved release.")
+                parser = BytesParser()
+                fields = parser.parsebytes(wheel.read(metadata), headersonly=True)
+                wheel_fields = parser.parsebytes(wheel.read(wheel_info), headersonly=True)
+        except BadZipFile:
+            raise InstallationError("Invalid wheel archive. Check the approved release.") from None
+    return dist_info, fields, wheel_fields
+
+
+def _identity(fields):
+    names = fields.get_all("Name", [])
+    versions = fields.get_all("Version", [])
+    if fields.defects or len(names) != 1 or len(versions) != 1:
+        raise InstallationError("Missing or ambiguous wheel metadata. Check the release.")
+    name = re.sub(r"[-_.]+", "-", names[0]).lower()
+    version = versions[0]
     if (not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) or name == "pip"
             or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+!-]*", version)):
         raise InstallationError("Unsupported wheel metadata. Check the release.")
     return name, version
 
 
+def _copy_verified(source, target, digest):
+    _, fields, _ = _verified_metadata(source, digest, target)
+    return _identity(fields)
+
+
+def _versions(document, identities):
+    versions = {}
+    for name, version in identities:
+        if name in versions:
+            raise InstallationError("Select exactly one wheel per package and target.")
+        versions[name] = version
+    applications = {"craft-evidence", "craft-evidence-shared", "craft-knowledge"}
+    if set(versions) & applications != set(document["commits"]):
+        raise InstallationError("Application wheels and approved commits must match.")
+    return versions
+
+
 def provision(slot, wheelhouse, manifest):
     document = _index(read(manifest))
-    versions = {}
-    requirements = []
     with tempfile.TemporaryDirectory(dir=slot) as temp:
         cache = Path(temp)
-        for filename, digest in document["wheels"].items():
-            name, version = _copy_verified(wheelhouse / filename, cache / filename, digest)
-            if name in versions:
-                raise InstallationError("Select exactly one wheel per package and target.")
-            versions[name] = version
-            requirements.append(f"{name}=={version} --hash=sha256:{digest}\n")
-        if (set(versions) & {"craft-evidence", "craft-evidence-shared", "craft-knowledge"}
-                != set(document["commits"])):
-            raise InstallationError("Application wheels and approved commits must match.")
+        verified = {filename: _copy_verified(wheelhouse / filename, cache / filename, digest)
+                    for filename, digest in document["wheels"].items()}
+        versions = _versions(document, verified.values())
         locked = cache / "requirements.txt"
-        locked.write_text("".join(requirements), encoding="ascii")
+        locked.write_text("".join(
+            f"{name}=={version} --hash=sha256:{document['wheels'][filename]}\n"
+            for filename, (name, version) in verified.items()
+        ), encoding="ascii")
         if shutil.disk_usage(slot).free < sum(p.stat().st_size for p in cache.iterdir()):
             raise InstallationError("Free space insufficient. Preserve the previous installation.")
         _run(sys.executable, "-m", "venv", "--without-pip", slot / "env")

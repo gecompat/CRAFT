@@ -93,6 +93,8 @@ class InstallerTests(unittest.TestCase):
         with ZipFile(wheel, "w") as data:
             data.writestr("craft_evidence-1.0.dist-info/METADATA",
                           "Name: craft-evidence\nVersion: 1.0\n")
+            data.writestr("craft_evidence-1.0.dist-info/WHEEL", "Wheel-Version: 1.0\n")
+            data.writestr("craft_evidence-1.0.dist-info/RECORD", "")
             data.writestr("vendor/other.dist-info/METADATA", "Name: other\nVersion: 2\n")
         self.manifest["wheels"][self.name] = hashlib.sha256(wheel.read_bytes()).hexdigest()
         inventory = self.area / "manifest.json"

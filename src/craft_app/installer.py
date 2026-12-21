@@ -540,6 +540,10 @@ def _control(root, args, supervisor):
 
 
 def execute(args):
+    if args.action == "preflight":
+        from ._installer_preflight import preflight
+
+        return preflight(args.wheelhouse, args.manifest)
     root = _root(args.root, args.action == "install")
     supervisor = Supervisor(root)
     try:
@@ -572,11 +576,12 @@ class _Parser(argparse.ArgumentParser):
 def main():
     parser = _Parser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("install", "update", "configure", "export", "serve", "restart",
+    for name in ("preflight", "install", "update", "configure", "export", "serve", "restart",
                  "rollback", "status", "stop"):
         command = commands.add_parser(name, allow_abbrev=False)
-        command.add_argument("--root", required=True, type=Path)
-        if name in {"install", "update"}:
+        if name != "preflight":
+            command.add_argument("--root", required=True, type=Path)
+        if name in {"preflight", "install", "update"}:
             command.add_argument("--wheelhouse", required=True, type=Path)
             command.add_argument("--manifest", required=True, type=Path)
         if name in {"install", "update", "configure", "export"}:

@@ -52,6 +52,31 @@ the link between the source commits and the approved builds. The installer
 checks the copied bytes against the manifest and records the inventory in
 the private slot receipt. It cannot authenticate the manifest itself.
 
+## Qualify wheels before installation or update
+
+Use the same Python interpreter and target platform that will run the
+installer. Run this command from the approved checkout's `src` directory.
+
+```text
+python -B -m craft_app.installer preflight --wheelhouse WHEELS --manifest approved.json
+```
+
+Preflight reads the manifest and wheels without an installation root or a
+network connection. It checks the listed hashes, the CRAFT and Shared
+inventory (including Knowledge when listed), wheel metadata, platform
+tags, Python requirements and the versions required by the active
+dependency markers. It follows requested dependency extras and rejects
+active direct URL requirements. It uses the interpreter's trusted
+`ensurepip` bundle for packaging rules and never imports the reviewed wheels.
+
+On success the command exits with status zero and prints a JSON object
+with `preflight`, the release label, the wheel count and the approved
+application versions. A failed check exits with status one and prints a
+JSON object with an `error` field to standard error. Keep the wheelhouse
+protected during verification and installation. Installation rechecks the
+copied files and still verifies dependency installation, native imports,
+the network plan and portal startup.
+
 ## Check the packages without operator data
 
 Save this complete example as `network.json` in your private working area.
@@ -201,8 +226,9 @@ the [recovery guide](RECOVERY.md). Never copy a virtual environment across hosts
 ## Verify the target
 
 From the checkout root with `src` on the Python import path, run
-`python -B -m unittest discover -s tests -p test_installer.py`. For the offline
-package cycle, set `CRAFT_TEST_WHEELHOUSE` and `CRAFT_TEST_MANIFEST` to the
+`python -B -m unittest discover -s tests -p test_installer.py` and
+`python -B -m unittest discover -s tests -p test_installer_preflight.py`.
+For the offline package cycle, set `CRAFT_TEST_WHEELHOUSE` and `CRAFT_TEST_MANIFEST` to the
 approved inputs and run
 `python -B -m unittest discover -s tests -p test_installer_packages.py`.
 This second test skips when both inputs are absent. It creates private
