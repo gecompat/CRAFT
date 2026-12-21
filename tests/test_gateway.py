@@ -4,11 +4,14 @@ import io
 import json
 import os
 import socket
+import ssl
 import sys
 import unittest
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
-from http.client import HTTPConnection
+from email.message import Message
+from http.client import HTTPConnection, HTTPSConnection
 from importlib.util import find_spec
+from ipaddress import IPv4Address
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -40,9 +43,13 @@ def serving(config):
             worker.join()
 
 
-def request(server, path, headers=None, *, search=False):
+def request(server, path, headers=None, *, search=False, context=None):
     address, port = server.server_address[:2]
-    with closing(HTTPConnection(address, port, timeout=5)) as http:
+    if context:
+        connection = HTTPSConnection(address, port, context=context, timeout=3)
+    else:
+        connection = HTTPConnection(address, port, timeout=5)
+    with closing(connection) as http:
         if search:
             fields = {"Authorization": "Bearer " + server.token,
                       "Content-Type": "application/json", **(headers or {})}
@@ -54,6 +61,72 @@ def request(server, path, headers=None, *, search=False):
 
 
 class GatewayTests(unittest.TestCase):
+    def test_lan_http_rejects_public_peer(self):
+        config = plan(lan_http_acknowledged=True)
+        endpoint = config["services"][0]
+        config["external_url"] = "http://localhost:" + str(endpoint["port"])
+        policy = gateway.Gateway(endpoint["bind"], endpoint["port"], validate(config))
+        headers = Message()
+        headers["Host"] = policy.external.netloc
+        headers["Origin"] = config["external_url"]
+        # Only exercise the policy, without opening a connection to either peer.
+        self.assertTrue(policy.permits(str(IPv4Address((10 << 24) + 1)), "POST", headers))
+        self.assertFalse(policy.permits(str(IPv4Address((11 << 24) + 1)), "POST", headers))
+
+    def test_direct_authority_and_supervised_start(self):
+        from craft_app import local_tls
+
+        with TemporaryDirectory(prefix=f"gateway-{uuid4().hex}-") as tmp:
+            for scheme in ("http", "https"):
+                config = plan()
+                address = config["services"][0]["bind"]
+                settings = ({"tls": local_tls.create(Path(tmp) / "tls", address)}
+                            if scheme == "https" else {"lan_http_acknowledged": True})
+                config.update(settings)
+                host = address + ":" + str(config["services"][0]["port"])
+                origin = scheme + "://" + host
+                config["external_url"] = origin
+                headers = {"Host": host, "Origin": origin}
+                context = None
+                if scheme == "https":
+                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    context.load_verify_locations(cafile=settings["tls"]["certfile"])
+                with self.subTest(scheme=scheme), serving(config) as server:
+                    gateway.check_listener(server)
+                    if context:
+                        self.assertEqual(server.tls_context.minimum_version, ssl.TLSVersion.TLSv1_2)
+                        # A stalled handshake must not delay the next client.
+                        with socket.create_connection(server.server_address, timeout=3):
+                            self.assertEqual(request(server, "/", headers, context=context)[0], 200)
+                        with self.assertRaises(ssl.SSLCertVerificationError):
+                            request(server, "/", context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+                    for changes, expected in (({}, 200), ({"Authorization": ""}, 401),
+                                              ({"Origin": "https://invalid.example"}, 403),
+                                              ({"Origin": ""}, 403), ({"Host": "invalid.example"}, 403),
+                                              ({"Forwarded": "proto=https"}, 403),
+                                              ({"X-Forwarded-Host": host}, 403)):
+                        self.assertEqual(request(server, "/search", {**headers, **changes},
+                                                 search=True, context=context)[0], expected)
+                # Allocate another port for the independent CLI run on Windows.
+                cli = plan(**settings)
+                cli["external_url"] = f"{scheme}://{address}:" + str(cli["services"][0]["port"])
+                self.assertEqual(self.run_cli(cli, "--probe"), '{"ready":true}\n')
+
+    def test_tls_failure_never_announces_readiness(self):
+        from craft_app import local_tls
+
+        with TemporaryDirectory(prefix=f"gateway-{uuid4().hex}-") as tmp:
+            tls = local_tls.create(Path(tmp) / "tls", "other.example")
+            config = plan(tls=tls)
+            config["external_url"] = "https://localhost:" + str(config["services"][0]["port"])
+            with patch("builtins.print") as announce, self.assertRaises(NetworkError):
+                self.run_cli(config, "--probe")
+            announce.assert_not_called()
+            tls["keyfile"] = str(Path(tmp) / "missing")
+            with self.assertRaises(NetworkError) as error:
+                self.run_cli(config, "--probe")
+            self.assertNotIn(tmp, str(error.exception))
+
     def test_exact_binding_and_local_origin(self):
         for address in ("127.0.0.1", "::1"):
             config = plan(address)

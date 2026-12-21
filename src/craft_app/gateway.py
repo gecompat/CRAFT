@@ -1,6 +1,7 @@
-"""One portal listener, with either local access or a single HTTPS intermediary."""
+"""One portal listener with an explicit transport and authority."""
 
 import json
+import ssl
 from contextlib import closing
 from http.client import HTTPConnection
 from ipaddress import ip_address
@@ -40,10 +41,12 @@ class Gateway:
     def __init__(self, address, port, plan=None):
         self.address = ip_address(address)
         name = f"[{address}]" if self.address.version == 6 else address
-        self.local = name if port == 80 else f"{name}:{port}"
+        self.tls = (plan or {}).get("tls")
+        self.local = name if port == (443 if self.tls else 80) else f"{name}:{port}"
         self.configured = plan is not None
         self.external = urlsplit((plan or {}).get("external_url", ""))
         self.proxy = (plan or {}).get("trusted_proxy")
+        self.direct = bool(self.tls or (plan or {}).get("lan_http_acknowledged"))
         self.prefix = self.external.path
 
     def permits(self, peer, method, headers, *, health=False):
@@ -69,6 +72,15 @@ class Gateway:
                     or not {"x-forwarded-host", "x-forwarded-proto"} <= fields
                     or any(headers.get_all(key) != [expected[key]] for key in fields)):
                 return False
+        elif self.direct:
+            if fields:
+                return False
+            # A private bind alone does not exclude routed Internet clients.
+            # NAT can hide the original peer, so LAN isolation is still required.
+            if not self.tls and not ip_address(peer).is_private:
+                return False
+            host = self.external.netloc
+            origin = self.external.scheme + "://" + host
         else:
             if not local or not self.address.is_loopback:
                 return False
@@ -99,6 +111,20 @@ def check_listener(server):
     # This request never sends credentials, reads a document or follows a redirect.
     address, port = server.server_address[:2]
     with closing(HTTPConnection(address, port, timeout=5, source_address=(address, 0))) as client:
+        if server.gateway.tls:
+            # Connect locally even when the certificate names a different DNS host.
+            # Trust the configured chain only, including a self-signed leaf.
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+            context.hostname_checks_common_name = False
+            try:
+                context.load_verify_locations(cafile=server.gateway.tls["certfile"])
+                client.connect()
+                client.sock = context.wrap_socket(
+                    client.sock, server_hostname=server.gateway.external.hostname)
+            except (OSError, ValueError):
+                raise NetworkError("Portal TLS check failed. Verify certificate, name and validity.") from None
         client.request("GET", "/health", headers={"Host": server.gateway.local})
         with client.getresponse() as reply:
             if reply.status != 200 or json.load(reply) != {"ready": True}:

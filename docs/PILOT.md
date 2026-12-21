@@ -59,7 +59,36 @@ The configured process checks an authorized exact search, rejects an invalid ses
 
 With `--supervised`, keep standard input open until shutdown. The supervisor checks `GET /health` locally at the bound address with the internal Host and no forwarding headers or Origin. It reports session availability without refreshing idle time. For a disposable package check, add `--probe` to the supervised command. This requires loopback and uses only empty in-memory stores and a temporary session. It cannot verify operator data, SQL or a model.
 
+## Optional direct HTTPS
+
+Use the current shared library from the same checkout pair. Start in a private directory accessible only to the portal account. On Windows check the parent ACL first. For automatic setup run the first command once, then start the portal with the usual prerequisites.
+
+```text
+python -m craft_app.local_tls portal-private
+python -m craft_app portal --config portal-private/network.json
+```
+
+Open `https://127.0.0.1:8181/` after readiness. For a LAN installation add `--bind` with the machine's private address to the first command. Optionally add `--host portal.example` for a DNS name resolving to that address and `--port 8443`. Use that name and port in the browser.
+
+The new directory contains a one-year self-signed leaf certificate, its unencrypted private key and the plan. Only distribute `portal.pem`. Verify its SHA-256 fingerprint over a separate trusted channel before trusting it on clients. For clients without support for trusting an individual leaf, use an operator-issued certificate. Never ignore browser warnings. Setup leaves system trust, DNS and firewall settings unchanged. Before expiry create another directory, verify the replacement on clients and restart with the new plan. Keep the prior valid plan available for rollback and retire superseded keys securely.
+
+For an existing certificate add these top-level fields to the original plan, keeping the bind address and port consistent with the URL. Supply a PEM chain starting with the server certificate and the matching unencrypted PEM key. The subject alternative name must cover the URL host. Restart after replacement. A failed TLS startup never switches to HTTP.
+
+```json
+{
+  "external_url": "https://portal.example:8181",
+  "tls": {"certfile": "chain.pem", "keyfile": "portal.key"}
+}
+```
+
+## Explicit LAN HTTP
+
+**Other devices on the network may read or alter credentials, sessions and content.** Only after accepting this risk, set the original portal bind to its private address and add both `"lan_http_acknowledged": true` and `"external_url": "http://portal.example:8181"` at the top level. Use a name resolving to that address. All authorized functions remain available. Never expose this mode to the Internet, including through NAT or port forwarding. A translated source may look local. Require HTTPS for Internet access. Choose only one direct or intermediary mode.
+
 ## Optional HTTPS intermediary
+
+A proxy with host-based backend selection can return 503 for an unmatched Host before the portal sees the request. Reject unknown authorities explicitly with 403 at the frontend if consistent status codes are required. Check the original Host before rewriting any headers.
+
 
 An operator can add both `"external_url": "https://portal.example:8443/library"` and `"trusted_proxy": "127.0.0.1"` to the configuration. Use the public address with a trailing slash, here `https://portal.example:8443/library/`. The intermediary must preserve the complete path and browser Origin. With this configuration, the internal address no longer serves direct browser requests. The operator owns TLS, proxy configuration, firewall rules and protection of the internal HTTP hop.
 

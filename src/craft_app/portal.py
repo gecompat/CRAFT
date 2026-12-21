@@ -3,6 +3,7 @@
 import json
 import secrets
 import socket
+import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from socketserver import TCPServer
@@ -277,6 +278,15 @@ byId("search").onsubmit = event=>{
 class _Server(ThreadingHTTPServer):
     allow_reuse_address = False
     allow_reuse_port = False
+    tls_context = None
+
+    def finish_request(self, request, client_address):
+        if self.tls_context is None:
+            return super().finish_request(request, client_address)
+        # Handshake in the worker, never on the shared accept loop.
+        request.settimeout(5)
+        with self.tls_context.wrap_socket(request, server_side=True) as secure:
+            super().finish_request(secure, client_address)
 
     def server_bind(self):
         configure_socket(self.socket)
@@ -437,6 +447,15 @@ def serve(service, token, port=0, *, config=None):
                            "Check the address and permissions or choose another port.") from None
     try:
         server.gateway = Gateway(address, server.server_port, config)
+        if server.gateway.tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            try:
+                # Never prompt for an encrypted private key on supervised stdin.
+                context.load_cert_chain(**server.gateway.tls, password=lambda: b"")
+            except (OSError, ValueError):
+                raise NetworkError("Portal TLS unavailable. Check certificate and private key.") from None
+            server.tls_context = context
         server.service = service
         server.paths = paths
         server.token = token
