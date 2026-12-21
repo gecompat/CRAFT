@@ -83,7 +83,7 @@ img{display:block;width:100%;height:auto;margin-top:16px;border:1px solid #d5dfd
 <header><nav aria-label="Session"><strong><span>◩</span> CRAFT</strong>
 <label for="token">Access token</label>
 <input id="token" type="password" autocomplete="off" spellcheck="false" required>
-<button id="clear" type="button">Clear</button></nav></header>
+<!--session-button--></nav></header>
 <main>
 <!--collection-->
 <div class="row"><h1>Search evidence</h1>
@@ -137,7 +137,29 @@ function clearSession(){
   resetResults();
   statusText("Enter your access token and a search query.");
 }
-byId("clear").onclick = () => {clearSession(); token.focus();};
+const clear = byId("clear");
+clear.onclick = async () => {
+  const bearer = token.value;
+  clearSession();
+  if(clear.dataset.signOut && bearer){
+    token.disabled = clear.disabled = true;
+    statusText("Signing out…");
+    try {
+      const response = await fetch("sign_out", {
+        method:"POST", redirect:"error", credentials:"omit",
+        headers:{"Content-Type":"application/json","Authorization":"Bearer "+bearer},
+        body:"{}"
+      });
+      if(!response.ok || (await response.json()).signed_out!==true) throw new Error();
+      statusText("Signed out.");
+    } catch {
+      statusText("Could not confirm sign-out.",true);
+    } finally {
+      token.disabled = clear.disabled = false;
+    }
+  }
+  token.focus();
+};
 window.addEventListener("pagehide", clearSession);
 token.oninput = () => {
   resetResults();
@@ -383,7 +405,10 @@ class _Handler(BaseHTTPRequestHandler):
             return self.send_error(404)
         nonce = secrets.token_urlsafe(24)
         switch = _SWITCH if "/knowledge_search" in self.server.paths else ""
-        self._reply(200, _PAGE.replace("<!--collection-->", switch).replace("NONCE", nonce), nonce)
+        button = ('<button id="clear" type="button" data-sign-out="true">Sign out</button>'
+                  if self.server.sign_out else '<button id="clear" type="button">Clear</button>')
+        self._reply(200, _PAGE.replace("<!--collection-->", switch)
+                    .replace("<!--session-button-->", button).replace("NONCE", nonce), nonce)
 
     def do_POST(self):
         # Drain a single bounded body before an early rejection. Windows may
@@ -411,8 +436,14 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             args = json.loads(raw.decode("utf-8"))
             checks = []
-            result = invoke(self.server.service, self.server.token, path[1:], args,
-                            checks=checks)
+            if path == "/sign_out":
+                if args != {}:
+                    return self.send_error(400)
+                self.server.sign_out(self.server.token)
+                result = {"signed_out": True}
+            else:
+                result = invoke(self.server.service, self.server.token, path[1:], args,
+                                checks=checks)
         except (ValueError, RecursionError):
             return self.send_error(400)
         except PermissionError:
@@ -422,12 +453,14 @@ class _Handler(BaseHTTPRequestHandler):
         self._reply(200, result, checks=checks)
 
 
-def serve(service, token, port=0, *, config=None):
+def serve(service, token, port=0, *, config=None, local_sign_out=False):
     """Bind exactly one listener. The caller owns serve_forever, shutdown and close."""
     if not token or not token.isascii() or not token.isprintable() or " " in token:
         raise ValueError("A valid access token is required.")
     address = "127.0.0.1"
     if config is not None:
+        if local_sign_out:
+            raise ValueError("Session sign-out requires the local portal.")
         if port:
             raise ValueError("Specify the portal port only in the configuration.")
         config = validate(config)
@@ -436,6 +469,11 @@ def serve(service, token, port=0, *, config=None):
                 getattr(service, "knowledge_request", None)):
             raise ValueError("Knowledge configuration does not match the service.")
     paths = {"/" + tool["name"] for tool in tools_for(service)}
+    sign_out = None
+    if local_sign_out:
+        catalog = service.catalog if "/knowledge_search" in paths else service
+        sign_out = catalog.rights.sign_out
+        paths.add("/sign_out")
     server_type = _V6Server if ":" in address else _Server
     try:
         server = server_type((address, port), _Handler)
@@ -458,6 +496,7 @@ def serve(service, token, port=0, *, config=None):
             server.tls_context = context
         server.service = service
         server.paths = paths
+        server.sign_out = sign_out
         server.token = token
         server.authorization = ("Bearer " + token).encode("ascii")
         if config is not None:

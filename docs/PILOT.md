@@ -44,6 +44,10 @@ After the run, remove the disposable environment, temporary package builds and a
 
 The original `python -m craft_app portal` selects a temporary IPv4 loopback port. To choose a fixed address and port, save a private UTF-8 file named `network.json` (maximum 64 KiB). Keep credentials out of this file.
 
+A trusted [local account launcher](SESSION_SIGNOUT.md) can issue sessions for
+the private workstation and revoke them through the loopback portal or the
+local Python API.
+
 ```json
 {
   "schema": 1,

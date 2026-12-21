@@ -142,7 +142,7 @@ def main():
     if args.transport == "mcp":
         mcp.run(catalog, token)
     else:
-        with portal.serve(catalog, token) as server:
+        with portal.serve(catalog, token, local_sign_out=True) as server:
             print("Local portal http://127.0.0.1:%d" % server.server_port, flush=True)
             server.serve_forever()
 

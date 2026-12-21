@@ -141,6 +141,11 @@ class Rights:
         """Replace direct grants only. Restrictions and memberships are independent."""
         identifier(actor)
         version, state = self.store.load()
+        self._set_grants(version, state, actor, documents)
+        return self.store.commit(version, state)
+
+    @staticmethod
+    def _set_grants(version, state, actor, documents):
         if not version:
             state.update(issuer=uuid.uuid4().hex, revision=0, retired=[])
         if not state.get("issuer"):
@@ -149,7 +154,6 @@ class Rights:
         state.setdefault("grants", {})[actor] = sorted(identifiers(documents))
         if set(state["grants"][actor]).intersection(state["retired"]):
             raise PermissionError("Retired document identifier")
-        return self.store.commit(version, state)
 
     def group(self, name, documents):
         """Replace one group's document grants without changing its members."""
@@ -195,14 +199,28 @@ class Rights:
 
     def issue(self, actor):
         version, state = self.store.load()
+        token = self._issue_session(state, actor)
+        self.store.commit(version, state)
+        return token
+
+    def _issue_session(self, state, actor):
         if identifier(actor) not in state.get("grants", {}):
             raise PermissionError()
         token = secrets.token_urlsafe(32)
         now = self.store.now()
         state.setdefault("sessions", {})[digest(token.encode())] = {
             "actor": actor, "start": now, "last": now}
-        self.store.commit(version, state)
         return token
+
+    @staticmethod
+    def _end_session(state, ticket):
+        session = state.get("sessions", {}).pop(ticket, None)
+        if session is None:
+            return False
+        account = state.get("local_accounts", {}).get(session["actor"])
+        if account is not None and "os_anchor" in account:
+            account["automatic"] = False
+        return True
 
     def sign_out(self, token: str) -> bool:
         """Remove one session record. Return whether this call removed it."""
@@ -215,10 +233,8 @@ class Rights:
 
         for _ in range(5):
             version, state = self.store.load()
-            sessions = state.get("sessions", {})
-            if ticket not in sessions:
+            if not self._end_session(state, ticket):
                 return False
-            del sessions[ticket]
             try:
                 self.store.commit(version, state)
             except RuntimeError:

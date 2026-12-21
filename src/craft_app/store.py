@@ -1,7 +1,8 @@
 """Optimistic metadata storage and authenticated, portable metadata snapshots.
 
-Callers provide JSON metadata only. Exclude source paths, document contents and
-credentials when constructing the state. The snapshot key is supplied separately.
+Callers provide JSON metadata only. Keep source paths, document contents and
+plaintext credentials out of the state. Local account verifiers belong only in
+the live rights authority. The snapshot key is supplied separately.
 """
 
 import json
