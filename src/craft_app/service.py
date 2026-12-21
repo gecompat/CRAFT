@@ -204,6 +204,28 @@ class Rights:
         self.store.commit(version, state)
         return token
 
+    def sign_out(self, token: str) -> bool:
+        """Remove one session record. Return whether this call removed it."""
+        if type(token) is not str or not token:
+            return False
+        try:
+            ticket = digest(token.encode())
+        except UnicodeEncodeError:
+            return False
+
+        for _ in range(5):
+            version, state = self.store.load()
+            sessions = state.get("sessions", {})
+            if ticket not in sessions:
+                return False
+            del sessions[ticket]
+            try:
+                self.store.commit(version, state)
+            except RuntimeError:
+                continue
+            return True
+        raise RuntimeError("Could not confirm session removal")
+
     def check(self, token, *, touch=False):
         return self.session(token, touch=touch)[1]
 
