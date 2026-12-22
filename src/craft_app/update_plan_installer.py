@@ -1,12 +1,13 @@
 """Connect update plans to offline installer roots used for probe exercises."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, Mapping
 
 from . import installer
 from .update_plan import Observation, PlanError, VersionRules
+from .update_plan_cache import FilePackageCache
 from .update_plan_packages import WheelBundle
 
 
@@ -20,7 +21,7 @@ class StoppedProbeBackend:
     def __init__(
         self,
         roots: Mapping[str, Path],
-        bundles: Mapping[str, WheelBundle],
+        bundles: Mapping[str, WheelBundle] | FilePackageCache,
         *,
         authorize: Callable[[str, str], None],
         allow_artifact: Callable[[str, str], None],
@@ -83,18 +84,25 @@ class StoppedProbeBackend:
                            str(record["config"]["schema"]), installer._digest(record["config"]),
                            "empty-probe", "loopback-probe")
 
+    @contextmanager
     def _bundle(self, instance, target):
         self._allow_artifact(instance, target.artifact)
+        if isinstance(self.bundles, FilePackageCache):
+            with self.bundles.borrow(target.artifact) as bundle:
+                self._allow_artifact(instance, target.artifact)
+                yield bundle
+            return
         bundle = self.bundles.get(target.artifact)
         if bundle is None or bundle.artifact != target.artifact:
             raise PlanError(f"The approved offline package is missing for {instance}.")
         bundle.check()
-        return bundle
+        yield bundle
 
     def check(self, step, current, target, *, mode, operation, origin):
         if current != self.observe(step.instance):
             raise PlanError(f"The confirmed probe generation changed for {step.instance}.")
-        self._bundle(step.instance, target)
+        with self._bundle(step.instance, target):
+            pass
 
     def quiesce(self, plan):
         if self._held == plan.key:
@@ -116,18 +124,18 @@ class StoppedProbeBackend:
         if self._held != operation.partition(":")[0]:
             raise PlanError("The installer probe locks are missing.")
         root, _ = self._installed(step.instance)
-        bundle = self._bundle(step.instance, target)
-        if current != self.observe(step.instance):
-            raise PlanError(f"The confirmed probe generation changed for {step.instance}.")
-        args = SimpleNamespace(action="update", root=root, wheelhouse=bundle.wheelhouse,
-                               manifest=bundle.manifest, config=None, confirm_proxy=False)
-        supervisor = installer.Supervisor(root)
-        try:
-            installer._control(root, args, supervisor)
-        except installer.InstallationError:
-            raise PlanError(f"The installer could not switch the probe for {step.instance}.") from None
-        finally:
-            supervisor.close()
+        with self._bundle(step.instance, target) as bundle:
+            if current != self.observe(step.instance):
+                raise PlanError(f"The confirmed probe generation changed for {step.instance}.")
+            args = SimpleNamespace(action="update", root=root, wheelhouse=bundle.wheelhouse,
+                                   manifest=bundle.manifest, config=None, confirm_proxy=False)
+            supervisor = installer.Supervisor(root)
+            try:
+                installer._control(root, args, supervisor)
+            except installer.InstallationError:
+                raise PlanError(f"The installer could not switch the probe for {step.instance}.") from None
+            finally:
+                supervisor.close()
 
     def effect(self, step, current, origin, operation):
         if current.confirmed_state != origin.confirmed_state or current.schema != origin.schema:

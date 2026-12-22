@@ -363,6 +363,7 @@ class UpdateCoordinator:
 
     def prune_packages(self, cache, approval, *, now):
         """Protect active plans while an authorized cache applies retention."""
+        from .update_plan_cache import FilePackageCache
         from .update_plan_packages import prune
 
         with self._lock():
@@ -370,6 +371,8 @@ class UpdateCoordinator:
             try:
                 active = db.execute("SELECT state FROM runs WHERE finished = 0")
                 protected = {artifact for (state,) in active for artifact in json.loads(state)["artifacts"]}
+                if isinstance(cache, FilePackageCache):
+                    return cache._prune(approval, protected=protected, now=now)
                 return prune(cache, approval, protected=protected, now=now)
             finally:
                 db.close()

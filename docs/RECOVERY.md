@@ -20,6 +20,18 @@ An independent import or rebuild records the catalog generation and file metadat
 
 A model wait inside that job continues the same work. Publication requires a matching file identity, digest and expected generation. Reading the result requires a new request. For a job that has yet to start, the SQL governor evaluates the shared admission check after both local and database capacity become available.
 
+## Local update packages
+
+`FilePackageCache` is an adapter for a single installation-wide `UpdateCoordinator`. Start with an empty private directory on a local filesystem with stable file identities. On Windows, restrict the directory ACL to the maintenance account. Use the same coordinator journal for updates, recovery and pruning, and give every consumer of the cache the same usage authority. Keep cache files and their ownership database under the maintenance account's exclusive control.
+
+Import an approved `WheelBundle` with `cache.store(bundle)`. The cache verifies the manifest identity and copies the manifest and its declared wheels into private storage. `select_bundle(cache, artifact)` checks the current artifact permission and the local bundle without contacting a source. To replenish a missing package, pass `download_from` and configure an upstream that authorizes that exact source and artifact. A changed local bundle stops selection. Use `cache.borrow(artifact)` for a synchronous installer operation that must hold the cache lock while it reads the selected files. The stopped-probe backend uses this lock during the installer's switch.
+
+Call `coordinator.prune_packages(cache, approval, now=...)` for cleanup. The coordinator protects unfinished plans. The cache's `pinned_usage(approval)` callback must reauthorize every candidate and hold all installation and shared-consumer usage, marks and effective retention policies stable through that candidate's removal. The default retains the two most recent predecessors without an age limit. An installed package, a marked package, a package with a pending return, or any package with uncertain use stays protected. A protection reason from any consumer retains the shared bundle.
+
+An interrupted removal leaves a durable record. Run cleanup again with current approval and usage evidence. Affected packages stay unavailable for selection pending reconciliation. A changed path, unexpected file, or unregistered directory stays outside automatic removal. If an import stops before ownership is committed, inspect any unregistered staging directory within the dedicated cache before removing it. An explicitly approved import can replenish a package after cleanup completes.
+
+The regression uses synthetic wheel bundles and stopped loopback probes. Run it on Windows and Ubuntu with `python -B -m unittest discover -s tests -p test_update_plan_cache.py`. The live maintenance backend still requires an independent deployment adapter and live recovery evidence.
+
 ## Recovery controls
 
 Use one dedicated rights authority per pilot collection. Catalog exports alone cannot restore access. The independent recovery record includes direct grants, groups, memberships, denials, validity intervals and retirements. Document identifiers retired with `Catalog.remove` cannot be reused. Removal revokes access first. If interrupted, reconcile the catalog and retry the removal before confirming a new checkpoint.
