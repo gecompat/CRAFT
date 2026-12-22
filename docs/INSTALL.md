@@ -204,6 +204,12 @@ rejected. An update without a configuration preserves the current plan.
 ## Update and recover
 
 Pause incoming work before switching. Expect a service interruption.
+A supervised SQL portal can check readiness while its enrolled catalog is
+sealed for maintenance. Startup verifies the configured session and the
+recorded catalog and authority state without issuing a search. Requests
+remain subject to the gate. The open-gate startup still checks exact search.
+Use this sealed startup only for the base portal without Knowledge enabled.
+
 The supervisor closes its own worker's input, waits for shutdown and can
 terminate that child if it fails to exit. It never signals a process by
 looking up the owner of a port. Use a separate deployment procedure for

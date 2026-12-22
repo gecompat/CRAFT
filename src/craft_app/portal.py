@@ -453,7 +453,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._reply(200, result, checks=checks)
 
 
-def serve(service, token, port=0, *, config=None, local_sign_out=False):
+def serve(service, token, port=0, *, config=None, local_sign_out=False, supervised_startup=False):
     """Bind exactly one listener. The caller owns serve_forever, shutdown and close."""
     if not token or not token.isascii() or not token.isprintable() or " " in token:
         raise ValueError("A valid access token is required.")
@@ -500,7 +500,14 @@ def serve(service, token, port=0, *, config=None, local_sign_out=False):
         server.token = token
         server.authorization = ("Bearer " + token).encode("ascii")
         if config is not None:
-            check_access(server)
+            catalog = service.catalog if "/knowledge_search" in paths else service
+            if supervised_startup and getattr(getattr(catalog, "db", None), "_gate", None) is not None:
+                from .update_plan_live import supervised_readiness
+
+                if not supervised_readiness(catalog, token, knowledge="/knowledge_search" in paths):
+                    check_access(server)
+            else:
+                check_access(server)
     except BaseException:
         server.server_close()
         raise
