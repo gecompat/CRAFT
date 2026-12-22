@@ -76,6 +76,26 @@ class UninstallTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-B", "-m", "craft_app.installer", *args,
                                "--root", str(self.root)], text=True, capture_output=True, timeout=30)
 
+    def _package(self, component):
+        package = self.area / ("approved-" + component)
+        package.mkdir()
+        program = package / (component + (".exe" if os.name == "nt" else ""))
+        program.write_bytes(b"synthetic component")
+        program.chmod(0o700)
+        (package / "lib").mkdir()
+        (package / "lib" / "fixture.bin").write_bytes(b"synthetic library")
+        return package
+
+    def _managed(self, component):
+        package = self._package(component)
+        result = self._cli("install-component", "--component", component, "--package", str(package))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "component-installed")
+        target = self.root / ("managed-" + component)
+        data = target / "data" / "local-data.bin"
+        data.write_bytes(b"managed instance data")
+        return target, data
+
     def test_cli_fully_removes_current_previous_and_bootstrap_metadata(self):
         first = self._fixture()
         second = self._fixture("update")
@@ -136,6 +156,142 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(result["status"], "removed")
         self.assertEqual(self.outside.read_bytes(), b"operator data")
 
+    def test_removes_only_managed_qdrant_program_and_later_its_data(self):
+        portal = self._fixture()
+        qdrant, collections = self._managed("qdrant")
+        ollama, models = self._managed("ollama")
+        selection = {"component": ["qdrant"]}
+        preview = self._run(**selection)
+        row = next(item for item in preview["resources"] if item["component"] == "qdrant")
+        self.assertEqual((row["mode"], row["program"], row["data"]), (
+            "MANAGED", "remove", {"collections": "retain"}))
+        with installer._lock(self.root / "server.lock"):
+            result = self._apply(preview["confirmation"], **selection)
+        self.assertEqual(result["status"], "software-removed-data-retained")
+        self.assertEqual(result["retained_data"], ["collections"])
+        self.assertFalse((qdrant / "program").exists())
+        self.assertEqual(collections.read_bytes(), b"managed instance data")
+        self.assertTrue(portal.is_dir())
+        self.assertTrue((ollama / "program").is_dir())
+        self.assertEqual(models.read_bytes(), b"managed instance data")
+        repeat = self._apply(self._preview(**selection), **selection)
+        self.assertEqual(repeat["status"], "already-absent")
+        self.assertFalse((self.root / uninstall.JOURNAL).exists())
+        data_only = {"data": ["collections"]}
+        result = self._apply(self._preview(**data_only), **data_only)
+        self.assertEqual(result["removed_data"], ["collections"])
+        self.assertFalse(qdrant.exists())
+        self.assertTrue((self.area / "approved-qdrant").is_dir())
+        self.assertEqual(self.outside.read_bytes(), b"operator data")
+
+    def test_full_selection_can_retain_data_without_claiming_full_removal(self):
+        self._fixture()
+        target, model = self._managed("ollama")
+        selection = {"all": True}
+        result = self._apply(self._preview(**selection), **selection)
+        self.assertEqual(result["status"], "software-removed-data-retained")
+        self.assertEqual(result["removed"], ["portal", "ollama"])
+        self.assertEqual(result["retained_data"], ["models"])
+        self.assertFalse((target / "program").exists())
+        self.assertEqual(model.read_bytes(), b"managed instance data")
+        scan = self._run(action="scan-remnants")
+        self.assertTrue(scan["complete"])
+        self.assertTrue(any(row["component"] == "ollama" and row["program"] == "absent"
+                            for row in scan["resources"]))
+        complete = {"all": True, "data": ["models"]}
+        result = self._apply(self._preview(**complete), **complete)
+        self.assertEqual(result["status"], "removed")
+        self.assertFalse(self.root.exists())
+
+    def test_full_selection_explicitly_removes_only_installer_managed_data(self):
+        self._fixture()
+        self._managed("qdrant")
+        selection = {"all": True, "data": ["collections"]}
+        preview = self._run(**selection)
+        ollama = next(row for row in preview["resources"] if row["component"] == "ollama")
+        self.assertEqual(ollama["status"], "protected")
+        result = self._apply(preview["confirmation"], **selection)
+        self.assertEqual(result["status"], "removed")
+        self.assertEqual(result["removed_data"], ["collections"])
+        self.assertFalse(self.root.exists())
+        self.assertEqual(self.outside.read_bytes(), b"operator data")
+
+    def test_qdrant_data_changes_require_new_review_and_shared_file_blocks_removal(self):
+        self._fixture()
+        target, collections = self._managed("qdrant")
+        selection = {"component": ["qdrant"], "data": ["collections"]}
+        preview = self._preview(**selection)
+        self.assertEqual(self._run(data=["collections"])["status"], "blocked")
+        collections.write_bytes(b"changed managed data")
+        self.assertEqual(self._apply(preview, **selection)["status"], "blocked")
+        preview = self._preview(**selection)
+        outside = self.shared / "shared-collection.bin"
+        os.link(collections, outside)
+        self.assertEqual(self._apply(preview, **selection)["status"], "blocked")
+        self.assertEqual(self._run(**selection)["status"], "blocked")
+        self.assertFalse(self._run(action="scan-remnants")["complete"])
+        self.assertTrue((target / "program").is_dir())
+        self.assertEqual(outside.read_bytes(), b"changed managed data")
+
+    def test_component_retained_data_directory_substitution_blocks_preview_and_apply(self):
+        self._fixture()
+        target, collections = self._managed("qdrant")
+        selection = {"component": ["qdrant"]}
+        confirmation = self._preview(**selection)
+        original = self.area / "original-collections"
+        collections.parent.rename(original)
+        collections.parent.mkdir()
+        self.assertEqual(self._apply(confirmation, **selection)["status"], "blocked")
+        self.assertFalse(self._run(action="scan-remnants")["complete"])
+        self.assertEqual((original / collections.name).read_bytes(), b"managed instance data")
+        self.assertTrue((target / "program").is_dir())
+
+    def test_interrupted_managed_data_removal_resumes_exact_scope(self):
+        self._fixture()
+        target, collections = self._managed("qdrant")
+        selection = {"component": ["qdrant"], "data": ["collections"]}
+        confirmation = self._preview(**selection)
+        remove = uninstall._delete
+        removed = []
+
+        def fail_after_one(root, path, *args):
+            if removed:
+                raise PermissionError("fixture access denied")
+            remove(root, path, *args)
+            removed.append(path)
+
+        with patch.object(uninstall, "_delete", side_effect=fail_after_one):
+            with self.assertRaises(PermissionError):
+                self._apply(confirmation, **selection)
+        self.assertFalse(removed[0].exists())
+        pending = self._run(action="scan-remnants")
+        self.assertEqual(pending["status"], "removal-pending")
+        self.assertEqual(pending["components"], ["qdrant"])
+        self.assertEqual(pending["data"], ["collections"])
+        collections.with_name("unexpected.bin").write_bytes(b"new")
+        with self.assertRaisesRegex(installer.InstallationError, "new or changed"):
+            self._run(resume=True, confirm_exclusive_use=True)
+        self.assertTrue(collections.with_name("unexpected.bin").exists())
+        collections.with_name("unexpected.bin").unlink()
+        result = self._run(resume=True, confirm_exclusive_use=True)
+        self.assertEqual(result["status"], "component-removed")
+        self.assertFalse(target.exists())
+        self.assertTrue((self.root / "installation.json").is_file())
+        self.assertFalse((self.root / uninstall.JOURNAL).exists())
+
+    def test_unverified_optional_component_never_acquires_removal_ownership(self):
+        self._fixture()
+        target = self.root / "managed-ollama"
+        target.mkdir()
+        unknown = target / "foreign.bin"
+        unknown.write_bytes(b"foreign program")
+        package = self._package("ollama")
+        attempt = self._cli("install-component", "--component", "ollama", "--package", str(package))
+        self.assertNotEqual(attempt.returncode, 0)
+        self.assertEqual(self._run(all=True)["status"], "blocked")
+        self.assertEqual(self._run(component=["ollama"])["status"], "blocked")
+        self.assertFalse(self._run(action="scan-remnants")["complete"])
+        self.assertEqual(unknown.read_bytes(), b"foreign program")
     def test_used_virtual_environment_retains_its_sealed_inventory(self):
         slot = self._fixture(real_venv=True)
         runtime = installer.interpreter(slot)

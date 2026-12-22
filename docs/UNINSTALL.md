@@ -1,4 +1,4 @@
-# Uninstall a local CRAFT portal
+# Uninstall a local CRAFT installation
 
 Run the bootstrap from the approved checkout's `src` directory with a Python
 interpreter outside the installation. Use the same private local root and
@@ -20,6 +20,8 @@ local receipt, including file identities and contents, and reports files with
 missing evidence separately. Legacy installations and unfinished provisioning
 may lack this evidence. Keep unverified entries for operator review. The scan
 requires an explicit root and covers that root's installer layout.
+An inventory with `complete: false` includes resources whose ownership or
+current state could not be verified.
 
 The local records depend on the trust in the installation directory. Use a
 fresh trusted checkout for the bootstrap, protect the recorded evidence, and
@@ -41,9 +43,11 @@ python -B -m craft_app.installer uninstall --root PRIVATE_ROOT --all --confirm P
 Replace `PREVIEW_TOKEN` with `confirmation` from the reviewed preview. The
 confirmation binds to that root, its current installer metadata and the
 identities and contents of the selected software. Changes to the selected
-files require review. The full scope removes both portal generations, bundled
-modules, the private runtime configuration, installer locks, and the removal
-journal. If unknown entries exist, full removal stops for review.
+files require review. The full scope selects both portal generations, bundled
+modules, the private runtime configuration, and any installer-managed portable
+programs. If unknown entries exist, full removal stops for review. Remember to
+choose any managed data you intend to remove separately. The installation
+marker and locks remain available for later removal if managed data is retained.
 
 To remove only the portal bundle and its configuration, run both commands with
 `--component portal` in place of `--all`. This removes both generations since
@@ -55,25 +59,50 @@ chosen scope.
 The installer reports which resources are absent after the operation. For a
 full removal, `removed` means the old native installation root was verified
 absent from the independent bootstrap. `component-removed` means the confirmed
-portal scope was removed. Run `scan-remnants` again if the command reports an
+partial scope was removed. Run `scan-remnants` again if the command reports an
 error or you need another check.
 
 ## Review services and data separately
 
-The installer provisions the native portal environment. Ollama, Qdrant, model
-files, collections, application databases, source documents, and independently
-exported files are under operator control. Their ownership, active consumers,
-and retention requirements must be resolved separately. The installer also
-leaves external TLS material, proxies, service registrations, container
-runtimes and other host settings to their owners.
+The [optional component setup](INSTALL.md#provision-an-optional-portable-component)
+creates an isolated portable instance with a sealed program and a dedicated
+data directory. Stop that instance and its clients, and confirm the instance
+and data location have no independent users. Keep other applications and
+operators from opening or writing these locations throughout the operation.
+You can leave the portal serving while removing an optional component if it
+doesn't use that instance.
 
-You can request a separate scope review with `--component ollama`,
-`--component qdrant`, or `--component models`. Use `--data models`,
-`--data collections`, or `--data application-data` to identify a data scope
-explicitly. The plan reports these selections as blocked because the native
-installer has no exclusive ownership evidence or removal adapters for them.
-The same assets appear as protected when you select only installer-owned
-resources. The bootstrap does not discover services by contacting them.
+The exclusive-use flag records your confirmation for the reviewed scope.
+The installer checks filesystem evidence and installer locks. Process
+discovery and network-client detection remain the operator's responsibility.
+If you find a running instance, a new consumer or a shared path, defer
+confirmation until you have established exclusive ownership and use.
+
+```text
+python -B -m craft_app.installer uninstall --root PRIVATE_ROOT --component qdrant
+python -B -m craft_app.installer uninstall --root PRIVATE_ROOT --component qdrant --confirm PREVIEW_TOKEN --confirm-exclusive-use
+```
+
+To erase the Qdrant collections as well, add `--data collections` to both
+commands. For Ollama use `--component ollama` and optionally `--data models`.
+Use the corresponding data flags with `--all` for full removal. A preview
+binds the confirmed data scope to the verified directory identity and current
+file contents. Put only instance data in that directory. Links, mount points,
+shared hard links, changed ownership evidence and unrecognized installer
+entries require review.
+
+`software-removed-data-retained` identifies the retained data in
+`retained_data`. After the program is gone, a later preview and confirmation
+using only its `--data` flag can remove the retained data and its local
+ownership record. Use `--all` with the appropriate data flags if you also want
+to remove the installation metadata.
+
+The bootstrap leaves existing and external services, operator-managed models
+and collections, application stores, independently exported files, system
+registrations and container resources to their owners. Protected targets are
+never contacted to obtain additional information. A direct selection without
+installer ownership evidence is blocked. A paused or disabled external
+instance requires no action from the bootstrap.
 
 ## Continue an interrupted removal
 

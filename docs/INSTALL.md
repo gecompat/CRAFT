@@ -121,6 +121,39 @@ python -B -m craft_app.installer stop --root PRIVATE_ROOT
 Wait for the foreground command to exit. Follow the [uninstall preview and confirmation](UNINSTALL.md#remove-the-installation)
 to remove the disposable root.
 
+## Provision an optional portable component
+
+Use an independently approved, extracted portable Qdrant or Ollama bundle
+for this platform. The bundle directory must contain the component executable
+at its root or in `bin`, with its required libraries at their original relative
+locations. Use `.exe` on Windows. The installer copies plain files and
+directories and records the installed contents. Keep the source bundle
+protected during the copy. Existing services cannot be adopted through this
+command.
+
+```text
+python -B -m craft_app.installer install-component --root PRIVATE_ROOT --component qdrant --package APPROVED_BUNDLE
+```
+
+Use `ollama` in place of `qdrant` for Ollama. The command provisions an
+installer-managed directory without starting the program. The program and
+its writable data have separate locations under `managed-qdrant` or
+`managed-ollama` in the installation root. Use the vendor's foreground
+command and dedicate the instance to this installation. Run it from the
+component's `data` directory and configure all writable storage there.
+Use loopback bindings and free ports. For Qdrant, configure local storage
+and snapshots paths in this directory, choose free HTTP and gRPC ports,
+and disable distributed and external storage. For Ollama, set `OLLAMA_HOST`
+to an available loopback address, set `OLLAMA_MODELS` and the process's home
+and temporary paths within the data directory, and use `OLLAMA_NO_CLOUD=1`
+with `ollama serve`. Apply these settings only to the foreground instance.
+Keep operating-system registrations and shared storage out of this layout.
+See the [Qdrant configuration guide](https://qdrant.tech/documentation/ops-configuration/configuration/)
+and the [Ollama local FAQ](https://docs.ollama.com/faq).
+
+Stop the foreground instance and its dependent clients before removing its
+program or data. See the [component removal procedure](UNINSTALL.md#review-services-and-data-separately).
+
 ## Configure a working portal
 
 Use a fresh private root and omit `--probe`. Follow the

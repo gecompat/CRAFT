@@ -6,8 +6,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import sys
+from tempfile import TemporaryDirectory
 
 from ._installer_packages import InstallationError
 
@@ -17,6 +19,7 @@ LOCKS = ("control.lock", "server.lock")
 FINAL = (*LOCKS, "installation.json")
 COMPONENTS = ("portal", "ollama", "qdrant", "models")
 DATA = ("models", "collections", "application-data")
+MANAGED_DATA = {"ollama": "models", "qdrant": "collections"}
 _LIMIT = 64 * 1024 * 1024
 _LINK = stat.FILE_ATTRIBUTE_REPARSE_POINT
 
@@ -207,6 +210,117 @@ def _resource(component, status, reason, **extra):
     return {"component": component, "status": status, "reason": reason, **extra}
 
 
+def _managed_name(component):
+    return "managed-" + component
+
+
+def _managed_parts(component):
+    name = _managed_name(component)
+    return name, f"{name}/owner.json", f"{name}/program", f"{name}/data"
+
+
+def install_component(root, component, package, write):
+    """Provision a new private copy of an approved portable bundle."""
+    if component not in MANAGED_DATA:
+        raise InstallationError("Choose a supported optional component.")
+    mounts = _mounts()
+    root_id = _plain_root(root, mounts)
+    installation = _record(root / "installation.json")
+    if (installation.get("root") != root_id
+            or not isinstance(installation.get("craft"), str)
+            or not re.fullmatch(r"[0-9a-f]{32}", installation["craft"])
+            or installation.get("locks") != {
+                name: _lock_snapshot(root / name)[:-1] for name in LOCKS}):
+        raise InstallationError("Install optional components in a verified installer root.")
+    target = root / _managed_name(component)
+    if target.exists() or target.is_symlink():
+        raise InstallationError("A component or its retained data already occupies this location.")
+    package = _root_path(package)
+    if package.is_relative_to(root) or root.is_relative_to(package):
+        raise InstallationError("Choose an independent approved portable bundle.")
+    source = _tree(package, package, mounts)
+    if source["."][0] != "directory" or any(item[0] == "link" for item in source.values()):
+        raise InstallationError("The portable bundle must contain plain directories and private files.")
+    executable = component + (".exe" if os.name == "nt" else "")
+    candidates = (executable, f"bin/{executable}")
+    if not any(source.get(name, [None])[0] == "file" and
+               (os.name == "nt" or source[name][3] & stat.S_IXUSR) for name in candidates):
+        raise InstallationError("The portable bundle lacks the component executable.")
+    with TemporaryDirectory(prefix=".component-", suffix=".next", dir=root) as staging:
+        stage = Path(staging)
+        program = stage / "program"
+        program.mkdir(mode=0o700)
+        for name, evidence in sorted(source.items(), key=lambda item: item[0].count("/")):
+            if name == ".":
+                continue
+            destination = program.joinpath(*_parts(name))
+            if evidence[0] == "directory":
+                destination.mkdir(mode=0o700)
+            else:
+                with destination.open("xb") as stream:
+                    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                    with os.fdopen(os.open(package / name, flags), "rb") as original:
+                        if _identity(os.fstat(original.fileno())) != evidence[:-1]:
+                            raise InstallationError("The approved bundle changed during provisioning.")
+                        shutil.copyfileobj(original, stream)
+                    if os.name == "posix":
+                        os.fchmod(stream.fileno(), 0o700 if evidence[3] & stat.S_IXUSR else 0o600)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+        compiled = _tree(stage, program, mounts)
+        if any(compiled[f"program/{name}"][-1] != evidence[-1]
+               for name, evidence in source.items() if evidence[0] == "file"):
+            raise InstallationError("The approved bundle changed during provisioning.")
+        data = stage / "data"
+        data.mkdir(mode=0o700)
+        write(stage / "owner.json", {"schema": 1, "craft": installation["craft"],
+              "component": component, "root": _snapshot(stage, mounts),
+              "program": compiled, "data": _snapshot(data, mounts)})
+        if target.exists() or target.is_symlink() or _plain_root(root, _mounts()) != root_id:
+            raise InstallationError("The component destination changed during provisioning.")
+        stage.rename(target)
+    return _result("component-installed", [_resource(component, "owned", "Private portable copy.",
+                   mode="MANAGED", target=target.name, data={MANAGED_DATA[component]: "created"})])
+
+
+def _managed(root, component, owner, mounts):
+    name, receipt, program, data = _managed_parts(component)
+    top = root / name
+    boundary = _snapshot(top, mounts)
+    if boundary[0] != "directory":
+        raise InstallationError("Managed component path is not a plain directory.")
+    children = {entry.name for entry in top.iterdir()}
+    if not {"owner.json", "data"} <= children or children - {"owner.json", "program", "data"}:
+        raise InstallationError("Managed component has missing evidence or unexpected entries.")
+    record = _record(root / receipt)
+    if (set(record) != {"schema", "craft", "component", "root", "program", "data"}
+            or record["schema"] != 1 or record["craft"] != owner["craft"]
+            or record["component"] != component or record["root"] != boundary):
+        raise InstallationError("Managed component ownership could not be verified.")
+    software = {}
+    if "program" in children:
+        entries = _tree(top, root / program, mounts)
+        if entries != record["program"]:
+            raise InstallationError("Managed program has changed or contains unverified files.")
+        software = {f"{name}/{path}": evidence for path, evidence in entries.items()}
+    storage = _snapshot(root / data, mounts)
+    if storage != record["data"] or storage[0] != "directory":
+        raise InstallationError("Managed data directory was changed or redirected.")
+    metadata = {name: boundary, receipt: _snapshot(root / receipt, mounts)}
+    return software, storage, metadata
+
+
+def _owned_data(root, name, storage, mounts):
+    entries = _tree(root, root / name, mounts)
+    if entries.get(name) != storage or any(
+        evidence[0] == "link" or evidence[1] != storage[1] or
+        os.name == "posix" and (evidence[4] != storage[4] or evidence[3] & 0o022)
+        for evidence in entries.values()
+    ):
+        raise InstallationError("Managed data contains redirected or shared entries.")
+    return entries
+
+
 def _external(component, selected, data=()):
     limits = {
         "ollama": ("An independently installed service may serve unrelated clients.", ["models"]),
@@ -251,7 +365,8 @@ def _inventory(root, names, owner, mounts):
             entries["reply.json"] = _snapshot(root / "reply.json", mounts)
         except (OSError, ValueError, InstallationError):
             resources.append(_resource("portal", "unverified", "Reply lacks installation ownership evidence."))
-    for name in sorted(names - set(entries) - set(FINAL) - set(known)):
+    managed = {_managed_name(component) for component in MANAGED_DATA}
+    for name in sorted(names - set(entries) - set(FINAL) - set(known) - managed):
         if not re.fullmatch(r"slot-[0-9a-f]{32}", name) and name not in config | {"reply.json"}:
             if name in {"staging.json", "request.json", "worker.json", ".next"} or name.endswith(".next"):
                 resources.append(_resource("portal", "unverified",
@@ -300,29 +415,85 @@ def _parts(name):
     return parts
 
 
+def _managed_selection(root, names, owner, mounts, whole, selection, data, scanning):
+    entries, guards, resources = {}, {}, []
+    removed, removed_data, retained, remainder = [], [], [], []
+    for component, dataset in MANAGED_DATA.items():
+        name, receipt, program, storage = _managed_parts(component)
+        software_requested = whole or component in selection
+        data_requested = dataset in data
+        if name not in names:
+            resources.append(_external(component, component in selection, data))
+            continue
+        interested = software_requested or data_requested
+        try:
+            software, location, metadata = _managed(root, component, owner, mounts)
+            if data_requested and software and not software_requested:
+                raise InstallationError("Include the component when removing data used by its program.")
+            if data_requested or scanning:
+                inspected = _owned_data(root, storage, location, mounts)
+            if interested:
+                if software_requested:
+                    entries.update(software)
+                    removed.append(component)
+                if data_requested:
+                    entries.update(inspected)
+                    removed_data.append(dataset)
+                if not data_requested:
+                    guards.update(metadata)
+                    guards[storage] = location
+                    retained.append(dataset)
+                    remainder.append(name)
+                else:
+                    entries.update(metadata)
+            resources.append(_resource(component, "owned", "Private installer-managed component.",
+                                       ownership="installer", mode="MANAGED", target=name,
+                                       program=("remove" if software_requested else "present")
+                                       if software else "absent",
+                                       data={dataset: "remove" if data_requested else "retain"},
+                                       consumers="Clients of the private portable instance."))
+        except (OSError, ValueError, InstallationError) as exc:
+            reason = str(exc) if isinstance(exc, InstallationError) else "Component evidence is inaccessible."
+            resources.append(_resource(component, "blocked" if interested else "unverified",
+                                       reason, target=name))
+    return {"entries": entries, "guards": guards, "removed": removed, "removed_data": removed_data,
+            "retained": retained, "remainder": remainder}, resources
+
+
 def _plan(root, root_id, mounts, args):
     names = {path.name for path in root.iterdir()}
     entries, final, resources, verified = _scan(root, names, root_id, mounts)
     selection = sorted(set(getattr(args, "component", ())))
     data = sorted(set(getattr(args, "data", ())))
-    full = getattr(args, "all", False)
-    portal = full or "portal" in selection
-    resources.extend(_external(component, component in selection, data)
-                     for component in (*COMPONENTS[1:], "data"))
+    whole = getattr(args, "all", False)
+    portal = whole or "portal" in selection
+    scanning = args.action == "scan-remnants"
+    owner = _record(root / "installation.json") if verified else {}
+    managed, rows = _managed_selection(
+        root, names if verified else set(), owner, mounts, whole, selection, data, scanning)
+    resources.extend(rows)
+    models_managed = verified and _managed_name("ollama") in names
+    if "models" in selection or not models_managed:
+        resources.append(_external("models", "models" in selection, data))
+    resources.append(_external("data", False, data))
     resources.append(_resource("portal", "owned" if verified else "unverified",
                                "All generations are removed together; there is no portal or rollback afterwards.",
                                ownership="installer" if verified else "unknown",
                                consumers="Portal and any bundled Knowledge module.",
                                files=len(entries), data="external and retained"))
     blocked = any(item["status"] == "blocked" or (
-        item["status"] == "unverified" and (full or portal and item["component"] == "portal"))
+        item["status"] == "unverified" and (whole or portal and item["component"] == "portal"))
         for item in resources)
-    if blocked or not portal or not verified:
+    if blocked or not verified or not (portal or managed["removed"] or managed["removed_data"]):
         return None, resources
+    entries = (entries if portal else {}) | managed["entries"]
     for name in entries:
         _parts(name)
-    return {"schema": 1, "root": root_id, "full": full, "entries": entries,
-            "final": final}, resources
+    if portal:
+        managed["removed"].insert(0, "portal")
+    return managed | {"schema": 2, "root": root_id, "full": whole and not managed["remainder"],
+                      "entries": entries, "final": final,
+                      "remainder": managed["remainder"] if whole else None}, resources
 
 
 def _journal(root, root_id, mounts):
@@ -333,18 +504,38 @@ def _journal(root, root_id, mounts):
             or _snapshot(path, mounts) != evidence):
         raise InstallationError("Removal journal is inconsistent. Preserve the installation.")
     plan = value["plan"]
-    if (set(plan) != {"schema", "root", "full", "entries", "final"} or plan["schema"] != 1
+    original = {"schema", "root", "full", "entries", "final"}
+    optional = {"guards", "removed", "removed_data", "retained", "remainder"}
+    if (not isinstance(plan, dict) or plan.get("schema") not in {1, 2}
+            or set(plan) != (original if plan["schema"] == 1 else original | optional)
             or plan["root"] != root_id or type(plan["full"]) is not bool
             or not isinstance(plan["entries"], dict) or set(plan["final"]) != set(FINAL)):
         raise InstallationError("Removal journal does not match this installation.")
-    for name in plan["entries"]:
+    guards = plan.get("guards", {})
+    if not isinstance(guards, dict) or guards.keys() & plan["entries"].keys():
+        raise InstallationError("Removal journal has invalid boundaries.")
+    if plan["schema"] == 2:
+        for field, allowed in (("removed", COMPONENTS), ("removed_data", DATA),
+                               ("retained", DATA), ("remainder", tuple(map(_managed_name, MANAGED_DATA)))):
+            listed = plan[field]
+            if listed is None and field == "remainder":
+                continue
+            if not isinstance(listed, list) or any(entry not in allowed for entry in listed):
+                raise InstallationError("Removal journal has an unsupported selection.")
+    paths = plan["entries"] | guards
+    for name in paths:
         parts = _parts(name)
         top = parts[0]
-        if (top not in {"state.json", "confirmed.json", "reply.json"}
+        managed = plan["schema"] == 2 and top in {_managed_name(component) for component in MANAGED_DATA}
+        if managed:
+            if (len(parts) > 1 and parts[1] not in {"data", "owner.json", "program"} or
+                    len(parts) > 2 and parts[1] == "owner.json" or
+                    name in guards and len(parts) > 2):
+                raise InstallationError("Removal journal includes an unsupported component path.")
+        elif (name in guards or top not in {"state.json", "confirmed.json", "reply.json"}
                 and not re.fullmatch(r"slot-[0-9a-f]{32}", top)):
             raise InstallationError("Removal journal includes an unsupported target.")
-        if len(parts) > 1 and (top not in plan["entries"] or
-                "/".join(parts[:-1]) not in plan["entries"]):
+        if len(parts) > 1 and (top not in paths or "/".join(parts[:-1]) not in paths):
             raise InstallationError("Removal journal lacks an owning directory.")
     return plan, evidence
 
@@ -352,9 +543,17 @@ def _journal(root, root_id, mounts):
 def _current(root, plan, mounts):
     """Reconcile a confirmed selection with the remaining filesystem objects."""
     entries = plan["entries"]
+    guards = plan.get("guards", {})
     current = {}
+    for name, evidence in guards.items():
+        if _snapshot(root / name, mounts) != evidence:
+            raise InstallationError("A retained resource or ownership record changed after confirmation.")
+        if "/" not in name:
+            children = {f"{name}/{path.name}" for path in (root / name).iterdir()}
+            if children - entries.keys() - guards.keys():
+                raise InstallationError("Unexpected entries were added to a selected component.")
     for name in sorted(entries):
-        if "/" in name:
+        if "/" in name and name.rsplit("/", 1)[0] in entries:
             continue
         path = root / name
         try:
@@ -365,7 +564,7 @@ def _current(root, plan, mounts):
             raise InstallationError("Confirmed resource changed. Inspect the remaining installation.")
         current.update(_tree(root, path, mounts) if evidence[0] == "directory" else {name: evidence})
     if any(entries.get(name) != evidence for name, evidence in current.items()):
-        raise InstallationError("A selected slot contains new or changed files. Preserve the slot for review.")
+        raise InstallationError("A selected resource contains new or changed files. Preserve it for review.")
     return current
 
 
@@ -461,14 +660,22 @@ def _verify_runner(root):
             raise InstallationError("Run removal from an independent Python and checkout outside the installation.")
 
 
+def _check_remainder(root, plan):
+    remaining = plan.get("remainder", [] if plan["full"] else None)
+    if remaining is not None and {path.name for path in root.iterdir()} - set(FINAL) - {JOURNAL} != set(remaining):
+        raise InstallationError("Unverified entries remain. Keep them for review and resume later.")
+
+
 def _remove_payload(root, plan, mounts, resuming):
-    current = _current(root, plan, mounts) if resuming else plan["entries"]
+    current = _current(root, plan, mounts)
+    if not resuming and current != plan["entries"]:
+        raise InstallationError("The selection changed after confirmation. Review the removal journal.")
+    boundaries = current | plan.get("guards", {})
     for name in sorted(current, key=lambda value: value.count("/"), reverse=True):
-        _delete(root, root / name, current[name], plan["root"], current)
+        _delete(root, root / name, current[name], plan["root"], boundaries)
     if _current(root, plan, mounts):
         raise InstallationError("Selected resources remain. Inspect and resume removal.")
-    if plan["full"] and {path.name for path in root.iterdir()} - set(FINAL) - {JOURNAL}:
-        raise InstallationError("Unverified entries remain. Keep them for review and resume later.")
+    _check_remainder(root, plan)
 
 
 def _finish(root, plan, journal, mounts, write):
@@ -515,9 +722,12 @@ def run(args, lock, write):
         if pending:
             plan, _ = _journal(root, root_id, mounts)
             return _result("removal-pending", remaining=len(_current(root, plan, mounts)),
+                           components=plan.get("removed", ["portal"]),
+                           data=plan.get("removed_data", []), retained_data=plan.get("retained", []),
                            next="Review the selection and run uninstall --resume.")
         _, resources = _plan(root, root_id, mounts, args)
-        return _result("inventory", resources)
+        return _result("inventory", resources,
+                       complete=all(row["status"] not in {"unverified", "blocked"} for row in resources))
     if args.resume != pending:
         if pending:
             raise InstallationError("Confirmed removal is pending. Review it with scan-remnants and resume.")
@@ -541,7 +751,12 @@ def run(args, lock, write):
             if not plan["full"] or _current(root, plan, mounts):
                 raise InstallationError("Installer lock is missing. Inspect the incomplete removal.")
             return _completion(root, plan, journal, mounts, write)
-    with lock(root / LOCKS[0], existing=True), lock(root / LOCKS[1], existing=True):
+    remove_portal = "portal" in plan.get("removed", ["portal"]) if pending else (
+        args.all or "portal" in args.component)
+    with ExitStack() as lifetime:
+        lifetime.enter_context(lock(root / LOCKS[0], existing=True))
+        if remove_portal:
+            lifetime.enter_context(lock(root / LOCKS[1], existing=True))
         mounts = _mounts()
         if pending:
             plan, journal = _journal(root, root_id, mounts)
@@ -553,17 +768,29 @@ def run(args, lock, write):
             plan, resources = _plan(root, root_id, mounts, args)
             if plan is None or digest(plan) != args.confirm:
                 return _result("blocked", resources, next="Obtain and review a fresh preview.")
+            if not plan["entries"] and not plan["full"]:
+                _check_remainder(root, plan)
+                return _removal_result(root, plan, "already-absent")
             write(root / JOURNAL, {"plan": plan, "confirmation": args.confirm})
             plan, journal = _journal(root, root_id, mounts)
         if os.name == "posix":
             with _posix_directory(root, None) as (_, descriptor):
                 os.fsync(descriptor)
         _remove_payload(root, plan, mounts, pending)
+        if not plan["full"]:
+            return _completion(root, plan, journal, mounts, write)
     return _completion(root, plan, journal, mounts, write)
 
 
 def _completion(root, plan, journal, mounts, write):
     status = _finish(root, plan, journal, mounts, write)
+    if status == "component-removed" and plan.get("retained"):
+        status = "software-removed-data-retained"
+    return _removal_result(root, plan, status)
+
+
+def _removal_result(root, plan, status):
     remaining = [] if plan["full"] else sorted(path.name for path in root.iterdir())
-    return _result(status, removed=["portal"], verified_absent=len(plan["entries"]),
+    return _result(status, removed=plan.get("removed", ["portal"]), verified_absent=len(plan["entries"]),
+                   removed_data=plan.get("removed_data", []), retained_data=plan.get("retained", []),
                    retained=["operator-managed data, models and services"], remaining_root_entries=remaining)

@@ -20,8 +20,8 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ._installer_packages import InstallationError, inspect_config, interpreter, provision, read
-from ._installer_uninstall import (COMPONENTS, DATA, JOURNAL, digest as _digest, new_marker,
-                                   run as _uninstall, seal_slot)
+from ._installer_uninstall import (COMPONENTS, DATA, JOURNAL, MANAGED_DATA, digest as _digest,
+                                   install_component, new_marker, run as _uninstall, seal_slot)
 
 
 def _write(path, value):
@@ -552,12 +552,16 @@ def execute(args):
         return _uninstall(args, _lock, _write)
     root = _root(args.root, args.action == "install")
     existing_locks = "locks" in read(root / "installation.json")
+    if args.action == "install-component" and not existing_locks:
+        raise InstallationError("Install optional components in a verified installer root.")
     supervisor = Supervisor(root)
     try:
         if args.action != "serve":
             with _lock(root / "control.lock", existing=existing_locks):
                 if (root / JOURNAL).exists():
                     raise InstallationError("Confirmed removal is pending. Use uninstall --resume.")
+                if args.action == "install-component":
+                    return install_component(root, args.component, args.package, _write)
                 return _control(root, args, supervisor)
         stopping = threading.Event()
         if threading.current_thread() is threading.main_thread():
@@ -587,7 +591,7 @@ class _Parser(argparse.ArgumentParser):
 def main():
     parser = _Parser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("preflight", "install", "update", "configure", "export", "serve", "restart",
+    for name in ("preflight", "install", "install-component", "update", "configure", "export", "serve", "restart",
                  "rollback", "status", "stop", "uninstall", "scan-remnants"):
         command = commands.add_parser(name, allow_abbrev=False)
         if name != "preflight":
@@ -599,6 +603,10 @@ def main():
             command.add_argument("--config", type=Path, required=name != "update")
         if name == "install":
             command.add_argument("--probe", action="store_true")
+        if name == "install-component":
+            command.add_argument("--component", choices=MANAGED_DATA, required=True)
+            command.add_argument("--package", type=Path, required=True,
+                                 help="approved extracted portable bundle")
         if name in {"install", "update", "configure", "rollback"}:
             command.add_argument("--confirm-proxy", action="store_true")
         if name == "uninstall":
