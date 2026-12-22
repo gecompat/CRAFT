@@ -31,4 +31,4 @@ Each PDF search keeps the permissions and document versions it started with. Ope
 
 With the optional [knowledge module](docs/KNOWLEDGE.md), a second workshop can look up an approved lesson without seeing the original case.
 
-[How search and recovery work](docs/RECOVERY.md) · [Contribute](CONTRIBUTING.md) · [Report a security concern](SECURITY.md) · [Apache 2.0 license](LICENSE)
+[How search and recovery work](docs/RECOVERY.md) · [Public plan](docs/PLAN.md) · [Contribute](CONTRIBUTING.md) · [Report a security concern](SECURITY.md) · [Apache 2.0 license](LICENSE)
