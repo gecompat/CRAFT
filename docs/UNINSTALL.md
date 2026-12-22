@@ -104,6 +104,11 @@ never contacted to obtain additional information. A direct selection without
 installer ownership evidence is blocked. A paused or disabled external
 instance requires no action from the bootstrap.
 
+For a dedicated Qdrant or Ollama container created by CRAFT's container CLI,
+use the [container service workflow](CONTAINER_SERVICES.md#stop-and-remove-an-instance).
+Remove independently provisioned container instances separately from the
+native installation.
+
 ## Continue an interrupted removal
 
 ```text
