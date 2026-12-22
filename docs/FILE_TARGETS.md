@@ -36,13 +36,23 @@ assert store.read(receipt) == payload
 
 The selection records the configuration revision, winning rule, matched size range and target. The on-disk header binds the order, object, version, target, size, digest and rule revision. The adapter derives filenames from object and version identifiers. Callers supply no relative paths. It writes and flushes a private staging file, verifies its bytes, installs the final entry without overwriting an existing version and verifies the final entry before returning the receipt. A failed or interrupted operation may leave a version awaiting reconciliation. Retrying the exact reservation with the same payload verifies an existing entry and returns the same receipt. A conflicting order, rule revision or payload for an existing version fails. Verified reads recheck the complete content before returning bytes. Callers should bound file sizes for the read path because it returns the complete verified payload in memory.
 
-The receipt attests file preparation. The coordinator must reserve order and version identifiers durably across destinations, enforce authorization and commit the active reference. It must keep that reference and the target associated with the version. Changing routing applies to subsequent reservations. After an uncertain attempt, reconcile the original reservation on its original target. Readers must use the exact confirmed version. If a checked read fails, withhold that version. A process killed during staging can leave a private stage file. Leave it isolated for ownership and usage checks before an authorized cleanup.
+The receipt attests file preparation. The coordinator must reserve order and version identifiers durably across destinations, enforce authorization and commit the active reference. It must keep that reference and the target associated with the version. Changing routing applies to subsequent reservations. After an uncertain attempt, reconcile the original reservation on its original target. Readers must use the exact confirmed version. If a checked read fails, withhold that version. An abruptly terminated writer can leave a private staging entry, including a hard-link alias of a final version. Before authorized cleanup, verify ownership and confirm that no writer still uses the entry. Unlink only the abandoned staging name. Truncating or overwriting its contents can damage the linked version.
 
 ## Qualify a destination
 
 Set `qualified=True` only after verifying the destination's access controls, exclusive management, host and mount identity, stable file identifiers, protection of staged and stored data, hard-link behavior without replacement, and persistence guarantees. The adapter checks root identity within each instance, rejects directory redirection and probes hard-link creation before streaming a new payload. It flushes file contents and, on POSIX, the containing directory. The checks rely on exclusive control of the configured paths and on storage implementations honoring the tested operations. Verify persistence across interruption on each target, including Windows and mounted shares. In particular, reconnecting a share must never substitute an unqualified destination. There is no copy fallback when a target lacks the required capabilities.
 
-Local tests use synthetic directories for both configuration kinds. Actual SMB or NFS qualification still requires permission, redirection, caching, disconnection, durability, backup and recovery checks on the intended platforms. Deployment checks must cover the coordinating service, the real share and the recovery boundary together.
+To exercise application restart on Windows or Linux, install the two local packages as described in the [pilot guide](PILOT.md#install-the-two-packages) and run:
+
+```sh
+python -B tests/test_file_publication.py FilePublicationRestartTests -v
+```
+
+By default, the tests use local temporary directories. To exercise a share, set `CRAFT_TEST_PUBLICATION_ROOT` to a new, empty test directory on an approved share. Each case creates and removes its own disposable children. The synthetic metadata catalog stays in a local temporary directory and uses a SQLite implementation of the test store contract.
+
+The client exits abruptly after reservation, during staging, after creating the final hard link and after committing the active reference. Each retry runs in a new process. The checks cover replay with and without the source stream, preservation of the active reference, duplicate activation, conflicting files and corrupted contents. A process exit leaves the connection and the storage service available for the next client.
+
+SMB or NFS qualification requires effective access checks for both the share and the filesystem, including ownership, directory ancestry and exclusive control of the output. It also requires redirection, caching, disconnection, durability, backup and recovery checks on the intended platforms. Deployment checks must cover the coordinating service, the production metadata store, the share and the recovery boundary together.
 
 ## Publish a version through the metadata store
 

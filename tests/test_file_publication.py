@@ -3,9 +3,13 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
+import subprocess
+import sys
 import unittest
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -78,6 +82,185 @@ class CommitFault:
         if self.fail == "after":
             raise OSError("synthetic lost commit reply")
         return written
+
+
+class RestartStore:
+    """Persist the test Store contract across processes using local SQLite."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def initialize(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("CREATE TABLE state (generation INTEGER, metadata TEXT)")
+            db.execute("INSERT INTO state VALUES (0, '{}')")
+
+    def load(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            generation, metadata = db.execute("SELECT generation, metadata FROM state").fetchone()
+        return generation, json.loads(metadata)
+
+    def commit(self, generation, state):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            updated = db.execute(
+                "UPDATE state SET generation = ?, metadata = ? WHERE generation = ?",
+                (generation + 1, json.dumps(state), generation),
+            )
+            if updated.rowcount != 1:
+                raise RuntimeError("Stale generation")
+        return generation + 1
+
+
+_RESTART_EXIT = 71
+_PREVIOUS = b"synthetic active predecessor"
+_PAYLOAD = b"synthetic replacement\x00" * 2048
+_NEXT = order(_PAYLOAD, name="next", version="v2", predecessor="first")
+
+
+def _restart_worker(phase, root, metadata, kind):
+    store = RestartStore(metadata)
+    files = coordinator(store, Path(root), kind=kind)
+    if phase == "reject-replay":
+        with unittest.TestCase().assertRaises(FileTargetError):
+            files.publish(_NEXT, io.BytesIO(_PAYLOAD))
+        assert files.read_active(_NEXT.object_id) == _PREVIOUS
+        return
+    if phase == "replay":
+        receipt = files.publish(_NEXT)
+        assert receipt == files.reserve(_NEXT)
+        assert files.read_active(_NEXT.object_id) == _PAYLOAD
+        return
+    if phase == "replay-with-source":
+        with unittest.TestCase().assertRaises(FileTargetError):
+            files.publish(_NEXT)
+        files.publish(_NEXT, io.BytesIO(_PAYLOAD))
+        assert files.read_active(_NEXT.object_id) == _PAYLOAD
+        return
+
+    files.reserve(_NEXT)
+    if phase == "reserved":
+        os._exit(_RESTART_EXIT)
+    if phase == "streaming":
+        class InterruptedSource(io.BytesIO):
+            def read(self, size=-1):
+                if self.tell():
+                    os._exit(_RESTART_EXIT)
+                return super().read(min(size, 16 * 1024))
+
+        files.publish(_NEXT, InterruptedSource(_PAYLOAD))
+        return
+    if phase == "linked":
+        link = FileStore._link
+
+        def stop_after_link(adapter, stage, destination, identity):
+            link(adapter, stage, destination, identity)
+            if destination.suffix == ".version":
+                os._exit(_RESTART_EXIT)
+
+        with patch.object(FileStore, "_link", new=stop_after_link):
+            files.publish(_NEXT, io.BytesIO(_PAYLOAD))
+        return
+    if phase == "committed":
+        commit = store.commit
+
+        def stop_after_commit(generation, state):
+            commit(generation, state)
+            os._exit(_RESTART_EXIT)
+
+        with patch.object(store, "commit", new=stop_after_commit):
+            files.publish(_NEXT, io.BytesIO(_PAYLOAD))
+        return
+    raise ValueError("Unknown restart test phase")
+
+
+class FilePublicationRestartTests(unittest.TestCase):
+    def _worker(self, phase, root, metadata, kind, expected_exit=0):
+        result = subprocess.run(
+            [sys.executable, "-B", str(Path(__file__).absolute()), "--restart-worker",
+             phase, str(root), str(metadata), kind],
+            timeout=30, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, expected_exit, result.stderr)
+
+    def test_interrupted_client_recovers_in_fresh_process(self):
+        target = os.environ.get("CRAFT_TEST_PUBLICATION_ROOT")
+        kind = "share" if target else "local"
+        for phase in ("reserved", "streaming", "linked", "committed"):
+            with self.subTest(phase=phase):
+                with TemporaryDirectory(prefix="craft-restart-data-", dir=target) as data, \
+                        TemporaryDirectory(prefix="craft-restart-metadata-") as metadata:
+                    root = Path(data).absolute()
+                    store = RestartStore(Path(metadata) / "catalog.sqlite")
+                    store.initialize()
+                    files = coordinator(store, root, kind=kind)
+                    initial = order(_PREVIOUS)
+                    files.reserve(initial)
+                    files.publish(initial, io.BytesIO(_PREVIOUS))
+
+                    self._worker(phase, root, store.path, kind, _RESTART_EXIT)
+                    receipt = files.reserve(_NEXT)
+                    destination = root / receipt._filename()
+                    prepared = phase in ("linked", "committed")
+                    self.assertEqual(destination.exists(), prepared)
+                    self.assertEqual(store.load()[0], 4 if phase == "committed" else 3)
+                    self.assertEqual(
+                        files.read_active(_NEXT.object_id),
+                        _PAYLOAD if phase == "committed" else _PREVIOUS,
+                    )
+                    stages = list(root.glob(".stage-*"))
+                    self.assertEqual(len(stages), int(phase in ("streaming", "linked")))
+                    if phase == "linked":
+                        self.assertTrue(stages[0].samefile(destination))
+                    identity = destination.stat() if prepared else None
+
+                    replay = "replay" if prepared else "replay-with-source"
+                    self._worker(replay, root, store.path, kind)
+                    self._worker("replay", root, store.path, kind)
+                    self.assertEqual(store.load()[0], 4)
+                    self.assertEqual(files.read_active(_NEXT.object_id), _PAYLOAD)
+                    self.assertEqual(len(list(root.glob("*.version"))), 2)
+                    self.assertEqual(list(root.glob(".stage-*")), stages)
+                    if identity is not None:
+                        self.assertTrue(os.path.samestat(destination.stat(), identity))
+
+    def test_restart_rejects_conflicting_file_and_corrupt_payload(self):
+        target = os.environ.get("CRAFT_TEST_PUBLICATION_ROOT")
+        kind = "share" if target else "local"
+        with TemporaryDirectory(prefix="craft-restart-data-", dir=target) as data, \
+                TemporaryDirectory(prefix="craft-restart-metadata-") as metadata:
+            root = Path(data).absolute()
+            store = RestartStore(Path(metadata) / "catalog.sqlite")
+            store.initialize()
+            files = coordinator(store, root, kind=kind)
+            first = order(_PREVIOUS)
+            files.reserve(first)
+            files.publish(first, io.BytesIO(_PREVIOUS))
+            self._worker("reserved", root, store.path, kind, _RESTART_EXIT)
+            receipt = files.reserve(_NEXT)
+            destination = root / receipt._filename()
+            other = coordinator(Store(), root, kind=kind)
+            collision = replace(_NEXT, order="other-reservation", predecessor=None)
+            other.reserve(collision)
+            other.publish(collision, io.BytesIO(_PAYLOAD))
+
+            existing = destination.read_bytes()
+            identity = destination.stat()
+            self._worker("reject-replay", root, store.path, kind)
+            self.assertEqual(destination.read_bytes(), existing)
+            self.assertTrue(os.path.samestat(destination.stat(), identity))
+            self.assertEqual(store.load()[0], 3)
+
+            destination.unlink()
+            self._worker("linked", root, store.path, kind, _RESTART_EXIT)
+            existing = destination.read_bytes()
+            damaged = existing[:-1] + bytes([existing[-1] ^ 1])
+            destination.write_bytes(damaged)
+            identity = destination.stat()
+            self._worker("reject-replay", root, store.path, kind)
+            self.assertEqual(destination.read_bytes(), damaged)
+            self.assertTrue(os.path.samestat(destination.stat(), identity))
+            self.assertEqual(store.load()[0], 3)
+            self.assertEqual(len(list(root.glob("*.version"))), 2)
 
 
 class FilePublicationTests(unittest.TestCase):
@@ -333,4 +516,7 @@ class FilePublicationTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:2] == ["--restart-worker"]:
+        _restart_worker(*sys.argv[2:])
+    else:
+        unittest.main()
