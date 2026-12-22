@@ -1,6 +1,7 @@
 """Verify durable gates against the coordinator using synthetic catalog data."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 import subprocess
@@ -15,6 +16,7 @@ from craft_app.service import Rights, _authority
 from craft_app.store import Store
 from craft_app.update_plan import PlanError, Requirement, UpdateCoordinator, build_plan
 from craft_app.update_plan_live import LiveMaintenanceBackend, MaintenanceGate
+from craft_app.update_plan_protection import SqlProtectionEvidence
 from test_update_plan import FakeBackend, Interruption, release
 
 
@@ -193,6 +195,46 @@ except PermissionError:
         self.backend, self.coordinator = self.reopen()
         self.assertEqual(self.coordinator.resume().update, "succeeded")
         self.assertEqual(self.rights.check(self.ticket), set())
+
+    def test_independent_proof_stays_pinned_through_release(self):
+        evidence = SqlProtectionEvidence(lambda: self.fail("Unexpected SQL connection"),
+                                         database="witness", evidence_id=str(uuid4()))
+        pins = set()
+        @contextmanager
+        def proof(authority, policy, *, catalog):
+            self.assertIs(authority, self.rights.store)
+            self.assertEqual(policy, self.witness)
+            pins.add(catalog._identity)
+            try:
+                yield True
+            finally:
+                pins.remove(catalog._identity)
+
+        @contextmanager
+        def observed(verify, sealed):
+            with verify(sealed):
+                self.assertEqual(pins, {self.catalog._identity, self.related._identity})
+                yield
+
+        with patch.object(evidence, "pin", proof):
+            self.backend, self.coordinator = self.reopen(protection=evidence)
+            release_gate = self.gate._release
+
+            def release(plan, identities, versions, verify):
+                return release_gate(plan, identities, versions, lambda sealed: observed(verify, sealed))
+
+            with patch.object(self.gate, "_release", side_effect=release):
+                self.assertEqual(self.execute().update, "succeeded")
+        self.assertEqual(pins, set())
+
+    def test_proof_cannot_use_either_managed_database(self):
+        self.catalog._database, self.rights.store._database = "catalog", "authority"
+        for name in ("CATALOG", "authority"):
+            evidence = SqlProtectionEvidence(lambda: self.fail("Unexpected SQL connection"),
+                                             database=name, evidence_id=str(uuid4()))
+            with self.assertRaisesRegex(PlanError, "independent of both"):
+                with evidence.pin(self.rights.store, self.witness, catalog=self.catalog):
+                    self.fail("A managed database supplied its own proof")
 
     def test_restart_after_open_does_not_reinterpret_later_writes(self):
         release_gate = self.backend.release

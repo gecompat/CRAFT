@@ -1,23 +1,21 @@
-"""Connect update plans to offline installer roots used for probe exercises."""
+"""Connect update plans to operator-controlled installer roots."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import asdict
+import os
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace
 from typing import Callable, Mapping
 
 from . import installer
+from ._installer_uninstall import _identity, _mounts, _slot as verify_slot
 from .update_plan import Observation, PlanError, VersionRules
 from .update_plan_cache import FilePackageCache
 from .update_plan_packages import WheelBundle
 
 
-class StoppedProbeBackend:
-    """Operate only on dedicated, stopped probe roots with exclusive ownership.
-
-    Each root is one installed bundle. The installer does not provide the
-    application-level write gate or recovery evidence needed for live data.
-    """
-
+class _InstallerPlanBackend:
     def __init__(
         self,
         roots: Mapping[str, Path],
@@ -70,8 +68,7 @@ class StoppedProbeBackend:
         if installer.read(root / "installation.json")["craft"] != self.owners[instance]:
             raise PlanError(f"The installer root identity changed for {instance}.")
         state = installer._state(root)
-        if not state["probe"]:
-            raise PlanError("The offline adapter requires a synthetic installer probe.")
+        self._validate_installation(instance, root, state)
         return root, state
 
     def observe(self, instance):
@@ -82,7 +79,7 @@ class StoppedProbeBackend:
         generation = f"{self.owners[instance]}:{state['generation']}"
         return Observation(installer._digest(receipt["manifest"]), generation,
                            str(record["config"]["schema"]), installer._digest(record["config"]),
-                           "empty-probe", "loopback-probe")
+                           *self._markers())
 
     @contextmanager
     def _bundle(self, instance, target):
@@ -164,15 +161,194 @@ class StoppedProbeBackend:
             if instance not in affected:
                 continue
             self._allow_artifact(instance, release.artifact)
-            installer._collect(root)
-            supervisor = installer.Supervisor(root)
-            try:
-                supervisor.load(state)
-            finally:
-                supervisor.close()
-                (root / "worker.json").unlink(missing_ok=True)
+            self._health(root, state)
+
+    @staticmethod
+    def _health(root, state):
+        installer._collect(root)
+        supervisor = installer.Supervisor(root)
+        try:
+            supervisor.load(state)
+        finally:
+            supervisor.close()
+            (root / "worker.json").unlink(missing_ok=True)
 
     def release(self, plan, versions):
         self.quiesce(plan)
         self.verify(plan, versions)
         self.close()
+
+
+class StoppedProbeBackend(_InstallerPlanBackend):
+    """Operate on dedicated, stopped synthetic installer probes."""
+
+    def _validate_installation(self, instance, root, state):
+        if not state["probe"]:
+            raise PlanError("The offline adapter requires a synthetic installer probe.")
+
+    def _markers(self):
+        return "empty-probe", "loopback-probe"
+
+
+class InstalledReleaseBackend(_InstallerPlanBackend):
+    """Switch one stopped installer bundle under its live SQL maintenance gate."""
+
+    def __init__(self, instance, root, cache, catalog, authority, *,
+                 qualifies, authorize, rules, authorize_rules):
+        if (not isinstance(cache, FilePackageCache) or catalog._runtime != "catalog"
+                or catalog._gate is None or authority._runtime != "authority"
+                or catalog._identity == authority._identity or not callable(qualifies)):
+            raise PlanError("Use a verified SQL installation and its private release cache.")
+        self.instance = instance
+        self.catalog, self.authority = catalog, authority
+        self.gate = catalog._gate
+        self.effects = self.gate.path.with_name(self.gate.path.name + ".packages")
+        self.qualifies = qualifies
+        super().__init__({instance: root}, cache, authorize=authorize,
+                         allow_artifact=self._approved, rules=rules, authorize_rules=authorize_rules)
+        root = self.roots[instance]
+        if (self.gate.path.is_relative_to(root) or cache.directory.is_relative_to(root)
+                or root.is_relative_to(cache.directory)):
+            raise PlanError("Keep the maintenance gate and release cache outside the installer root.")
+        self._installed(instance)
+
+    def _validate_installation(self, instance, root, state):
+        if state["probe"]:
+            raise PlanError("Use the existing synthetic probe backend for probe roots.")
+        expected = {"CRAFT_MAINTENANCE_GATE": str(self.gate.path),
+                    "CRAFT_DB": self.catalog._database, "CRAFT_DB_ID": self.catalog._identity,
+                    "CRAFT_AUTH_DB": self.authority._database, "CRAFT_AUTH_DB_ID": self.authority._identity}
+        if any(os.environ.get(key) != value for key, value in expected.items()):
+            raise PlanError("The application environment does not match the gated SQL installation.")
+
+    def _markers(self):
+        # LiveMaintenanceBackend pins the actual SQL state. The installer
+        # observation binds the software slot to those same two stores.
+        return self.catalog._identity, self.authority._identity
+
+    def _approved(self, instance, artifact):
+        settings = self.observe(instance).settings
+        if self.qualifies(artifact, settings) is not True:
+            raise PlanError("No compatible, gate-aware release is approved for the current settings.")
+
+    def _verify_slot(self, instance):
+        root, state = self._installed(instance)
+        slot = installer._slot(root, state["current"]["slot"])
+        verify_slot(root, slot, installer.read(root / "installation.json"), _mounts())
+
+    @contextmanager
+    def _effect_log(self, *, write=False):
+        path = self.effects
+        try:
+            if write:
+                try:
+                    os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+                except FileExistsError:
+                    pass
+            info = path.lstat()
+        except FileNotFoundError:
+            yield None
+            return
+        if (_identity(info)[0] != "file"
+                or os.name == "posix" and (info.st_mode & 0o077 or info.st_uid != os.geteuid())):
+            raise PlanError("Use private local storage for the installer operation receipts.")
+        pending = path.with_name(path.name + "-journal")
+        if (pending.exists() or pending.is_symlink()) and _identity(pending.lstat())[0] != "file":
+            raise PlanError("The installer operation receipt journal is unavailable.")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)) as db, db:
+            db.execute("PRAGMA synchronous=FULL")
+            if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+                raise PlanError("Use rollback journaling for installer operation receipts.")
+            if write:
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS operations (
+                        owner TEXT NOT NULL, operation TEXT NOT NULL, mode TEXT NOT NULL,
+                        before TEXT NOT NULL, target TEXT NOT NULL, after TEXT,
+                        PRIMARY KEY (owner, operation, mode)
+                    )
+                """)
+            yield db
+
+    def _receipt(self, db, operation, mode):
+        return db.execute("SELECT before, target, after FROM operations "
+                          "WHERE owner=? AND operation=? AND mode=?",
+                          (self.owners[self.instance], operation, mode)).fetchone()
+
+    def effect(self, step, current, origin, operation):
+        with self._sealed(operation.partition(":")[0]), self._effect_log() as db:
+            forward = self._receipt(db, operation, "forward") if db is not None else None
+            rollback = self._receipt(db, operation, "rollback") if db is not None else None
+        if current == origin and not (rollback or forward and forward[2] is not None):
+            return "untouched"
+        origin_digest = installer._digest(asdict(origin))
+        current_digest = installer._digest(asdict(current))
+        if not forward or forward[:2] != (origin_digest, step.after.artifact) or not forward[2]:
+            return "unknown"
+        if current.release == step.after.artifact and current_digest == forward[2] and not (
+                rollback and rollback[2]):
+            return "requires-rollback"
+        if (current.release == step.before.artifact
+                and rollback == (forward[2], step.before.artifact, current_digest)):
+            return "restored"
+        return "unknown"
+
+    def authorize(self, plan, approval):
+        if tuple(name for name, _ in plan.baseline) != (self.instance,):
+            raise PlanError("Use one installed bundle per live installer plan.")
+        super().authorize(plan, approval)
+
+    @contextmanager
+    def _sealed(self, key, fingerprint=None):
+        with self.gate._held(key, fingerprint) as observations:
+            if (not observations or set(observations) != {self.instance}
+                    or observations[self.instance]["catalog"] != self.catalog._identity
+                    or observations[self.instance]["authority"] != self.authority._identity):
+                raise PlanError("The installed release requires its sealed SQL maintenance boundary.")
+            yield
+
+    def quiesce(self, plan):
+        with self._sealed(plan.key, plan.fingerprint):
+            super().quiesce(plan)
+
+    def check(self, step, current, target, *, mode, operation, origin):
+        self._verify_slot(step.instance)
+        super().check(step, current, target, mode=mode, operation=operation, origin=origin)
+        if mode == "prepare-rollback" and self._held == operation.partition(":")[0]:
+            with self._sealed(self._held):
+                self._health(*self._installed(step.instance))
+
+    def switch(self, step, current, target, *, mode, operation, origin):
+        key = operation.partition(":")[0]
+        if self._held != key:
+            raise PlanError("The installer control lock is required for a package switch.")
+        with self._sealed(key):
+            self._verify_slot(step.instance)
+            before = installer._digest(asdict(current))
+            expected = (before, target.artifact, None)
+            owner = self.owners[step.instance]
+            with self._effect_log(write=True) as db:
+                prior = self._receipt(db, operation, mode)
+                if prior is None:
+                    db.execute("INSERT INTO operations VALUES (?,?,?,?,?,NULL)",
+                               (owner, operation, mode, before, target.artifact))
+                elif prior != expected:
+                    raise PlanError("The installer operation receipt does not match the requested switch.")
+            super().switch(step, current, target, mode=mode, operation=operation, origin=origin)
+            after = self.observe(step.instance)
+            if after.release != target.artifact or after.confirmed_state != current.confirmed_state:
+                raise PlanError("The installed target could not be confirmed.")
+            with self._effect_log(write=True) as db:
+                if self._receipt(db, operation, mode) != expected:
+                    raise PlanError("The installer operation receipt changed during the switch.")
+                db.execute("UPDATE operations SET after=? WHERE owner=? AND operation=? AND mode=?",
+                           (installer._digest(asdict(after)), owner, operation, mode))
+
+    def verify(self, plan, versions):
+        with self._sealed(plan.key, plan.fingerprint):
+            self._verify_slot(self.instance)
+            super().verify(plan, versions)
+
+    def release(self, plan, versions):
+        # Keep the control lock until the caller exits the backend context,
+        # after the outer maintenance gate has durably reopened.
+        self.verify(plan, versions)

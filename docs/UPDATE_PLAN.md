@@ -6,6 +6,8 @@ its Shared package. The installer adapter exercises this workflow on dedicated,
 stopped [offline probes](INSTALL.md#check-the-packages-without-operator-data).
 For managed SQL catalogs on one application host, a live adapter provides the
 traffic gate and verifies the data and rights that must survive a version switch.
+`InstalledReleaseBackend` uses that gate to switch one existing, stopped
+installer bundle from its verified local package cache.
 
 ## Preview and approve the plan
 
@@ -92,7 +94,7 @@ settings operation. The backend supplies current pause and pin settings.
 
 Provision `MaintenanceGate.create(path, catalog_ids)` once from
 `craft_app.update_plan_live`, using the actual SQL catalog store IDs.
-Keep the gate and coordinator journal on durable, operator-controlled local
+Keep the gate, its `.packages` receipt database and the coordinator journal on durable, operator-controlled local
 storage outside the installation slots and SQL backups. Protect the directory
 with a restrictive ACL on Windows or private ownership and permissions on
 Linux. Reopen the existing gate with `MaintenanceGate(path)` after a restart.
@@ -105,7 +107,7 @@ offered for a return. Application admission fails closed when the configured
 gate is missing, unregistered or unreadable.
 
 Wrap the package and configuration backend with
-`LiveMaintenanceBackend(gate, deployment, catalogs, check_protection=verify_rights)`.
+`LiveMaintenanceBackend(gate, deployment, catalogs, check_protection=evidence)`.
 Map each changed instance to its `(catalog_store, rights)` pair. Components
 that serve the same catalog can share its binding. The package backend
 authorizes and checks the exact target and its return path, proves current
@@ -113,14 +115,29 @@ schema and configuration compatibility, and verifies the installed release
 and health. It must keep its own package transitions exclusive and handle a
 repeated quiesce or release call during recovery.
 
-`verify_rights(instance, current_rights)` receives the pinned durable
-decisions from the separate SQL authority. It returns `True` only when
-independently maintained evidence confirms the current authority, grants,
-denials and retirements. Obtain that evidence outside the selected package
-and restored catalog. Keep it current through authorized rights changes. A
-stored backup or its historical authority copy cannot establish current
-permission. Verification runs again with the authority pinned through the
-opening transaction.
+For installed bundles use `SqlProtectionEvidence` from
+`craft_app.update_plan_protection`. Assign a dedicated protection database
+with its own registered UUID and operator credentials. Construct
+`SqlProtectionEvidence(read_receipts, database=..., evidence_id=...)`, with
+a fresh connection per call. Provision once with `evidence.initialize(setup)`
+in the empty database. Give the controller's receipt login only `CONNECT`
+and `SELECT` on `dbo.craft_protection_identity` and
+`dbo.craft_protection_receipts`. Keep that login out of the application
+environment. Give the independent policy operator's writer the same reads
+and `INSERT` and `UPDATE` on the receipts table. The application login
+needs access only to its catalog and authority databases.
+
+After review, use `evidence.confirm(writer, authority_store_id, approved_policy)`
+with the current issuer, revision, grants, retirements and any memberships,
+groups, denials and validity rules. Derive `approved_policy` from the
+independently authorized policy record. Keep the receipt database outside
+the catalog and authority restore boundary. A confirmation of the same
+revision is idempotent when its decisions match. An issuer replacement or
+revision rewind requires separate reconciliation. Keep receipts current
+through authorized rights changes. Missing or divergent confirmation blocks
+the plan. The gate pins the separate SQL authority, receipt and catalog
+through opening. Other trusted deployment backends may implement their own
+affirmative `verify_rights(instance, current_rights)` verification.
 
 The adapter waits for admitted application operations to finish before
 closing traffic. It records the sealed catalog identities and exact SQL
@@ -138,6 +155,41 @@ The adapter holds the metadata rows stable across software switches and
 requires each target to support the existing SQL contract. After any operator
 reconciliation, resume the same plan with the gate still closed. Keep current
 rights, established generations and the recorded outcome when retrying.
+
+### Switch an installed bundle
+
+Use the installer to provision the initial release. Stop its supervisor and
+give the controller exclusive access to the private installer root. Provide
+the same catalog and authority configuration that the supervised application
+will use, including the gate path and both enrolled store IDs. Keep this
+configuration stable for the controller call and for subsequent starts.
+The installed-bundle adapter starts temporary supervised workers with the
+operator's existing runtime settings for installer and readiness checks.
+The workers stop after those checks. Start the selected generation with the
+normal installer service command after the controller returns successfully.
+
+Stage both target and return bundles in a separate `FilePackageCache`. Use
+one bundle as one planner instance. Pass `InstalledReleaseBackend` the
+instance, installer root, cache, live catalog store and live authority
+store. Supply an operator-controlled `qualifies(artifact, settings)`
+function. Return `True` only for an approved artifact qualified for the
+exact installer configuration digest, the existing SQL contract and the
+configured gate. Use the backend's `observe(instance).settings` to identify
+the recorded configuration. Requalify earlier artifacts when current
+settings or the supported contract change. Provide the current version rules
+and exact plan and rule authorization callbacks.
+
+Use a context per `execute` or `resume` call so the installer control lock
+outlives the gate commit. The controller records the intent and confirmed
+installer observation for each package switch in the gate's `.packages`
+database. After an interruption it checks those receipts against the
+observed installer generation. A changed slot without a matching completion
+receipt leaves recovery blocked for reconciliation. The adapter verifies the
+cached manifest, installed slot seal and supervised startup using the
+existing installer. It carries the current installer settings forward
+without changing the SQL schema. The same qualification and readiness
+checks apply to rollback. Use a single application host and a stopped
+installer-managed bundle with compatible releases.
 
 ## Select and retain installation packages
 
@@ -184,5 +236,6 @@ synthetic probe roots. It confirms local state and receipt identities,
 locks the installer roots, uses the installer to provision the selected
 bundles and verifies readiness on stopped roots. Its entire package bundle
 is one managed instance. It keeps roots stopped when releasing the
-maintenance locks. Use the live adapter with an independently verified
-package backend when a plan needs to preserve an actual SQL catalog.
+maintenance locks. Use `InstalledReleaseBackend` with
+`SqlProtectionEvidence` when switching a stopped installer-managed bundle
+that serves an actual SQL catalog.

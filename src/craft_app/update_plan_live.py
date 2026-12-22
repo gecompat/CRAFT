@@ -12,6 +12,7 @@ from uuid import UUID
 from .service import _authority
 from .store import _encode
 from .update_plan import PlanError
+from .update_plan_protection import SqlProtectionEvidence
 
 
 class MaintenanceGate:
@@ -192,11 +193,13 @@ def _digest(state):
 class LiveMaintenanceBackend:
     """Preserve live SQL catalog data under a trusted, software-only package adapter.
 
-    check_protection must return True after verifying the current pinned
-    rights against independent evidence.
+    SqlProtectionEvidence pins independent receipts through gate release.
+    Other trusted deployments may supply an affirmative verification callback.
     """
 
     def __init__(self, gate, deployment, catalogs, *, check_protection):
+        from .update_plan_installer import InstalledReleaseBackend
+
         self.gate = gate
         self.deployment = deployment
         self.catalogs = dict(catalogs)
@@ -212,8 +215,15 @@ class LiveMaintenanceBackend:
             if (catalog_stores.setdefault(catalog._identity, catalog) is not catalog
                     or authority_stores.setdefault(rights.store._identity, rights.store) is not rights.store):
                 raise PlanError("Shared catalog bindings must use the same SQL store handles.")
-        if catalog_stores.keys() & authority_stores.keys() or not callable(check_protection):
+        if (catalog_stores.keys() & authority_stores.keys()
+                or not (isinstance(check_protection, SqlProtectionEvidence) or callable(check_protection))):
             raise PlanError("Independent live protection evidence is required.")
+        if isinstance(deployment, InstalledReleaseBackend):
+            binding = self.catalogs.get(deployment.instance)
+            if (not isinstance(check_protection, SqlProtectionEvidence)
+                    or binding is None or binding[0] is not deployment.catalog
+                    or binding[1].store is not deployment.authority):
+                raise PlanError("Bind the installed bundle to its SQL stores and independent SQL evidence.")
 
     def authorize(self, plan, approval):
         self._affected(plan)
@@ -238,7 +248,7 @@ class LiveMaintenanceBackend:
     def _pin(self, names, expected=None):
         with ExitStack() as stack:
             evidence = {}
-            pins = {}
+            pins, proofs = {}, {}
             # Authority before catalog, matching request admission. One pin per
             # store identity even when several software components share it.
             for name in names:
@@ -250,7 +260,15 @@ class LiveMaintenanceBackend:
             for name in names:
                 catalog, rights = self.catalogs[name]
                 current = pins[rights.store._identity]
-                if self.check_protection(name, current) is not True:
+                verifier = self.check_protection
+                if isinstance(verifier, SqlProtectionEvidence):
+                    pair = catalog._identity, rights.store._identity
+                    if pair not in proofs:
+                        proofs[pair] = stack.enter_context(verifier.pin(rights.store, current, catalog=catalog))
+                    confirmed = proofs[pair]
+                else:
+                    confirmed = verifier(name, current)
+                if confirmed is not True:
                     raise PlanError(f"Current protection could not be confirmed for {name}.")
                 if catalog._identity not in pins:
                     pins[catalog._identity] = stack.enter_context(catalog._pinned(verify=True))
