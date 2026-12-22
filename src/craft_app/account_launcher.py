@@ -1,0 +1,98 @@
+"""Use local accounts and administrative recovery at a trusted local terminal."""
+
+import argparse
+from getpass import getpass, GetPassWarning
+import sys
+import warnings
+
+from .__main__ import _open_authority, _run_local_client, _session
+from .accounts import LocalAccounts
+
+
+def _private_password(prompt):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", GetPassWarning)
+        return getpass(prompt)
+
+
+def _new_password():
+    password = _private_password("New password: ")
+    if password != _private_password("Confirm new password: "):
+        raise ValueError("Passwords differ")
+    return password
+
+
+def _launch(args):
+    def authenticate(rights):
+        accounts = LocalAccounts.for_launcher(rights)
+        if args.login is None:
+            return accounts.sign_in_from_os()
+        return accounts.sign_in(args.login, _private_password("Password: "))
+
+    catalog, token = _session(args.knowledge, authenticate=authenticate)
+    _run_local_client(args.transport, catalog, token)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    actions = parser.add_subparsers(dest="action", required=True)
+
+    setup = actions.add_parser("setup", help="Create the first local administrator",
+                               allow_abbrev=False)
+    setup.add_argument("login")
+    setup.add_argument("display_name")
+    setup.add_argument("--separate-admin", action="store_true")
+
+    add = actions.add_parser("add", help="Create a local account with no content access",
+                             allow_abbrev=False)
+    add.add_argument("login")
+    add.add_argument("display_name")
+    add.add_argument("--administrator", required=True)
+
+    link = actions.add_parser("link-os", help="Enable native sign-in for a local account",
+                              allow_abbrev=False)
+    link.add_argument("login")
+    link.add_argument("--replace-link", action="store_true")
+
+    launch = actions.add_parser("launch", help="Start a local client", allow_abbrev=False)
+    launch.add_argument("transport", choices=("mcp", "portal"))
+    launch.add_argument("--login", help="Choose local password sign-in")
+    launch.add_argument("--knowledge", action="store_true")
+
+    enable = actions.add_parser("enable-recovery", help="Enroll local administrative recovery",
+                                allow_abbrev=False)
+    enable.add_argument("login")
+    enable.add_argument("--adopt-legacy-admin", action="store_true")
+
+    recover = actions.add_parser("recover-admin", help="Restore local administrative access",
+                                 allow_abbrev=False)
+    recover.add_argument("login")
+
+    args = parser.parse_args(argv)
+    if args.action == "launch":
+        _launch(args)
+        return
+
+    rights, _ = _open_authority()
+    accounts = LocalAccounts.for_launcher(rights)
+    if args.action == "setup":
+        accounts.provision(args.login, args.display_name, _new_password(), first=True,
+                           separate_admin=args.separate_admin, enable_recovery=True)
+    elif args.action == "add":
+        administrator = (args.administrator, _private_password("Administrator password: "))
+        accounts.provision(args.login, args.display_name, _new_password(), admin=administrator)
+    elif args.action == "link-os":
+        accounts.link_os(args.login, _private_password("Password: "), replace_link=args.replace_link)
+    elif args.action == "enable-recovery":
+        accounts.enable_admin_recovery(args.login, _private_password("Administrator password: "),
+                                       adopt_legacy_admin=args.adopt_legacy_admin)
+    else:
+        accounts.recover_admin(args.login, _new_password())
+    print("Local account operation completed.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        sys.exit("Local account operation failed: " + type(error).__name__)

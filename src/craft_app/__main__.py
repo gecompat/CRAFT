@@ -54,26 +54,35 @@ def knowledge_service(catalog):
                             os.environ["CRAFT_DOMAIN"], os.environ["CRAFT_CUSTOMER"])
 
 
-def _session(knowledge):
-    token = os.environ["CRAFT_TOKEN"]
-    catalog_name, authority_name = os.environ["CRAFT_DB"], os.environ["CRAFT_AUTH_DB"]
-    catalog_id, authority_id = os.environ["CRAFT_DB_ID"], os.environ["CRAFT_AUTH_DB_ID"]
-    if catalog_name == authority_name:
-        raise ValueError("Separate SQL databases required")
+def _open_authority():
+    authority_name = os.environ["CRAFT_AUTH_DB"]
     connect_authority = connection_factory(authority_name)
-    auth_store = Store.open(connect_authority, database=authority_name, store_id=authority_id,
-                            role="authority")
+    auth_store = Store.open(connect_authority, database=authority_name,
+                            store_id=os.environ["CRAFT_AUTH_DB_ID"], role="authority")
+    return Rights(auth_store), connect_authority
+
+
+def _session(knowledge, *, authenticate=None):
+    token = os.environ["CRAFT_TOKEN"] if authenticate is None else None
+    catalog_name = os.environ["CRAFT_DB"]
+    catalog_id = os.environ["CRAFT_DB_ID"]
+    if catalog_name == os.environ["CRAFT_AUTH_DB"]:
+        raise ValueError("Separate SQL databases required")
+    auth, connect_authority = _open_authority()
+    auth_store = auth.store
     catalog_store = Store.open(connection_factory(catalog_name), database=catalog_name,
                                store_id=catalog_id, role="catalog")
     if catalog_store._identity == auth_store._identity:
         raise ValueError("Separate SQL store identities required")
-    auth = Rights(auth_store)
-    auth.check(token)
+    if authenticate is None:
+        auth.check(token)
     catalog = Catalog(catalog_store, auth,
                       os.environ["CRAFT_SOURCE"], load_model(),
                       SqlGovernor(connect_authority, verify=auth_store._verify_connection))
     if knowledge:
         catalog = knowledge_service(catalog)
+    if authenticate is not None:
+        token = authenticate(auth)
     return catalog, token
 
 
@@ -112,6 +121,15 @@ def _configured(server, supervised):
         worker.join()
 
 
+def _run_local_client(transport, catalog, token):
+    if transport == "mcp":
+        mcp.run(catalog, token)
+    else:
+        with portal.serve(catalog, token, local_sign_out=True) as server:
+            print("Local portal http://127.0.0.1:%d" % server.server_port, flush=True)
+            server.serve_forever()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("transport", choices=("mcp", "portal"))
@@ -139,12 +157,7 @@ def main():
     if args.supervised or args.probe:
         parser.error("Supervision and package probes require a configured portal.")
     catalog, token = _session(args.knowledge)
-    if args.transport == "mcp":
-        mcp.run(catalog, token)
-    else:
-        with portal.serve(catalog, token, local_sign_out=True) as server:
-            print("Local portal http://127.0.0.1:%d" % server.server_port, flush=True)
-            server.serve_forever()
+    _run_local_client(args.transport, catalog, token)
 
 
 if __name__ == "__main__":

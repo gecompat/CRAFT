@@ -10,7 +10,8 @@ from cryptography.exceptions import InvalidKey
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from .authority import resolve_session
-from .service import digest
+from .os_identity import native_os_identity, native_recovery_host
+from .service import _authority, digest
 
 
 _LOGIN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
@@ -79,6 +80,11 @@ class LocalAccounts:
         self._rights = rights
         self._verified_os_identity = verified_os_identity
 
+    @classmethod
+    def for_launcher(cls, rights):
+        """Enable native proof only in a local process launched by the user."""
+        return cls(rights, verified_os_identity=native_os_identity)
+
     def _commit(self, operation):
         for _ in range(5):
             version, state = self._rights.store.load()
@@ -90,8 +96,15 @@ class LocalAccounts:
             return result
         raise RuntimeError("Could not confirm local account operation")
 
-    def provision(self, login, display_name, password, *, first=False):
+    def provision(self, login, display_name, password, *, first=False, separate_admin=False,
+                  enable_recovery=False, admin=None):
         """Trusted operator setup. Create a stable actor with no document grants."""
+        if (separate_admin or enable_recovery) and not first:
+            raise ValueError("Recovery and a separate administrator require first setup")
+        if first and admin is not None:
+            raise ValueError("First setup cannot use a prior administrator")
+        recovery_host = self._recovery_host() if enable_recovery else None
+        admin_credentials = self._credentials(*admin) if admin is not None else None
         name = _login(login)
         if (type(display_name) is not str or not 1 <= len(display_name) <= 128
                 or not display_name.isprintable() or display_name != display_name.strip()):
@@ -100,6 +113,8 @@ class LocalAccounts:
         actor = uuid4().hex
 
         def enroll(version, state):
+            if admin_credentials is not None:
+                self._administrator(state, *admin_credentials)
             accounts = state.setdefault("local_accounts", {})
             if (first and accounts) or any(entry["login"] == name for entry in accounts.values()):
                 raise ValueError("Local account already exists")
@@ -107,6 +122,11 @@ class LocalAccounts:
                 raise RuntimeError("Could not allocate a local account identity")
             self._rights._set_grants(version, state, actor, [])
             accounts[actor] = {"login": name, "display_name": display_name, "password": credential}
+            if first:
+                accounts[actor].update(administrator=True, admin_only=bool(separate_admin))
+            if recovery_host is not None:
+                state["local_recovery_host"] = recovery_host
+                self._record_recovery(state, actor, "enable")
             return actor
 
         return self._commit(enroll)
@@ -123,7 +143,9 @@ class LocalAccounts:
         name, password = self._credentials(login, password)
 
         def authenticate(_version, state):
-            actor, _ = _authenticated(state, name, password)
+            actor, account = _authenticated(state, name, password)
+            if account.get("admin_only"):
+                raise PermissionError("Local sign-in denied")
             if replace is not None:
                 previous, *_ = resolve_session(state, replace, self._rights.store.now())
                 if previous not in state["local_accounts"]:
@@ -144,17 +166,28 @@ class LocalAccounts:
         except Exception:
             raise PermissionError("Confirmed operating system identity required") from None
 
-    def link_os(self, login, password):
+    @staticmethod
+    def _revoke_account_sessions(state, actor):
+        sessions = state.get("sessions", {})
+        for ticket in [ticket for ticket, session in sessions.items() if session["actor"] == actor]:
+            del sessions[ticket]
+
+    def link_os(self, login, password, *, replace_link=False):
         """Link or resume the exact verified OS identity after fresh password verification."""
         name, password = self._credentials(login, password)
 
         def link(_version, state):
             actor, account = _authenticated(state, name, password)
+            if account.get("admin_only"):
+                raise PermissionError("Operating system sign-in unavailable")
             anchor = self._os_anchor()
-            if (account.get("os_anchor", anchor) != anchor or any(
-                    other != actor and entry.get("os_anchor") == anchor
+            changed = account.get("os_anchor", anchor) != anchor
+            if ((changed and not replace_link) or any(other != actor
+                    and entry.get("os_anchor") == anchor
                     for other, entry in state["local_accounts"].items())):
                 raise PermissionError("Conflicting operating system identity")
+            if changed:
+                self._revoke_account_sessions(state, actor)
             account.update(os_anchor=anchor, automatic=True)
 
         self._commit(link)
@@ -165,8 +198,74 @@ class LocalAccounts:
             anchor = self._os_anchor()
             matches = [(actor, account) for actor, account in state.get("local_accounts", {}).items()
                        if account.get("os_anchor") == anchor]
-            if len(matches) != 1 or matches[0][1].get("automatic") is not True:
+            if (len(matches) != 1 or matches[0][1].get("automatic") is not True
+                    or matches[0][1].get("admin_only")):
                 raise PermissionError("Operating system sign-in unavailable")
             return self._rights._issue_session(state, matches[0][0])
 
         return self._commit(authenticate)
+
+    @staticmethod
+    def _administrator(state, login, password):
+        actor, account = _authenticated(state, login, password)
+        if account.get("administrator") is not True:
+            raise PermissionError("Confirmed local administrator required")
+        return actor
+
+    @staticmethod
+    def _recovery_host():
+        return digest(native_recovery_host().encode("ascii"))
+
+    def enable_admin_recovery(self, login, password, *, adopt_legacy_admin=False):
+        """Bind recovery to this elevated host and an existing local administrator."""
+        host = self._recovery_host()
+        name, password = self._credentials(login, password)
+
+        def enroll(_version, state):
+            _authority(state)
+            actor, account = _authenticated(state, name, password)
+            accounts = state["local_accounts"]
+            if account.get("administrator") is not True:
+                if not adopt_legacy_admin or any(
+                        entry.get("administrator") is True for entry in accounts.values()):
+                    raise PermissionError("Confirmed local administrator required")
+                account["administrator"] = True
+            if state.get("local_recovery_host", host) != host:
+                raise PermissionError("Recovery is bound to another installation host")
+            state["local_recovery_host"] = host
+            self._record_recovery(state, actor, "enable")
+
+        self._commit(enroll)
+
+    def _record_recovery(self, state, actor, action):
+        state.setdefault("local_recovery_events", []).append({
+            "actor": actor, "action": action, "time": self._rights.store.now(),
+        })
+
+    def recover_admin(self, login, new_password):
+        """Restore administrative operations through the enrolled OS host."""
+        host = self._recovery_host()
+        name = _login(login)
+        password = _password(new_password)
+        credential = None
+
+        def recover(_version, state):
+            nonlocal credential
+            _authority(state)
+            if state.get("local_recovery_host") != host:
+                raise PermissionError("Administrative recovery unavailable on this installation host")
+            matches = [(actor, account) for actor, account in state.get("local_accounts", {}).items()
+                       if account["login"] == name and account.get("administrator") is True]
+            if len(matches) != 1:
+                raise PermissionError("Designated local administrator required")
+            actor, account = matches[0]
+            if actor not in state["grants"]:
+                raise PermissionError("Unconfirmed administrator identity")
+            if credential is None:
+                credential = _credential(password)
+            account.update(password=credential, admin_only=True, automatic=False)
+            self._revoke_account_sessions(state, actor)
+            self._record_recovery(state, actor, "recover")
+            return actor
+
+        return self._commit(recover)

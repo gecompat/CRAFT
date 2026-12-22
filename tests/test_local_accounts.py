@@ -206,6 +206,14 @@ class LocalAccountTests(unittest.TestCase):
                                 return response.status, json.load(response)
 
                         query = {"query": "preview", "mode": "exact"}
+                        client.request("POST", "/recover-admin", "{}", {
+                            "Authorization": "Bearer " + token, "Origin": origin,
+                            "Content-Type": "application/json",
+                            "X-OS-User": "synthetic", "X-OS-Process": "1234",
+                        })
+                        with client.getresponse() as response:
+                            self.assertEqual(response.status, 404)
+                            response.read()
                         status, result = post("/search", query)
                         self.assertEqual(status, 200)
                         target = {"anchor": result["hits"][0]["anchor"]}
@@ -230,3 +238,30 @@ class LocalAccountTests(unittest.TestCase):
                 finally:
                     server.shutdown()
                     worker.join()
+
+    def test_recovery_revokes_new_previews_at_the_request_boundary(self):
+        host = "synthetic-installation"
+        with patch("craft_app.accounts.native_recovery_host", return_value=host):
+            actor = self.accounts.provision("reader-admin", "Reader Admin", _EXAMPLE_PASSWORD,
+                                            first=True, enable_recovery=True)
+        self.rights.change(actor, ["sample"])
+        token = self.accounts.sign_in("reader-admin", _EXAMPLE_PASSWORD)
+        with TemporaryDirectory() as area:
+            root = Path(area)
+            pdf = Canvas(str(root / "example.pdf"), invariant=1)
+            pdf.drawString(40, 720, "Sample protected preview")
+            pdf.save()
+            catalog = Catalog(Store(), self.rights, root, SyntheticModel())
+            catalog.ingest("sample", "example.pdf")
+            result = catalog.search(token, "preview", mode="exact")
+            anchor = result["hits"][0]["anchor"]
+
+            def recover_after_admission(stage):
+                if stage == "after_scope":
+                    with patch("craft_app.accounts.native_recovery_host", return_value=host):
+                        self.accounts.recover_admin("reader-admin", "Replacement admin passphrase")
+
+            catalog.checkpoint = recover_after_admission
+            self.assertIn("protected preview", catalog.open(token, anchor)["text"])
+            with self.assertRaises(PermissionError):
+                mcp.invoke(catalog, token, "open", {"anchor": anchor})
