@@ -1,12 +1,14 @@
 """Connect update plans to operator-controlled installer roots."""
 
 from contextlib import ExitStack, closing, contextmanager
+import ast
 from dataclasses import asdict
 import os
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 from typing import Callable, Mapping
+from zipfile import ZipFile
 
 from . import installer
 from ._installer_uninstall import _identity, _mounts, _slot as verify_slot
@@ -111,11 +113,17 @@ class _InstallerPlanBackend:
                 root, _ = self._installed(instance)
                 existing = "locks" in installer.read(root / "installation.json")
                 stack.enter_context(installer._lock(root / "control.lock", existing=existing))
-                self._installed(instance)
-                if installer._running(root) or (root / "request.json").exists():
-                    raise PlanError(f"Stop and reconcile the existing probe for {instance}.")
+                _, state = self._installed(instance)
+                self._confirm_control(plan, instance, root, state)
             self._stack = stack.pop_all()
             self._held = plan.key
+
+    def _confirm_control(self, plan, instance, root, state):
+        if installer._running(root) or (root / "request.json").exists():
+            raise PlanError(f"Stop and reconcile the existing probe for {instance}.")
+
+    def _control(self, root, args, supervisor):
+        installer._control(root, args, supervisor)
 
     def switch(self, step, current, target, *, mode, operation, origin):
         if self._held != operation.partition(":")[0]:
@@ -128,7 +136,7 @@ class _InstallerPlanBackend:
                                    manifest=bundle.manifest, config=None, confirm_proxy=False)
             supervisor = installer.Supervisor(root)
             try:
-                installer._control(root, args, supervisor)
+                self._control(root, args, supervisor)
             except installer.InstallationError:
                 raise PlanError(f"The installer could not switch the probe for {step.instance}.") from None
             finally:
@@ -191,10 +199,10 @@ class StoppedProbeBackend(_InstallerPlanBackend):
 
 
 class InstalledReleaseBackend(_InstallerPlanBackend):
-    """Switch one stopped installer bundle under its live SQL maintenance gate."""
+    """Switch one installer bundle under its live SQL maintenance gate."""
 
     def __init__(self, instance, root, cache, catalog, authority, *,
-                 qualifies, authorize, rules, authorize_rules):
+                 qualifies, authorize, rules, authorize_rules, live_supervisor=False):
         if (not isinstance(cache, FilePackageCache) or catalog._runtime != "catalog"
                 or catalog._gate is None or authority._runtime != "authority"
                 or catalog._identity == authority._identity or not callable(qualifies)):
@@ -204,6 +212,9 @@ class InstalledReleaseBackend(_InstallerPlanBackend):
         self.gate = catalog._gate
         self.effects = self.gate.path.with_name(self.gate.path.name + ".packages")
         self.qualifies = qualifies
+        self.live_supervisor = live_supervisor
+        self._supervision = None
+        self._supervisor_binding = None
         super().__init__({instance: root}, cache, authorize=authorize,
                          allow_artifact=self._approved, rules=rules, authorize_rules=authorize_rules)
         root = self.roots[instance]
@@ -215,6 +226,8 @@ class InstalledReleaseBackend(_InstallerPlanBackend):
     def _validate_installation(self, instance, root, state):
         if state["probe"]:
             raise PlanError("Use the existing synthetic probe backend for probe roots.")
+        if self.live_supervisor and "knowledge" in state["current"]["config"].get("modules", ()):
+            raise PlanError("Sealed SQL portal readiness requires a base portal without Knowledge enabled.")
         expected = {"CRAFT_MAINTENANCE_GATE": str(self.gate.path),
                     "CRAFT_DB": self.catalog._database, "CRAFT_DB_ID": self.catalog._identity,
                     "CRAFT_AUTH_DB": self.authority._database, "CRAFT_AUTH_DB_ID": self.authority._identity}
@@ -230,6 +243,25 @@ class InstalledReleaseBackend(_InstallerPlanBackend):
         settings = self.observe(instance).settings
         if self.qualifies(artifact, settings) is not True:
             raise PlanError("No compatible, gate-aware release is approved for the current settings.")
+
+    @contextmanager
+    def _bundle(self, instance, target):
+        with super()._bundle(instance, target) as bundle:
+            if self.live_supervisor:
+                manifest = installer.read(bundle.manifest)
+                name, = (name for name in manifest["wheels"] if name.startswith("craft_evidence-"))
+                with ZipFile(bundle.wheelhouse / name) as wheel:
+                    entry = wheel.getinfo("craft_app/__main__.py")
+                    if entry.file_size > 256 * 1024:
+                        raise PlanError("The approved bundle's sealed SQL readiness could not be verified.")
+                    module = ast.parse(wheel.read(entry))
+                declarations = [item.value for item in module.body if isinstance(item, ast.Assign)
+                                and any(isinstance(name, ast.Name) and name.id == "MAINTENANCE_READINESS"
+                                        for name in item.targets)]
+                if (len(declarations) != 1 or not isinstance(declarations[0], ast.Constant)
+                        or declarations[0].value != "sealed-sql-v1"):
+                    raise PlanError("The target and return bundles must support sealed SQL readiness.")
+            yield bundle
 
     def _verify_slot(self, instance):
         root, state = self._installed(instance)
@@ -265,6 +297,12 @@ class InstalledReleaseBackend(_InstallerPlanBackend):
                         owner TEXT NOT NULL, operation TEXT NOT NULL, mode TEXT NOT NULL,
                         before TEXT NOT NULL, target TEXT NOT NULL, after TEXT,
                         PRIMARY KEY (owner, operation, mode)
+                    )
+                """)
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS supervision (
+                        owner TEXT NOT NULL, plan TEXT NOT NULL, mode TEXT NOT NULL, binding TEXT,
+                        PRIMARY KEY (owner, plan)
                     )
                 """)
             yield db
@@ -308,7 +346,55 @@ class InstalledReleaseBackend(_InstallerPlanBackend):
 
     def quiesce(self, plan):
         with self._sealed(plan.key, plan.fingerprint):
+            owner = self.owners[self.instance]
+            mode = "live" if self.live_supervisor else "stopped"
+            binding = installer._plan_binding(self.gate) if self.live_supervisor else None
+            with self._effect_log(write=True) as db:
+                row = db.execute("SELECT mode, binding FROM supervision WHERE owner=? AND plan=?",
+                                 (owner, plan.key)).fetchone()
+                if row is None:
+                    prior = db.execute("SELECT 1 FROM operations WHERE owner=? AND instr(operation,?)=1",
+                                       (owner, plan.key + ":")).fetchone()
+                    if prior and self.live_supervisor:
+                        raise PlanError("Resume the existing stopped-installer plan in its original mode.")
+                    db.execute("INSERT INTO supervision VALUES (?,?,?,?)", (owner, plan.key, mode, binding))
+                elif row != (mode, binding):
+                    raise PlanError("Resume with the original supervision mode and SQL binding.")
+            self._supervisor_binding = binding
             super().quiesce(plan)
+
+    def _confirm_control(self, plan, instance, root, state):
+        if not self.live_supervisor:
+            return super()._confirm_control(plan, instance, root, state)
+        if not installer._running(root) or (root / "request.json").exists():
+            raise PlanError("Start or reconcile the designated SQL update supervisor before proceeding.")
+        try:
+            request = {"instance": instance, "key": plan.key, "fingerprint": plan.fingerprint,
+                       "binding": self._supervisor_binding, "session": None}
+            request["session"] = installer._send(root, "status", state, None, plan=request)
+        except installer.InstallationError:
+            raise PlanError("The designated SQL update supervisor could not be confirmed.") from None
+        self._supervision = request
+
+    def _live_control(self, root):
+        if (self._held is None or self._supervision is None or not installer._running(root)
+                or (root / "request.json").exists()
+                or installer._plan_binding(self.gate) != self._supervision["binding"]):
+            raise PlanError("The running SQL update supervisor could not be reconciled.")
+        return self._supervision
+
+    def _control(self, root, args, supervisor):
+        if not self.live_supervisor:
+            return super()._control(root, args, supervisor)
+        installer._control(root, args, supervisor, plan=self._live_control(root))
+
+    def _health(self, root, state):
+        if not self.live_supervisor:
+            return super()._health(root, state)
+        try:
+            installer._send(root, "status", state, None, plan=self._live_control(root))
+        except installer.InstallationError:
+            raise PlanError("The current SQL update supervisor could not be confirmed healthy.") from None
 
     def check(self, step, current, target, *, mode, operation, origin):
         self._verify_slot(step.instance)

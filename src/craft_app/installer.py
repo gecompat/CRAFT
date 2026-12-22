@@ -345,13 +345,85 @@ def _safe_error(exc):
     return "Operation unavailable. Check files, permissions, configuration and wheel inventory."
 
 
+def _plan_binding(gate):
+    settings = [os.environ.get(name) for name in
+                ("CRAFT_HOST", "CRAFT_DB", "CRAFT_DB_ID", "CRAFT_AUTH_DB", "CRAFT_AUTH_DB_ID")]
+    info = gate.path.lstat()
+    if (not all(settings) or str(gate.path) != os.environ.get("CRAFT_MAINTENANCE_GATE")
+            or gate.path != gate.path.resolve() or not gate.path.is_file() or not info.st_ino):
+        raise InstallationError("The supervisor SQL configuration could not be confirmed.")
+    return _digest([str(gate.path), info.st_dev, info.st_ino, settings, os.environ.get("CRAFT_PORT", "1433")])
+
+
 class Supervisor:
     """The only component allowed to stop the portal it started."""
 
-    def __init__(self, root):
+    def __init__(self, root, plan_instance=None):
         self.root = root
         self.worker = None
         self.loaded = None
+        self.plan_instance = plan_instance
+        self.session = uuid4().hex if plan_instance else None
+        self.binding = None
+
+    def enable_plan(self, state):
+        if self.plan_instance is None:
+            return
+        from ._maintenance_gate import MaintenanceGate
+
+        if state["probe"]:
+            raise InstallationError("A synthetic probe cannot supervise a live SQL update plan.")
+        path = os.environ.get("CRAFT_MAINTENANCE_GATE")
+        if not path:
+            raise InstallationError("A coordinated supervisor requires its configured maintenance gate.")
+        self.gate = MaintenanceGate(path)
+        self.binding = _plan_binding(self.gate)
+
+    @contextmanager
+    def _plan(self, message):
+        request = message["plan"]
+        allowed = (None, self.session) if message["action"] == "status" else (self.session,)
+        if (self.binding is None or request["instance"] != self.plan_instance
+                or request["session"] not in allowed or request["binding"] != self.binding
+                or _plan_binding(self.gate) != self.binding):
+            raise InstallationError("The running supervisor does not match the SQL update plan.")
+        from .update_plan import PlanError
+
+        try:
+            with _lock(self.root / "control.lock", existing=True):
+                raise InstallationError("The SQL update requires its installer control lock.")
+        except Busy:
+            pass
+        try:
+            with self.gate._held(request["key"], request["fingerprint"]) as evidence:
+                marker = evidence.get(self.plan_instance) if evidence and len(evidence) == 1 else None
+                if (not marker or _plan_binding(self.gate) != self.binding
+                        or marker["catalog"] != os.environ["CRAFT_DB_ID"]
+                        or marker["authority"] != os.environ["CRAFT_AUTH_DB_ID"]):
+                    raise InstallationError("The supervisor requires its sealed SQL maintenance boundary.")
+                yield
+        except PlanError:
+            raise InstallationError("The supervisor requires its sealed SQL maintenance boundary.") from None
+
+    def _plan_operation(self, state, message):
+        with self._plan(message):
+            if message["action"] == "status":
+                config = state["current"]["config"]
+                _health(self.worker, _portal(config), config)
+            elif message["action"] == "plan-switch":
+                from ._installer_uninstall import _mounts, _slot as verify_slot
+
+                candidate = message["planned_candidate"]
+                _validate_state(self.root, candidate)
+                if (candidate["generation"] != state["generation"] + 1 or candidate["probe"]
+                        or candidate["previous"] != state["current"]
+                        or candidate["current"]["config"] != state["current"]["config"]):
+                    raise InstallationError("The SQL update may only switch the installed package.")
+                verify_slot(self.root, _slot(self.root, candidate["current"]["slot"]),
+                            read(self.root / "installation.json"), _mounts())
+                self.switch(state, candidate)
+            else:
+                raise InstallationError("Unsupported SQL update plan request.")
 
     def close(self):
         _close(self.worker)
@@ -406,14 +478,19 @@ class Supervisor:
                 state = _state(self.root)
                 if state != self.loaded or state["generation"] != message["generation"]:
                     raise InstallationError("Stale operation. Inspect current status.")
-                if message["action"] == "stop":
+                if "plan" in message:
+                    self._plan_operation(state, message)
+                    reply["plan_session"] = self.session
+                elif message["action"] == "stop":
                     self.close()
                     stop = True
                 elif message["action"] == "status":
                     config = state["current"]["config"]
                     _health(self.worker, _portal(config), config)
-                else:
+                elif message["action"] in {"update", "configure", "restart", "rollback"}:
                     self.switch(state, message["candidate"])
+                else:
+                    raise InstallationError("Unsupported supervisor request.")
             except Exception as exc:
                 reply["error"] = _safe_error(exc)
             _replace(self.root / "reply.json", reply)
@@ -422,13 +499,17 @@ class Supervisor:
                 return
 
 
-def _send(root, action, state, candidate):
+def _send(root, action, state, candidate, *, plan=None):
     request = root / "request.json"
     reply = root / "reply.json"
     nonce = uuid4().hex
-    _replace(request, {"id": nonce, "action": action, "candidate": candidate,
-                       "generation": state["generation"]})
-    end = time.monotonic() + 360
+    message = {"id": nonce, "action": action, "candidate": candidate, "generation": state["generation"]}
+    if plan is not None:
+        # A legacy supervisor sees only an ordinary status request or an
+        # invalid switch candidate. It cannot consume a planned package.
+        message.update(plan=plan, candidate=None, planned_candidate=candidate)
+    _replace(request, message)
+    end = time.monotonic() + (15 if plan is not None and action == "status" else 360)
     while request.exists():
         if (time.monotonic() > end or not _running(root)) and request.exists():
             raise InstallationError("Unconfirmed operation. Check supervisor and status before retrying.")
@@ -439,6 +520,12 @@ def _send(root, action, state, candidate):
         raise InstallationError("Unconfirmed reply. Reconcile current status.")
     if "error" in result:
         raise InstallationError(result["error"])
+    if plan is not None:
+        session = result.get("plan_session")
+        if (result.get("craft") != read(root / "installation.json")["craft"] or not _running(root)
+                or plan["session"] is not None and session != plan["session"]):
+            raise InstallationError("The SQL update supervisor could not be confirmed.")
+        return _id(session)
 
 
 def _candidate(root, state, args):
@@ -497,9 +584,11 @@ def _summary(root, state, running):
     }
 
 
-def _control(root, args, supervisor):
+def _control(root, args, supervisor, *, plan=None):
     running = _running(root)
     pending = root / "request.json"
+    if plan is not None and (not running or args.action != "update"):
+        raise InstallationError("The SQL update requires its running supervisor.")
     if not running:
         pending.unlink(missing_ok=True)
         (root / "worker.json").unlink(missing_ok=True)
@@ -528,7 +617,9 @@ def _control(root, args, supervisor):
             _unchanged(root, state)
             building = candidate["current"]["slot"] if args.action in {"install", "update"} else None
             _transaction(root, state, building, candidate)
-            if running:
+            if plan is not None:
+                _send(root, "plan-switch", state, candidate, plan=plan)
+            elif running:
                 _send(root, args.action, state, candidate)
             else:
                 supervisor.switch(state, candidate)
@@ -554,7 +645,7 @@ def execute(args):
     existing_locks = "locks" in read(root / "installation.json")
     if args.action == "install-component" and not existing_locks:
         raise InstallationError("Install optional components in a verified installer root.")
-    supervisor = Supervisor(root)
+    supervisor = Supervisor(root, getattr(args, "plan_instance", None))
     try:
         if args.action != "serve":
             with _lock(root / "control.lock", existing=existing_locks):
@@ -575,6 +666,7 @@ def execute(args):
                     (root / "request.json").unlink(missing_ok=True)
                     state = _state(root)
                     _collect(root)
+                    supervisor.enable_plan(state)
                     supervisor.load(state)
                 supervisor.run(stopping)
             finally:
@@ -596,6 +688,8 @@ def main():
         command = commands.add_parser(name, allow_abbrev=False)
         if name != "preflight":
             command.add_argument("--root", required=True, type=Path)
+        if name == "serve":
+            command.add_argument("--plan-instance", help="explicit instance for coordinated SQL package updates")
         if name in {"preflight", "install", "update"}:
             command.add_argument("--wheelhouse", required=True, type=Path)
             command.add_argument("--manifest", required=True, type=Path)

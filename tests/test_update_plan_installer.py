@@ -48,7 +48,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b'{"ready": true}')
 
 def main():
-    if '--probe' not in sys.argv or '--supervised' not in sys.argv:
+    if ('--probe' in sys.argv) == LIVE or '--supervised' not in sys.argv:
         return 2
     configuration = Path(sys.argv[sys.argv.index('--config') + 1])
     service, = json.loads(configuration.read_text(encoding="ascii"))['services']
@@ -90,13 +90,14 @@ def make_wheel(directory, project, version, modules, dependencies=""):
     return path
 
 
-def make_bundle(directory, version, *, fail=False):
+def make_bundle(directory, version, *, fail=False, live=False, maintenance=False):
     directory.mkdir()
     shared = make_wheel(directory, "craft-evidence-shared", version, {
         "craft_shared/__init__.py": "", "craft_shared/network.py": _NETWORK,
     })
+    readiness = 'MAINTENANCE_READINESS = "sealed-sql-v1"\n' if maintenance else ""
     app = make_wheel(directory, "craft-evidence", version, {
-        "craft_app/__init__.py": "", "craft_app/__main__.py": f"FAIL = {fail!r}\n" + _WORKER,
+        "craft_app/__init__.py": "", "craft_app/__main__.py": readiness + f"FAIL = {fail!r}\nLIVE = {live!r}\n" + _WORKER,
     }, f"Requires-Dist: craft-evidence-shared == {version}\n")
     wheels = {wheel.name: sha256(wheel.read_bytes()).hexdigest() for wheel in (shared, app)}
     document = {"schema": 1, "release": f"synthetic-{version}",
@@ -138,7 +139,7 @@ class InstallerPlanTests(unittest.TestCase):
         self.area_handle.cleanup()
         self.assertFalse(self.area.exists())
 
-    def install(self, name, bundle, reservation):
+    def install(self, name, bundle, reservation, *, probe=True):
         endpoint = reservation.getsockname()
         reservation.close()
         root = self.area / name
@@ -148,7 +149,7 @@ class InstallerPlanTests(unittest.TestCase):
         ]}), encoding="ascii")
         installer.execute(SimpleNamespace(action="install", root=root,
                                           wheelhouse=bundle.wheelhouse, manifest=bundle.manifest,
-                                          config=config, probe=True, confirm_proxy=False))
+                                          config=config, probe=probe, confirm_proxy=False))
         return root, endpoint
 
     def test_real_installer_returns_all_probe_bundles_after_late_startup_failure(self):

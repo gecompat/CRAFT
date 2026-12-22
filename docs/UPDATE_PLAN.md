@@ -6,8 +6,8 @@ its Shared package. The installer adapter exercises this workflow on dedicated,
 stopped [offline probes](INSTALL.md#check-the-packages-without-operator-data).
 For managed SQL catalogs on one application host, a live adapter provides the
 traffic gate and verifies the data and rights that must survive a version switch.
-`InstalledReleaseBackend` uses that gate to switch one existing, stopped
-installer bundle from its verified local package cache.
+`InstalledReleaseBackend` uses that gate to switch one existing installer
+bundle from its verified local package cache.
 
 ## Preview and approve the plan
 
@@ -158,15 +158,28 @@ rights, established generations and the recorded outcome when retrying.
 
 ### Switch an installed bundle
 
-Use the installer to provision the initial release. Stop its supervisor and
-give the controller exclusive access to the private installer root. Provide
-the same catalog and authority configuration that the supervised application
-will use, including the gate path and both enrolled store IDs. Keep this
-configuration stable for the controller call and for subsequent starts.
-The installed-bundle adapter starts temporary supervised workers with the
-operator's existing runtime settings for installer and readiness checks.
-The workers stop after those checks. Start the selected generation with the
-normal installer service command after the controller returns successfully.
+Use the installer to provision the initial release. Give the controller
+exclusive update access to the private installer root. Provide the same
+SQL endpoint, catalog, authority and maintenance gate configuration to the
+controller and supervisor. Keep these bindings stable during the plan.
+
+The default adapter uses a stopped installation. It starts temporary
+supervised workers for installer and readiness checks, then stops them.
+Start the selected generation with the normal installer service command
+after the controller returns successfully.
+
+To switch an already serving bundle, use this bootstrap to start its
+supervisor in advance with `serve --root ROOT --plan-instance INSTANCE` and construct
+`InstalledReleaseBackend(..., live_supervisor=True)`. Use the same
+instance name as in the plan. The controller checks the supervisor's live
+session, installation generation, SQL bindings and sealed plan before
+sending a package switch. That supervisor replaces its own worker using the
+recorded configuration. The controller checks the same supervisor and worker
+readiness before reopening traffic. An older or differently configured
+supervisor cannot accept a planned switch.
+Both cached bundles must declare sealed SQL startup readiness. The planner
+checks the target and return bundles before closing traffic. Use the base
+portal without Knowledge enabled for this workflow.
 
 Stage both target and return bundles in a separate `FilePackageCache`. Use
 one bundle as one planner instance. Pass `InstalledReleaseBackend` the
@@ -188,8 +201,10 @@ receipt leaves recovery blocked for reconciliation. The adapter verifies the
 cached manifest, installed slot seal and supervised startup using the
 existing installer. It carries the current installer settings forward
 without changing the SQL schema. The same qualification and readiness
-checks apply to rollback. Use a single application host and a stopped
-installer-managed bundle with compatible releases.
+checks apply to rollback. Resume with the recorded supervision mode and SQL
+binding. If an operator restarts a planned live supervisor, the next
+controller call must confirm the new session afresh. Use a single application
+host and compatible installer-managed releases.
 
 ## Select and retain installation packages
 
@@ -237,5 +252,8 @@ locks the installer roots, uses the installer to provision the selected
 bundles and verifies readiness on stopped roots. Its entire package bundle
 is one managed instance. It keeps roots stopped when releasing the
 maintenance locks. Use `InstalledReleaseBackend` with
-`SqlProtectionEvidence` when switching a stopped installer-managed bundle
-that serves an actual SQL catalog.
+`SqlProtectionEvidence` for installer-managed bundles backed by SQL. The
+external-supervisor tests install local fixture wheels, exercise the
+running control process and simulate SQL evidence. The sealed startup test
+uses the portal code to verify readiness without an admitted search.
+Qualification against a live SQL target is pending.
