@@ -9,7 +9,7 @@ from uuid import uuid4
 from cryptography.exceptions import InvalidKey
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from .authority import resolve_session
+from .authority import identifier, require_active_actor, resolve_session
 from .os_identity import native_os_identity, native_recovery_host
 from .service import _authority, digest
 
@@ -66,6 +66,7 @@ def _authenticated(state, name, password):
         raise PermissionError("Local sign-in denied") from None
     if actor is None:
         raise PermissionError("Local sign-in denied")
+    require_active_actor(state, actor)
     return actor, account
 
 
@@ -212,6 +213,61 @@ class LocalAccounts:
             raise PermissionError("Confirmed local administrator required")
         return actor
 
+    def _change_access(self, login, admin, change):
+        name = _login(login)
+        credentials = self._credentials(*admin)
+
+        for _ in range(5):
+            version, state = self._rights.store.load()
+            _authority(state)
+            self._administrator(state, *credentials)
+            accounts = state["local_accounts"]
+            actor = next((actor for actor, account in accounts.items()
+                          if account["login"] == name), None)
+            if actor is None or actor not in state["grants"]:
+                raise ValueError("Unknown local account")
+            if not change(state, accounts, actor):
+                return False
+            state["revision"] += 1
+            try:
+                self._rights.store.commit(version, state)
+            except RuntimeError:
+                continue
+            return True
+        raise RuntimeError("Could not confirm local access change")
+
+    def block(self, login, *, admin):
+        """Block a local account and remove all of its sessions in one write."""
+        def change(state, accounts, actor):
+            blocked = state.get("blocked_actors", [])
+            if actor in blocked:
+                return False
+            if accounts[actor].get("administrator") is True and not any(
+                    other != actor and other in state["grants"] and other not in blocked
+                    and account.get("administrator") is True
+                    for other, account in accounts.items()):
+                raise PermissionError("Cannot block the last local administrator")
+            state["blocked_actors"] = sorted([*blocked, actor])
+            accounts[actor]["automatic"] = False
+            self._revoke_account_sessions(state, actor)
+            return True
+
+        return self._change_access(login, admin, change)
+
+    def remove_membership(self, login, group, *, admin):
+        """Remove one existing group membership, preserving all other grants."""
+        name = identifier(group)
+
+        def change(state, _accounts, actor):
+            memberships = state.get("memberships", {})
+            groups = memberships.get(actor, [])
+            if name not in groups:
+                return False
+            memberships[actor] = [item for item in groups if item != name]
+            return True
+
+        return self._change_access(login, admin, change)
+
     @staticmethod
     def _recovery_host():
         return digest(native_recovery_host().encode("ascii"))
@@ -259,6 +315,7 @@ class LocalAccounts:
             if len(matches) != 1:
                 raise PermissionError("Designated local administrator required")
             actor, account = matches[0]
+            require_active_actor(state, actor)
             if actor not in state["grants"]:
                 raise PermissionError("Unconfirmed administrator identity")
             if credential is None:

@@ -143,3 +143,21 @@ sign-out. Posting again with the same portal bearer confirms that its session
 is already absent. A storage error returns an error response and leaves the
 outcome unconfirmed. Network-configured portals keep their current behavior.
 A trusted launcher can sign out a token used by MCP through the same Rights API.
+
+
+## Block an account or remove a group membership
+
+From the same trusted local terminal, use the local administrator's login.
+The launcher prompts for the administrator password.
+
+```sh
+python -m craft_app.account_launcher block sample-reader --administrator sample-admin
+python -m craft_app.account_launcher remove-membership sample-reader sample-group --administrator sample-admin
+```
+
+Blocking ends all sessions for that account and prevents new sign-in. The last
+local administrator cannot be blocked. Removing a membership leaves the account
+and its sessions active and preserves direct grants and other memberships.
+Access is checked again on the next independent request. These operations cover
+access in the CRAFT base. Module coordination, scheduling and handover are
+separate.

@@ -25,11 +25,17 @@ def window(start, end):
     return [start, end]
 
 
+def require_active_actor(state, actor):
+    if actor in identifiers(state.get("blocked_actors", [])):
+        raise PermissionError("Account is blocked")
+
+
 def resolve_session(state, token, now):
     """Read one consistent state. Login identifies the reader, never their documents."""
     try:
         ticket = state["sessions"][sha256(token.encode()).hexdigest()]
         actor = identifier(ticket["actor"])
+        require_active_actor(state, actor)
         if not (0 <= now - ticket["last"] < 900 and 0 <= now - ticket["start"] < 28800):
             raise PermissionError()
         allowed = identifiers(state["grants"][actor])
