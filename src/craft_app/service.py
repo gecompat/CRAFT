@@ -59,6 +59,15 @@ def measured(method):
     return call
 
 
+def admitted(method):
+    """Keep admission until a multi-stage catalog operation finishes."""
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with self.db._traffic():
+            return method(self, *args, **kwargs)
+    return call
+
+
 def digest(data):
     return sha256(data).hexdigest()
 
@@ -409,6 +418,7 @@ class Catalog:
         self.db.commit(version, state)
 
     @measured
+    @admitted
     def search(self, token, query, mode="hybrid"):
         if mode not in ("exact", "semantic", "hybrid") or not query.strip() or len(query) > 1024:
             raise ValueError("Invalid search")
@@ -468,6 +478,7 @@ class Catalog:
         return {"hits": hits, "partial": bool(profiles - selected) and mode != "exact"}
 
     @measured
+    @admitted
     def open(self, token, anchor):
         import pypdfium2 as pdfium
         from craft_shared.documents import _PDF_LOCK
@@ -489,6 +500,7 @@ class Catalog:
         self.checkpoint("before_output")
         return result
 
+    @admitted
     def remove(self, label):
         """Retire an identifier without touching the operator's original file."""
         version, state = self.db.load()

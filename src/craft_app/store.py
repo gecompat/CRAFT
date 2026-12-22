@@ -9,7 +9,7 @@ import json
 import os
 import stat
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import Lock
 from typing import Callable
@@ -57,6 +57,7 @@ class Store:
     def __init__(self, connect: Callable | None = None):
         self._connect = connect
         self._runtime = None
+        self._gate = None
         if connect is None:
             self._lock = Lock()
             self._row = (0, b"{}")
@@ -84,10 +85,11 @@ class Store:
                 self._database, self._identity = cursor.fetchone()
 
     @classmethod
-    def open(cls, connect: Callable, *, database: str, store_id: str, role: str):
+    def open(cls, connect: Callable, *, database: str, store_id: str, role: str, gate=None):
         """Verify and open an existing SQL catalog or authority without provisioning."""
         _database(database)
-        if not callable(connect) or role not in ("catalog", "authority"):
+        if (not callable(connect) or role not in ("catalog", "authority")
+                or gate is not None and role != "catalog"):
             raise ValueError("Invalid SQL store settings")
         if type(store_id) is not str:
             raise ValueError("Expected a configured SQL store identifier")
@@ -97,9 +99,12 @@ class Store:
         store = cls.__new__(cls)
         store._connect = connect
         store._runtime = role
+        store._gate = gate
         store._database, store._identity = database, str(store_id)
         with store._transaction() as cursor:
             verify_store(cursor, catalog=role == "catalog")
+        if gate is not None:
+            gate.confirm_binding(store._identity)
         return store
 
     def _verify_connection(self, cursor):
@@ -121,10 +126,15 @@ class Store:
             cursor.execute("SELECT " + SQL_NOW)
             return cursor.fetchone()[0]
 
+    @contextmanager
     def request(self, authority, token, *, action, query=None, fulltext=False, clock=None):
         """Bind one bounded read to an independently authenticated request."""
         from .search import request
-        return request(self, authority, token, action, query, fulltext, clock)
+        with self._traffic(), request(self, authority, token, action, query, fulltext, clock) as active:
+            yield active
+
+    def _traffic(self):
+        return nullcontext() if self._gate is None else self._gate.admit(self._identity)
 
     @contextmanager
     def _transaction(self):
@@ -149,7 +159,7 @@ class Store:
             with self._lock:
                 version, data = self._row
             return version, json.loads(data).get("items", {}).get(label, {}).get("file")
-        with self._transaction() as cursor:
+        with self._traffic(), self._transaction() as cursor:
             cursor.execute("""
                 DECLARE @label nvarchar(max) = %s;
                 SELECT m.generation, (
@@ -169,7 +179,7 @@ class Store:
             with self._lock:
                 version, data = self._row
         else:
-            with self._transaction() as cursor:
+            with self._traffic(), self._transaction() as cursor:
                 cursor.execute("""
                     SELECT generation, payload FROM dbo.craft_metadata
                     WHERE singleton = 1
@@ -184,6 +194,12 @@ class Store:
     @contextmanager
     def pinned(self):
         """Hold this row stable while a separate recovery store is published."""
+        with self._traffic(), self._pinned() as observed:
+            yield observed
+
+    @contextmanager
+    def _pinned(self, *, verify=False):
+        """Use under the deployment gate to inspect a sealed SQL catalog."""
         if self._connect is None:
             with self._lock:
                 version, data = self._row
@@ -197,6 +213,8 @@ class Store:
             row = cursor.fetchone()
             if row is None:
                 raise RuntimeError("Missing metadata row")
+            if verify:
+                verify_store(cursor, catalog=self._runtime == "catalog")
             yield row[0], _decode(row[1].encode("utf-8"))
 
     def commit(self, version: int, state: dict) -> int:
@@ -209,7 +227,7 @@ class Store:
                     raise RuntimeError("Stale generation")
                 self._row = (version + 1, data)
                 return version + 1
-        with self._transaction() as cursor:
+        with self._traffic(), self._transaction() as cursor:
             cursor.execute("""
                 UPDATE dbo.craft_metadata
                 SET generation = generation + 1, payload = %s

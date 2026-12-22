@@ -4,8 +4,8 @@ Use the Python planner to preview and coordinate updates to a set of managed
 instances. An instance may be a bundle such as one portal installation with
 its Shared package. The installer adapter exercises this workflow on dedicated,
 stopped [offline probes](INSTALL.md#check-the-packages-without-operator-data).
-Live application integrations need the maintenance and recovery capabilities
-described below.
+For managed SQL catalogs on one application host, a live adapter provides the
+traffic gate and verifies the data and rights that must survive a version switch.
 
 ## Preview and approve the plan
 
@@ -88,6 +88,57 @@ Call `set_skipped` only on an explicit authorized decision to apply or remove
 a skip. A proposal, declined suggestion or unanswered prompt requires no
 settings operation. The backend supplies current pause and pin settings.
 
+## Protect a live SQL catalog during a version switch
+
+Provision `MaintenanceGate.create(path, catalog_ids)` once from
+`craft_app.update_plan_live`, using the actual SQL catalog store IDs.
+Keep the gate and coordinator journal on durable, operator-controlled local
+storage outside the installation slots and SQL backups. Protect the directory
+with a restrictive ACL on Windows or private ownership and permissions on
+Linux. Reopen the existing gate with `MaintenanceGate(path)` after a restart.
+
+Set `CRAFT_MAINTENANCE_GATE` to that file for every managed portal and MCP
+worker. Pass the same gate to other managed catalog clients through
+`Store.open(..., role="catalog", gate=gate)`. Keep the rights authority
+separate. Managed releases must use the same gate, including releases
+offered for a return. Application admission fails closed when the configured
+gate is missing, unregistered or unreadable.
+
+Wrap the package and configuration backend with
+`LiveMaintenanceBackend(gate, deployment, catalogs, check_protection=verify_rights)`.
+Map each changed instance to its `(catalog_store, rights)` pair. Components
+that serve the same catalog can share its binding. The package backend
+authorizes and checks the exact target and its return path, proves current
+schema and configuration compatibility, and verifies the installed release
+and health. It must keep its own package transitions exclusive and handle a
+repeated quiesce or release call during recovery.
+
+`verify_rights(instance, current_rights)` receives the pinned durable
+decisions from the separate SQL authority. It returns `True` only when
+independently maintained evidence confirms the current authority, grants,
+denials and retirements. Obtain that evidence outside the selected package
+and restored catalog. Keep it current through authorized rights changes. A
+stored backup or its historical authority copy cannot establish current
+permission. Verification runs again with the authority pinned through the
+opening transaction.
+
+The adapter waits for admitted application operations to finish before
+closing traffic. It records the sealed catalog identities and exact SQL
+metadata generations and fingerprints. The affected catalogs open together
+only after their original data and present protection can be verified.
+Unchanged catalogs remain available during the plan. A newer confirmed
+generation produced before a separately approved manual return is retained.
+An unexpected write or divergent restore during a sealed plan leaves the
+catalogs closed and available for operator reconciliation.
+
+Keep all managed catalog access on the application host and route it through
+the gate. Direct SQL writers, native restore, schema conversion, and
+deployments with workers on multiple hosts require separate orchestration.
+The adapter holds the metadata rows stable across software switches and
+requires each target to support the existing SQL contract. After any operator
+reconciliation, resume the same plan with the gate still closed. Keep current
+rights, established generations and the recorded outcome when retrying.
+
 ## Select and retain installation packages
 
 An installer bundle consists of an approved manifest and its wheelhouse.
@@ -120,8 +171,9 @@ and cache adapters.
 
 From the repository root with `src` on the Python import path, run
 `python -B -m unittest discover -s tests -p "test_update_plan*.py"`.
-The tests model current protection decisions and confirmed new data,
-partially applied operations, interruption, release and retention. The
+The tests exercise the durable application gate with synthetic SQL store
+observations. They cover partial switches, interruption, current protection,
+confirmed new data, release and retention. The
 installer test builds disposable local wheels and uses the normal installer
 provisioning and health checks on loopback. It verifies a return after the
 second installer root fails to start its candidate, then shuts down its
@@ -132,7 +184,5 @@ synthetic probe roots. It confirms local state and receipt identities,
 locks the installer roots, uses the installer to provision the selected
 bundles and verifies readiness on stopped roots. Its entire package bundle
 is one managed instance. It keeps roots stopped when releasing the
-maintenance locks. The installer has no live write gate or production
-database, settings and authorization reconciliation for a combined plan.
-Those integrations require a maintenance backend and separate end-to-end
-verification.
+maintenance locks. Use the live adapter with an independently verified
+package backend when a plan needs to preserve an actual SQL catalog.

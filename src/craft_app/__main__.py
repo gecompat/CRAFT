@@ -70,8 +70,12 @@ def _session(knowledge, *, authenticate=None):
         raise ValueError("Separate SQL databases required")
     auth, connect_authority = _open_authority()
     auth_store = auth.store
+    gate = None
+    if "CRAFT_MAINTENANCE_GATE" in os.environ:
+        from .update_plan_live import MaintenanceGate
+        gate = MaintenanceGate(os.environ["CRAFT_MAINTENANCE_GATE"])
     catalog_store = Store.open(connection_factory(catalog_name), database=catalog_name,
-                               store_id=catalog_id, role="catalog")
+                               store_id=catalog_id, role="catalog", gate=gate)
     if catalog_store._identity == auth_store._identity:
         raise ValueError("Separate SQL store identities required")
     if authenticate is None:
