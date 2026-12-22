@@ -13,7 +13,7 @@ from craft_shared.network import NetworkError
 from . import gateway, portal, mcp
 from .service import Catalog, Rights, digest
 from .store import Store
-from .pool import SqlGovernor
+from .pool import model_governor
 
 MODEL = {"model.onnx": "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665",
          "tokenizer.json": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"}
@@ -80,9 +80,10 @@ def _session(knowledge, *, authenticate=None):
         raise ValueError("Separate SQL store identities required")
     if authenticate is None:
         auth.check(token)
+    governor = model_governor(connect_authority, verify=auth_store._verify_connection,
+                              mode=os.environ.get("CRAFT_MODEL_POOL", "legacy"))
     catalog = Catalog(catalog_store, auth,
-                      os.environ["CRAFT_SOURCE"], load_model(),
-                      SqlGovernor(connect_authority, verify=auth_store._verify_connection))
+                      os.environ["CRAFT_SOURCE"], load_model(), governor)
     if knowledge:
         catalog = knowledge_service(catalog)
     if authenticate is not None:

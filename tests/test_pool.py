@@ -1,10 +1,19 @@
 """Exercise the session protocol using a synthetic connection and a real mutex."""
 
+import os
 import unittest
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Lock
+from unittest.mock import MagicMock, Mock, patch
 
-from craft_app.pool import SqlGovernor, check_pool
+from craft_app import __main__ as app
+from craft_app.accounts import LocalAccounts
+from craft_app.distributed_pool import DistributedSqlGovernor
+from craft_app.pool import SqlGovernor, check_pool, model_governor
+from craft_app.update_plan_live import MaintenanceGate
 from craft_shared.request import RequestScope, admission
 
 
@@ -15,6 +24,7 @@ class Database:
         self.after_acquire = None
         self.fail_release = False
         self.acquire_error = None
+        self.distributed = False
 
     def connect(self):
         session = Session(self)
@@ -42,9 +52,15 @@ class Session:
         pass
 
     def execute(self, sql, parameters=()):
+        if "OBJECT_ID" in sql:
+            self.result = 1 if self.database.distributed else None
+            return
+        if "pool_id = N'model'" in sql:
+            self.result = 1
+            return
         if "@LockOwner = 'Session'" not in sql or "craft_model_slot" not in sql:
             raise AssertionError("Incorrect session scope")
-        if "sp_getapplock" in sql and "@LockMode = 'Exclusive'" in sql:
+        if "sp_getapplock" in sql and ("'Exclusive'" in sql or "'Shared'" in sql):
             if self.database.acquire_error is not None:
                 self.result = self.database.acquire_error
                 return
@@ -71,6 +87,74 @@ class Session:
             self.database.lock.release()
             self.held = False
         self.closed = True
+
+
+class SessionPoolTests(unittest.TestCase):
+    def test_startup_binds_pool_to_authority_for_token_and_local_identity(self):
+        for mode, governor_type in ((None, SqlGovernor), ("distributed", DistributedSqlGovernor)):
+            with self.subTest(mode=mode), TemporaryDirectory(prefix="w1ag07-gate-") as directory:
+                self.check_startup(Path(directory), mode, governor_type)
+
+    def check_startup(self, directory, mode, governor_type):
+        authority, catalog = app.Store(), app.Store()
+        authority._identity, catalog._identity = "authority-id", "catalog-id"
+        rights = app.Rights(authority)
+        accounts = LocalAccounts(rights, verified_os_identity=lambda: ("test", "synthetic-subject"))
+        password = "Synthetic example passphrase"
+        actor = accounts.provision("synthetic-reader", "Synthetic reader", password)
+        accounts.link_os("synthetic-reader", password)
+        rights.change(actor, ["sample"])
+        gate_path = directory / "gate.sqlite3"
+        settings = {"CRAFT_AUTH_DB": "Authority", "CRAFT_AUTH_DB_ID": authority._identity,
+                    "CRAFT_DB": "Catalog", "CRAFT_DB_ID": catalog._identity,
+                    "CRAFT_SOURCE": str(directory), "CRAFT_MAINTENANCE_GATE": str(gate_path)}
+        if mode is not None:
+            settings["CRAFT_MODEL_POOL"] = mode
+        else:
+            settings["CRAFT_TOKEN"] = accounts.sign_in("synthetic-reader", password)
+        connection = MagicMock()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchone.side_effect = [(0,), ('{"version":1}', 0)]
+        connect_authority = Mock(return_value=connection)
+        connect_catalog = Mock(side_effect=AssertionError("Pool used the catalog connection"))
+
+        def authenticate(opened_rights):
+            self.assertIs(opened_rights.store, authority)
+            return LocalAccounts(opened_rights, verified_os_identity=lambda: (
+                "test", "synthetic-subject")).sign_in_from_os()
+
+        with patch.dict(os.environ, settings, clear=True), patch.object(
+            app, "connection_factory", side_effect={"Authority": connect_authority,
+                                                   "Catalog": connect_catalog}.__getitem__
+        ), patch.object(app.Store, "open", side_effect=[authority, catalog]) as open_store, patch.object(
+            authority, "_verify_connection"
+        ) as verify, patch.object(app, "load_model", return_value=None), patch.object(
+            app.Rights, "check", autospec=True, side_effect=app.Rights.check
+        ) as check:
+            service, token = app._session(False, authenticate=authenticate if mode else None)
+            if mode:
+                check.assert_not_called()
+                verify.assert_called_once_with(cursor)
+                connection.close.assert_called_once_with()
+            else:
+                self.assertEqual(token, settings["CRAFT_TOKEN"])
+                check.assert_called_once_with(service.rights, token)
+                connect_authority.assert_not_called()
+            self.assertEqual(service.rights.session(token)[0], actor)
+            self.assertIsInstance(service.governor, governor_type)
+            self.assertIs(service.governor._connect, connect_authority)
+            self.assertIs(service.governor._verify, verify)
+            first, second = open_store.call_args_list
+            self.assertEqual(first.args, (connect_authority,))
+            self.assertEqual(first.kwargs, {"database": "Authority", "store_id": authority._identity,
+                                            "role": "authority"})
+            self.assertEqual(second.args, (connect_catalog,))
+            gate = second.kwargs["gate"]
+            self.assertIsInstance(gate, MaintenanceGate)
+            self.assertEqual(gate.path, gate_path)
+            self.assertEqual(second.kwargs, {"database": "Catalog", "store_id": catalog._identity,
+                                             "role": "catalog", "gate": gate})
+            self.assertFalse(gate_path.exists())
 
 
 class SqlGovernorTests(unittest.TestCase):
@@ -178,3 +262,32 @@ class SqlGovernorTests(unittest.TestCase):
         self.assertTrue(report["failure_released"] and report["route_blocked"])
         self.assertLess(report["elapsed_seconds"], 30)
         self.assertEqual(len(self.database.sessions), 4)
+
+    def test_legacy_rejects_provisioned_distributed_pool(self):
+        self.database.distributed = True
+        with self.assertRaises(RuntimeError), self.slot("legacy"):
+            self.fail("Legacy worker used a distributed pool")
+        self.assertTrue(self.database.sessions[0].released)
+
+    def test_unknown_mode_is_rejected(self):
+        with self.assertRaises(ValueError):
+            model_governor(self.database.connect, verify=None, mode="typo")
+
+    def test_distributed_slot_rejects_an_existing_legacy_lock(self):
+        @contextmanager
+        def provisioned_pool(_pool):
+            yield {"capacity": 1}, 0, None
+
+        with patch("craft_app.distributed_pool.SqlPool.transaction", provisioned_pool):
+            distributed = model_governor(self.database.connect, verify=None, mode="distributed")
+        self.assertIsInstance(distributed, DistributedSqlGovernor)
+        with self.database.lock, self.assertRaises(RuntimeError), distributed.slot(
+            "distributed", timeout=1, kind="background", allowed=self.fail
+        ):
+            self.fail("Distributed worker overlapped a legacy lock")
+
+    def test_distributed_configuration_unavailable_fails_closed(self):
+        with patch("craft_app.distributed_pool.SqlPool.transaction",
+                   side_effect=RuntimeError("unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                model_governor(self.database.connect, verify=None, mode="distributed")

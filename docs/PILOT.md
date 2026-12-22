@@ -42,6 +42,8 @@ After the run, remove the disposable environment, temporary package builds and a
 
 ## Start the configured portal
 
+The configured portal and MCP session accept `CRAFT_MODEL_POOL=distributed` for one model pool shared through the verified authority database. Follow the [model pool setup and cutover](MODEL_POOL.md) before selecting it. The PDF pilot uses the default legacy pool in its disposable database.
+
 The original `python -m craft_app portal` selects a temporary IPv4 loopback port. To choose a fixed address and port, save a private UTF-8 file named `network.json` (maximum 64 KiB). Keep credentials out of this file.
 
 A trusted [local account launcher](SESSION_SIGNOUT.md) can issue sessions for

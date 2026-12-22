@@ -24,6 +24,16 @@ _RELEASE = """
         @Resource = N'craft_model_slot', @LockOwner = 'Session';
     SELECT @result;
 """
+_POOL_TABLE = "SELECT OBJECT_ID(N'dbo.craft_resource_pool', N'U')"
+_DISTRIBUTED_MODE = "SELECT 1 FROM dbo.craft_resource_pool WHERE pool_id = N'model'"
+
+
+def _check_legacy(cursor):
+    cursor.execute(_POOL_TABLE)
+    if cursor.fetchone()[0] is not None:
+        cursor.execute(_DISTRIBUTED_MODE)
+        if cursor.fetchone() is not None:
+            raise RuntimeError("The authority is configured for distributed model work")
 
 
 class SqlGovernor(Governor):
@@ -77,6 +87,7 @@ class SqlGovernor(Governor):
                         self._verify(cursor)
                     self._acquire(cursor, lease, deadline, timeout == 0)
                     try:
+                        _check_legacy(cursor)
                         lease.check()
                         if timeout and monotonic() >= deadline:
                             raise TimeoutError("Model slot wait expired")
@@ -91,6 +102,16 @@ class SqlGovernor(Governor):
                             raise RuntimeError("Model slot release failed")
             finally:
                 connection.close()
+
+
+def model_governor(connect, *, verify, mode="legacy"):
+    if mode == "legacy":
+        return SqlGovernor(connect, verify=verify)
+    if mode == "distributed":
+        from .distributed_pool import DistributedSqlGovernor
+
+        return DistributedSqlGovernor(connect, verify=verify)
+    raise ValueError("Unknown model pool mode")
 
 
 def check_pool(connect: Callable) -> dict:
