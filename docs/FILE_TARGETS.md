@@ -42,4 +42,62 @@ The receipt attests file preparation. The coordinator must reserve order and ver
 
 Set `qualified=True` only after verifying the destination's access controls, exclusive management, host and mount identity, stable file identifiers, protection of staged and stored data, hard-link behavior without replacement, and persistence guarantees. The adapter checks root identity within each instance, rejects directory redirection and probes hard-link creation before streaming a new payload. It flushes file contents and, on POSIX, the containing directory. The checks rely on exclusive control of the configured paths and on storage implementations honoring the tested operations. Verify persistence across interruption on each target, including Windows and mounted shares. In particular, reconnecting a share must never substitute an unqualified destination. There is no copy fallback when a target lacks the required capabilities.
 
-Local tests use synthetic directories for both configuration kinds. Actual SMB or NFS qualification still requires permission, redirection, caching, disconnection, durability, backup and recovery checks on the intended platforms. End-to-end checks for reservation, active-reference switching, restart, restore and coordinated orphan removal belong to the integrating service.
+Local tests use synthetic directories for both configuration kinds. Actual SMB or NFS qualification still requires permission, redirection, caching, disconnection, durability, backup and recovery checks on the intended platforms. Deployment checks must cover the coordinating service, the real share and the recovery boundary together.
+
+## Publish a version through the metadata store
+
+`craft_app.file_publication.FilePublications` binds a file adapter to the catalog's
+existing `Store.load` and `Store.commit` operations. Its file registry contains
+opaque identifiers, provenance, sizes, digests and activation state. Document
+bytes and their encoded forms flow directly from the input stream to the file
+adapter. File names and storage roots come from trusted configuration.
+
+Use the coordinator from a trusted request boundary. Authenticate the current
+caller there and pass a policy callable with the signature
+`allowed_targets(state, action, order) -> frozenset[str]`. It must admit the exact
+object, source revision, module, data kind, purpose, protection scope and target
+for that caller. It must return an empty set when there is no current decision.
+`state` is the metadata snapshot used for admission. Policy changes recorded in
+the same store cause a concurrent publication to retry its comparison against
+current state. When policy comes from an independent authority, the caller must
+apply that authority's request and generation rules at the integration boundary.
+
+1. Create a `FileOrder` using opaque catalog identifiers, the expected currently
+   active order ID (or `None` for the first version), the exact size and the
+   lowercase SHA-256 digest of the supplied bytes.
+2. Call `reserve(order)` before opening the payload stream. The store records a
+   pending reservation with its original target, rule and revision. Reusing an
+   order or object/version with conflicting input is rejected. Publishing a new
+   revision keeps the existing object in the same source, module, purpose and
+   protection scope.
+3. Call `publish(order, stream)`. The adapter verifies the recorded version and
+   the store atomically changes the active reference only if the order still has
+   the required predecessor and the policy permits publication. Competing
+   results with the same predecessor can leave isolated file versions. The
+   winning active reference is the only one readers can use.
+4. Call `read_active(object_id)` at a new authorized request boundary.
+   `read_active(object_id, rebuild=True)` asks separately for rebuild permission
+   and reads the same verified bytes for an index builder.
+
+A lost file or metadata acknowledgement can be reconciled by calling
+`publish(order)` with the original reservation. If a valid file version was
+stored, the call can complete without reopening the source stream. If the file
+is missing before activation, provide the original verified stream. If an
+active version is missing or damaged, withhold it and use the recovery process.
+A stale order cannot replace a later publication. The file adapter and catalog
+use independent transactions. This module leaves ownership checks and the
+authoritative deletion of isolated versions to a separate cleanup operation.
+
+Trusted backup tooling can call `recovery_manifest()` to obtain the registry and
+its digest. Keep the current expected digest separately under an authorized
+recovery process. Restore the corresponding external version files first. Then
+call `recover(manifest, expected_digest=operator_confirmed_digest)` on the fresh
+catalog to verify the whole published version chain, the external files and
+current recovery permission before committing the registry. An incomplete
+restore or obsolete confirmation fails before changing the registry. Rebuild
+search indexes from individually authorized reads after recovery. Keep the
+latest access decisions independently available during a restore.
+
+The optional SQL contract check in `tests/test_file_publication.py` accepts a
+fresh disposable SQL `Store` and an empty disposable file output directory through
+`exercise_sql_publication(store, root)`. The caller owns provisioning and cleanup.

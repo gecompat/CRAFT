@@ -126,6 +126,12 @@ class FileRoutes:
                 if before.maximum is None or before.maximum > after.minimum:
                     raise FileTargetError("Overlapping size routes")
 
+    def target(self, target_id: str) -> FileTarget:
+        target = self._targets.get(target_id)
+        if target is None or target.qualified is not True:
+            raise FileTargetError("The selected target is unavailable or unapproved")
+        return target
+
     def select(self, request: FileRequest) -> Selection:
         if not _size(request.size):
             raise FileTargetError("The exact size is required before routing")
@@ -147,8 +153,8 @@ class FileRoutes:
             if bucket.minimum <= request.size
             and (bucket.maximum is None or request.size < bucket.maximum)
         ), None)
-        target = self._targets[bucket.target if bucket else rule.target]
-        if not _allows(request, target.id) or target.qualified is not True:
+        target = self.target(bucket.target if bucket else rule.target)
+        if not _allows(request, target.id):
             raise FileTargetError("The selected target is unavailable or unapproved")
         return Selection(self._revision, rule.id, bucket, request, target)
 
@@ -159,6 +165,7 @@ class FileVersion:
     object_id: str
     version: str
     sha256: str
+    binding: str = ""
 
 
 @dataclass(frozen=True)
@@ -174,6 +181,8 @@ class VerifiedVersion:
             self.file.order, self.file.object_id, self.file.version, self.file.sha256,
             self.target, self.size, self.revision, self.rule,
         )
+        if self.file.binding:
+            fields += (self.file.binding,)
         return json.dumps(fields, ensure_ascii=True).encode("ascii") + b"\n"
 
     def _filename(self) -> str:
@@ -240,6 +249,8 @@ class FileStore:
             or not _size(size) or not all(_identifier(value) for value in (
                 version.order, version.object_id, version.version, selection.rule, selection.revision,
             )) or not isinstance(version.sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", version.sha256)
+            or not isinstance(version.binding, str)
+            or (version.binding and not re.fullmatch(r"[a-f0-9]{64}", version.binding))
         ):
             raise FileTargetError("Invalid version request")
         receipt = VerifiedVersion(
@@ -256,17 +267,22 @@ class FileStore:
                 return receipt
             fd, name = tempfile.mkstemp(prefix=".stage-", dir=self.target.root)
             stage = Path(name)
-            stage_id = _identity(os.fstat(fd))
             try:
-                with os.fdopen(fd, "wb") as stream:
-                    self._check_root()
-                    # Prove this filesystem can link without replacement before writing payload.
-                    probe = stage.with_suffix(".probe")
-                    try:
-                        self._link(stage, probe, stage_id)
-                        self._sync_root()
-                    finally:
-                        self._unlink_owned(probe, stage_id, missing_ok=True)
+                stage_id = _identity(os.fstat(fd))
+            finally:
+                os.close(fd)
+            try:
+                self._check_root()
+                # Close the creator handle before linking or removing its alias.
+                probe = stage.with_suffix(".probe")
+                try:
+                    self._link(stage, probe, stage_id)
+                    self._sync_root()
+                finally:
+                    self._unlink_owned(probe, stage_id, missing_ok=True)
+                with stage.open("r+b") as stream:
+                    if _identity(os.fstat(stream.fileno())) != stage_id:
+                        raise FileTargetError("The staging file identity changed")
                     stream.write(receipt._header())
                     self._transfer(source, receipt, stream)
                     stream.flush()
@@ -285,6 +301,26 @@ class FileStore:
         except OSError as exc:
             raise FileTargetError("The file version could not be confirmed") from exc
         return receipt
+
+    def reconcile(self, receipt: VerifiedVersion, source: BinaryIO | None = None) -> bool:
+        """Verify and flush the expected version, or establish that no entry exists."""
+        if receipt.target != self.target.id:
+            raise FileTargetError("The read is bound to another file target")
+        try:
+            self._check_root()
+            path = self.target.root / receipt._filename()
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                self._check_root()
+                return False
+            self._read_version(path, receipt)
+            if source is not None:
+                self._transfer(source, receipt)
+            self._sync_root()
+        except OSError as exc:
+            raise FileTargetError("The file version could not be confirmed") from exc
+        return True
 
     def read(self, receipt: VerifiedVersion) -> bytes:
         """Read a coordinator-confirmed version after verifying its entire payload."""
