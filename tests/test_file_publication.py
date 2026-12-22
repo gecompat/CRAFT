@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -112,6 +113,7 @@ class RestartStore:
 
 
 _RESTART_EXIT = 71
+_TCP_PREFIX = 8192
 _PREVIOUS = b"synthetic active predecessor"
 _PAYLOAD = b"synthetic replacement\x00" * 2048
 _NEXT = order(_PAYLOAD, name="next", version="v2", predecessor="first")
@@ -171,6 +173,20 @@ def _restart_worker(phase, root, metadata, kind):
             files.publish(_NEXT, io.BytesIO(_PAYLOAD))
         return
     raise ValueError("Unknown restart test phase")
+
+
+def _tcp_source_worker(port, mode):
+    payload = _PAYLOAD
+    if mode == "interrupted":
+        payload = payload[:_TCP_PREFIX]
+    elif mode == "corrupt":
+        payload = payload[:-1] + bytes([payload[-1] ^ 1])
+
+    with socket.create_connection(("localhost", int(port)), timeout=10) as peer:
+        peer.sendall(payload)
+        if mode == "interrupted":
+            # Stay alive until the publisher has consumed the prefix.
+            peer.recv(1)
 
 
 class FilePublicationRestartTests(unittest.TestCase):
@@ -261,6 +277,84 @@ class FilePublicationRestartTests(unittest.TestCase):
             self.assertTrue(os.path.samestat(destination.stat(), identity))
             self.assertEqual(store.load()[0], 3)
             self.assertEqual(len(list(root.glob("*.version"))), 2)
+
+
+    def _publish_from_tcp(self, files, mode):
+        with socket.socket() as listener:
+            listener.bind(("localhost", 0))
+            listener.listen(1)
+            listener.settimeout(10)
+            command = [
+                sys.executable, "-B", str(Path(__file__).absolute()), "--tcp-source-worker",
+                str(listener.getsockname()[1]), mode,
+            ]
+            with subprocess.Popen(command) as worker:
+                try:
+                    peer, _ = listener.accept()
+                    with peer:
+                        peer.settimeout(10)
+                        with peer.makefile("rb") as stream:
+                            if mode != "interrupted":
+                                receipt = files.publish(_NEXT, stream)
+                                self.assertEqual(worker.wait(timeout=10), 0)
+                                return receipt
+
+                            class InterruptedSource:
+                                started = False
+
+                                def read(source, size):
+                                    if not source.started:
+                                        source.started = True
+                                        return stream.read(min(size, _TCP_PREFIX))
+                                    worker.kill()
+                                    worker.wait(timeout=10)
+                                    return stream.read(size)
+
+                            return files.publish(_NEXT, InterruptedSource())
+                finally:
+                    if worker.poll() is None:
+                        worker.kill()
+                        worker.wait(timeout=10)
+
+    def test_interrupted_tcp_source_can_be_retried_without_publishing_bad_data(self):
+        with TemporaryDirectory(prefix="craft-tcp-source-") as directory:
+            root = Path(directory).absolute() / "files"
+            root.mkdir()
+            metadata = root.parent / "catalog.sqlite"
+            store = RestartStore(metadata)
+            store.initialize()
+            files = coordinator(store, root)
+            initial = order(_PREVIOUS)
+            files.reserve(initial)
+            files.publish(initial, io.BytesIO(_PREVIOUS))
+            receipt = files.reserve(_NEXT)
+            pending_state = store.load()
+            existing_paths = set(root.iterdir())
+
+            for mode in ("interrupted", "corrupt"):
+                with self.subTest(mode=mode):
+                    with self.assertRaises(FileTargetError) as rejected:
+                        self._publish_from_tcp(files, mode)
+                    failure = rejected.exception
+                    if mode == "interrupted":
+                        # A terminated peer may produce either EOF or a connection reset.
+                        self.assertTrue(
+                            str(failure) == "The version length differs from the request"
+                            or isinstance(failure.__cause__, ConnectionResetError),
+                            str(failure),
+                        )
+                    else:
+                        self.assertEqual(str(failure), "The version integrity differs from the request")
+                    self.assertEqual(store.load(), pending_state)
+                    self.assertEqual(files.read_active(initial.object_id), _PREVIOUS)
+                    self.assertEqual(set(root.iterdir()), existing_paths)
+
+            retry = coordinator(RestartStore(metadata), root)
+            self.assertEqual(self._publish_from_tcp(retry, "valid"), receipt)
+            self.assertEqual(retry.read_active(_NEXT.object_id), _PAYLOAD)
+            self.assertEqual(retry.publish(_NEXT), receipt)
+            self.assertEqual(store.load()[0], pending_state[0] + 1)
+            self.assertEqual(set(root.iterdir()) - existing_paths, {root / receipt._filename()})
 
 
 class FilePublicationTests(unittest.TestCase):
@@ -518,5 +612,7 @@ class FilePublicationTests(unittest.TestCase):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--restart-worker"]:
         _restart_worker(*sys.argv[2:])
+    elif sys.argv[1:2] == ["--tcp-source-worker"]:
+        _tcp_source_worker(*sys.argv[2:])
     else:
         unittest.main()
