@@ -10,6 +10,7 @@ from cryptography.exceptions import InvalidKey
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from .authority import identifier, require_active_actor, resolve_session
+from .departure import DepartureScope, analyze, validate_request
 from .os_identity import native_os_identity, native_recovery_host
 from .service import _authority, digest
 
@@ -212,6 +213,27 @@ class LocalAccounts:
         if account.get("administrator") is not True:
             raise PermissionError("Confirmed local administrator required")
         return actor
+
+    def analyze_departure(self, login, *, mode, admin, membership=None, adapters=None):
+        """Read a local departure preview and trusted module reports without writes."""
+        name = _login(login)
+        membership = validate_request(mode, membership)
+        credentials = self._credentials(*admin)
+        _, state = self._rights.store.load()
+        _authority(state)
+        self._administrator(state, *credentials)
+        actor = next((actor for actor, account in state["local_accounts"].items()
+                      if account["login"] == name), None)
+        if actor is None or actor not in state["grants"]:
+            raise ValueError("Unknown local account")
+        scope = DepartureScope(actor, mode, membership, state["revision"],
+                               actor in state.get("blocked_actors", []))
+        report = analyze(state, scope, {} if adapters is None else adapters)
+        _, current = self._rights.store.load()
+        if (current.get("issuer"), current.get("revision")) != (state["issuer"], scope.revision):
+            raise RuntimeError("Authority changed during departure analysis")
+        self._administrator(current, *credentials)
+        return report
 
     def _change_access(self, login, admin, change):
         name = _login(login)

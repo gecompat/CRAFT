@@ -161,3 +161,38 @@ and its sessions active and preserves direct grants and other memberships.
 Access is checked again on the next independent request. These operations cover
 access in the CRAFT base. Module coordination, scheduling and handover are
 separate.
+
+## Preview a departure
+
+Run a read-only preview from the trusted local administrative terminal. Use
+`regular` for a planned full departure, `immediate` for an urgent full
+departure, and `partial` with exactly one current group membership.
+
+```sh
+python -m craft_app.account_launcher analyze-departure sample-reader regular --administrator sample-admin
+python -m craft_app.account_launcher analyze-departure sample-reader partial --membership sample-group --administrator sample-admin
+```
+
+The terminal previews the base's configured document grants after denials and
+retirements. It reports separately whether the account is already blocked.
+It does not schedule an operation, end sessions or transfer anything. Use
+`block` directly when a block is needed before analysis or handover completes.
+
+A trusted application host can supply expected modules to
+`LocalAccounts.analyze_departure(..., adapters=...)` as a mapping of module
+names to read-only adapters. Include unavailable expected modules with a
+`None` value. The terminal marks its coverage as `base_only`. Each adapter receives the
+target actor identifier, mode, selected membership, base authority revision and
+base block state. It returns a `ModuleImpact` with opaque references for ending
+and retained rights, affected responsibilities and transferable business
+objects. Return only business references in scope, without personal content,
+preferences, account credentials or protected object contents.
+
+An empty `ModuleImpact` confirms there is nothing to report. A missing,
+failed or invalid report remains pending. Completeness applies to the expected
+modules in this run. Once the base account is blocked, each module reports
+whether its own block effect is confirmed for this actor and scope. Adapters
+check that effect afresh for each report. Pending module analysis and
+unconfirmed blocking remain visible separately. Run the preview again when
+the base authority changes. Reports are point-in-time checks and carry no
+permission to execute a departure or handover.
