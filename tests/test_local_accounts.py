@@ -35,6 +35,72 @@ class LocalAccountTests(unittest.TestCase):
     def provision(self, login="sample-reader"):
         return self.accounts.provision(login, "Sample Display", _EXAMPLE_PASSWORD)
 
+    def test_block_revokes_all_sessions_and_survives_reopen(self):
+        admin = ("sample-admin", _EXAMPLE_PASSWORD)
+        self.accounts.provision(admin[0], "Admin", admin[1], first=True)
+        actor = self.provision()
+        native = LocalAccounts(self.rights, verified_os_identity=lambda: ("test", "reader"))
+        native.link_os("sample-reader", _EXAMPLE_PASSWORD)
+        sessions = [native.sign_in_from_os(),
+                    self.accounts.sign_in("sample-reader", _EXAMPLE_PASSWORD)]
+        with self.assertRaises(PermissionError):
+            self.accounts.block(admin[0], admin=admin)
+        self.assertTrue(self.accounts.block("sample-reader", admin=admin))
+        version, state = self.store.load()
+        self.assertFalse(self.accounts.block("sample-reader", admin=admin))
+        self.assertEqual(self.store.load()[0], version)
+        self.assertFalse(state["sessions"])
+
+        reopened = Store()
+        reopened.commit(0, state)
+        reopened_rights = Rights(reopened)
+        reopened_accounts = LocalAccounts(
+            reopened_rights, verified_os_identity=lambda: ("test", "reader"))
+        for token in sessions:
+            with self.assertRaises(PermissionError):
+                reopened_rights.session(token)
+        with self.assertRaises(PermissionError):
+            reopened_rights.issue(actor)
+        with self.assertRaises(PermissionError):
+            reopened_accounts.sign_in("sample-reader", _EXAMPLE_PASSWORD)
+        with self.assertRaises(PermissionError):
+            reopened_accounts.sign_in_from_os()
+        recovered = Store()
+        recovered.commit(0, _authority(state))
+        with self.assertRaises(PermissionError):
+            Rights(recovered).issue(actor)
+
+    def test_remove_membership_retries_without_losing_independent_grants(self):
+        admin = ("sample-admin", _EXAMPLE_PASSWORD)
+        self.accounts.provision(admin[0], "Admin", admin[1], first=True)
+        actor = self.provision()
+        self.rights.change(actor, ["direct"])
+        self.rights.group("departing", ["exclusive", "shared"])
+        self.rights.group("remaining", ["shared"])
+        self.rights.group("concurrent", ["new"])
+        self.rights.policy(actor, groups=["departing", "remaining"])
+        token = self.rights.issue(actor)
+        self.assertEqual(self.rights.check(token), {"direct", "exclusive", "shared"})
+        commit = self.store.commit
+
+        def concurrent_update(version, state):
+            current_version, current = self.store.load()
+            current["memberships"][actor].append("concurrent")
+            current["revision"] += 1
+            commit(current_version, current)
+            self.store.commit.side_effect = commit
+            return commit(version, state)
+
+        with patch.object(self.store, "commit", side_effect=concurrent_update):
+            self.assertTrue(self.accounts.remove_membership("sample-reader", "departing", admin=admin))
+        self.assertEqual(self.rights.check(token), {"direct", "shared", "new"})
+        version, state = self.store.load()
+        self.assertFalse(self.accounts.remove_membership("sample-reader", "departing", admin=admin))
+        self.assertEqual(self.store.load()[0], version)
+        reopened = Store()
+        reopened.commit(0, state)
+        self.assertEqual(Rights(reopened).check(token), {"direct", "shared", "new"})
+
     def test_password_authentication_and_privileged_grants_are_separate(self):
         self.rights.change("sample-reader", ["other actor's source"])
         actor = self.provision()

@@ -68,6 +68,17 @@ def main(argv=None):
                                  allow_abbrev=False)
     recover.add_argument("login")
 
+    block = actions.add_parser("block", help="Block account access and end active sessions",
+                               allow_abbrev=False)
+    block.add_argument("login")
+    block.add_argument("--administrator", required=True)
+
+    membership = actions.add_parser("remove-membership", help="Remove one group membership",
+                                    allow_abbrev=False)
+    membership.add_argument("login")
+    membership.add_argument("group")
+    membership.add_argument("--administrator", required=True)
+
     args = parser.parse_args(argv)
     if args.action == "launch":
         _launch(args)
@@ -86,8 +97,14 @@ def main(argv=None):
     elif args.action == "enable-recovery":
         accounts.enable_admin_recovery(args.login, _private_password("Administrator password: "),
                                        adopt_legacy_admin=args.adopt_legacy_admin)
-    else:
+    elif args.action == "recover-admin":
         accounts.recover_admin(args.login, _new_password())
+    else:
+        administrator = (args.administrator, _private_password("Administrator password: "))
+        if args.action == "block":
+            accounts.block(args.login, admin=administrator)
+        else:
+            accounts.remove_membership(args.login, args.group, admin=administrator)
     print("Local account operation completed.")
 
 

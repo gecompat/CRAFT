@@ -20,7 +20,7 @@ from craft_shared.documents import extract_pdf, virtual_chunks
 from craft_shared.governor import Governor
 from craft_shared.policy import Route, Limits, Policy, Step
 from craft_shared.request import RequestScope
-from .authority import identifier, identifiers, resolve_session, window
+from .authority import identifier, identifiers, require_active_actor, resolve_session, window
 from .store import dump_snapshot, read_snapshot
 
 PROFILES = {"A": "e5-small-fd1525a9:prefix-v1:mean:384:cos:v1",
@@ -119,7 +119,7 @@ def _authority(state):
             or type(state.get("revision")) is not int or state["revision"] < 1):
         raise PermissionError("Unconfirmed authority")
     rights = {name: state[name] for name in ("issuer", "revision", "grants", "retired")}
-    for name in ("memberships", "groups", "denied", "validity"):
+    for name in ("memberships", "groups", "denied", "validity", "blocked_actors"):
         if name in state:
             rights[name] = state[name]
     return rights
@@ -215,6 +215,7 @@ class Rights:
     def _issue_session(self, state, actor):
         if identifier(actor) not in state.get("grants", {}):
             raise PermissionError()
+        require_active_actor(state, actor)
         token = secrets.token_urlsafe(32)
         now = self.store.now()
         state.setdefault("sessions", {})[digest(token.encode())] = {
