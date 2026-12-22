@@ -256,4 +256,14 @@ maintenance locks. Use `InstalledReleaseBackend` with
 external-supervisor tests install local fixture wheels, exercise the
 running control process and simulate SQL evidence. The sealed startup test
 uses the portal code to verify readiness without an admitted search.
-Qualification against a live SQL target is pending.
+The workflow passed against isolated SQL Server 2025 on Windows and Ubuntu
+under WSL using synthetic data, the base portal on one application host,
+regular portal workers and an explicitly designated supervisor. The gate
+stayed closed when a rights withdrawal lacked independent confirmation.
+The checks verified resumption after independent confirmation of current
+rights and after an interrupted switch.
+
+An earlier Windows resumption failure after package approval was restored
+could not be reproduced with the same packages. Its cause remains unknown.
+The results cover the tested runs. Reliable resumption across failures,
+multi-host operation and production use remain unqualified.
