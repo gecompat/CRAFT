@@ -156,8 +156,7 @@ after container removal, then previews and confirms data erasure separately.
 The Ollama test uses two independent clients in the test instance's network
 namespace and checks that both can still list the empty model inventory after
 the local declarations are removed. Both tests use cached images and private
-network namespaces with port
-publication disabled.
+network namespaces with port publication disabled.
 
 Both tests install the actual native deinstaller modules into a disposable
 virtual environment from synthetic fixture wheels. A loopback-only probe
@@ -165,3 +164,25 @@ worker stands in for the full portal workload. The installed copy rejects
 removal from inside its own installation. The independent bootstrap removes
 the installation, and a final scan verifies the absence of the installed
 deinstaller and its helpers.
+
+To qualify the installed portal and deinstaller from development wheels,
+provide a target-specific, independently checked wheelhouse and matching
+manifest as `CRAFT_TEST_SERVICE_WHEELHOUSE` and `CRAFT_TEST_SERVICE_MANIFEST`.
+Set both variables along with the local Ollama image and engine variables
+above. This check uses the [native installer preflight](INSTALL.md#qualify-wheels-before-installation-or-update)
+and installs the supplied wheels offline.
+
+```text
+python -B -m unittest discover -s tests -p test_container_service_products.py -k installed_development_wheels -v
+```
+
+The check compares installed portal, deinstaller and Shared modules with the
+approved wheels. It starts the installed portal with its synthetic loopback
+probe and removes the `EXISTING` Ollama declaration while the portal is
+serving. It then stops the portal, removes the native installation using the
+independent bootstrap and checks that both Ollama clients can still list the
+empty model inventory. The end check verifies the installation root is absent
+and the portal port is available again. Runtime cleanup checks the run's
+container and volume names and ownership labels. The test also reports any
+additions or removals in the overall engine inventory and fails on a
+difference. Reconcile the reported changes separately.

@@ -1,7 +1,7 @@
 """Opt-in qualification against approved, already local vendor images."""
 
 from base64 import b64decode, urlsafe_b64encode
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from hashlib import sha256
 from http.client import HTTPResponse
 from io import BytesIO, StringIO
@@ -26,6 +26,8 @@ QDRANT = os.environ.get("CRAFT_TEST_SERVICE_QDRANT")
 OLLAMA = os.environ.get("CRAFT_TEST_SERVICE_OLLAMA")
 QDRANT_VERSION = os.environ.get("CRAFT_TEST_SERVICE_QDRANT_VERSION")
 TMP = os.environ.get("CRAFT_TEST_SERVICE_TMP")
+WHEELHOUSE = os.environ.get("CRAFT_TEST_SERVICE_WHEELHOUSE")
+MANIFEST = os.environ.get("CRAFT_TEST_SERVICE_MANIFEST")
 SRC = Path(__file__).resolve().parents[1] / "src"
 
 HTTP_PROBE = r"""
@@ -126,13 +128,18 @@ def _native_inputs(parent):
         "commits": {"craft-evidence": "a" * 40, "craft-evidence-shared": "b" * 40},
         "wheels": {wheel.name: sha256(wheel.read_bytes()).hexdigest() for wheel in (app, shared)},
     }))
+    config, port = _native_plan(parent)
+    return str(wheelhouse), str(manifest), config, port
+
+
+def _native_plan(parent):
     with socket.socket() as candidate:
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
     config = parent / "plan.json"
     config.write_text(json.dumps({"schema": 1, "services": [
         {"name": "portal", "bind": "127.0.0.1", "port": port}]}))
-    return str(wheelhouse), str(manifest), str(config), port
+    return str(config), port
 
 
 class _Wire:
@@ -185,11 +192,22 @@ class ServiceQualification(unittest.TestCase):
                 if receipt.is_file():
                     claims.add(cli._read_receipt(receipt.parent)["instance"])
                 self.cleanup_runtime(baseline, claims)
+                names = set(self.engine.call("ps", "--all", "--format", "{{.Names}}").splitlines())
+                self.assertFalse(claims & names, "A named test container remains.")
+                self.assertFalse(any(self.engine.call("ps", "--all", "--quiet", "--filter",
+                                                      f"label={cli.CLAIM}={claim}") for claim in claims),
+                                 "A labelled test container remains.")
+                self.assertFalse(any(self.engine.volumes(claim) for claim in claims),
+                                 "A labelled test volume remains.")
                 end = _snapshot(self.engine)
-                self.assertEqual({key: (len(end[key] - ids), len(ids - end[key])) for key, ids in baseline.items()},
-                                 dict.fromkeys(baseline, (0, 0)))
+                self.assertFalse({name + "-data" for name in claims} & end["volumes"],
+                                 "A named test volume remains.")
+                delta = {key: (len(end[key] - ids), len(ids - end[key])) for key, ids in baseline.items()}
+                print(RUN, ENGINE, product, "runtime inventory changes (added, removed)", delta, flush=True)
+                self.assertFalse(any(added or removed for added, removed in delta.values()),
+                                 "Runtime inventory differs from baseline. Reconcile the reported changes separately.")
         self.assertFalse(parent.exists())
-        print(RUN, ENGINE, product, "runtime inventory equal and run directory absent", flush=True)
+        print(RUN, ENGINE, product, "owned runtime resources and run directory absent", flush=True)
 
     def cleanup_runtime(self, baseline, claims):
         inspect = self.engine.call
@@ -246,11 +264,17 @@ class ServiceQualification(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual({key: reply["result"][key] for key in point}, point)
 
-    def native_command(self, root, action, *options, python=sys.executable, installed=False, succeeds=True):
-        launcher = ["-I", "-B"] if installed else ["-S", "-B"]
+    def native_launcher(self, root, action, *options, python=sys.executable, installed=False):
+        args = [python, "-B", "-I" if installed else "-S", "-m", "craft_app.installer", action]
+        if action != "preflight":
+            args.extend(["--root", root])
         env = {key: value for key, value in os.environ.items() if not key.startswith("CRAFT_")}
         env["PYTHONPATH"] = str(SRC)
-        result = subprocess.run([python, *launcher, "-m", "craft_app.installer", action, "--root", root, *options],
+        return [*args, *options], env
+
+    def native_command(self, root, action, *options, python=sys.executable, installed=False, succeeds=True):
+        args, env = self.native_launcher(root, action, *options, python=python, installed=installed)
+        result = subprocess.run(args,
                                 env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=180)
         if succeeds:
             if result.returncode:
@@ -259,18 +283,77 @@ class ServiceQualification(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         return json.loads(result.stderr.splitlines()[-1])
 
-    def install_native(self, parent):
-        wheelhouse, manifest, config, port = _native_inputs(parent)
+    def install_native(self, parent, packages=None):
         root = parent / "native"
-        result = self.native_command(root, "install", "--wheelhouse", wheelhouse,
-                                     "--manifest", manifest, "--config", config, "--probe")
+        if packages:
+            wheelhouse, manifest = packages
+            config, port = _native_plan(parent)
+            preflight = self.native_command(root, "preflight", "--wheelhouse", wheelhouse, "--manifest", manifest)
+            self.assertTrue(preflight["preflight"])
+            approval = installer.read(manifest)
+            self.assertEqual(preflight["wheel_count"], len(approval["wheels"]))
+        else:
+            wheelhouse, manifest, config, port = _native_inputs(parent)
+        result = self.native_command(root, "install", "--wheelhouse", wheelhouse, "--manifest", manifest,
+                                     "--config", config, "--probe")
         self.assertTrue(result["probe"])
         state = json.loads((root / "state.json").read_text())
         slot = root / ("slot-" + state["current"]["slot"])
         python = installer.interpreter(slot)
         self.assertTrue(python.is_file())
         self.assertTrue(list((slot / "env").rglob("craft_app/installer.py")))
+        if packages:
+            self.assertEqual(result["commits"], approval["commits"])
+            self.assertEqual(result["bindings"][0]["scope"], "loopback")
+            self.assertEqual(result["bindings"][0]["port"], port)
+            self.verify_installed_wheels(slot, wheelhouse, approval)
         return root, python, port
+
+    def verify_installed_wheels(self, slot, wheelhouse, approval):
+        library = slot / "env"
+        checks = {
+            "craft_evidence-": ("craft_app/__main__.py", "craft_app/portal.py", "craft_app/installer.py",
+                               "craft_app/_installer_uninstall.py", "craft_app/container_service.py"),
+            "craft_evidence_shared-": ("craft_shared/network.py", "craft_shared/embeddings.py"),
+        }
+        for prefix, modules in checks.items():
+            filename, = (name for name in approval["wheels"] if name.startswith(prefix))
+            with ZipFile(wheelhouse / filename) as wheel:
+                for module in modules:
+                    installed, = library.rglob(module)
+                    self.assertTrue(installed.resolve(strict=True).is_relative_to(library))
+                    self.assertEqual(sha256(installed.read_bytes()).digest(), sha256(wheel.read(module)).digest(),
+                                     f"Installed module differs from the approved wheel: {module}")
+
+    @contextmanager
+    def serving_native(self, root):
+        state = installer.read(root / "state.json")
+        endpoint = installer._portal(state["current"]["config"])
+        args, env = self.native_launcher(root, "serve")
+        with subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as worker:
+            try:
+                deadline = time.monotonic() + 60
+                while True:
+                    self.assertIsNone(worker.poll(), "The installed portal exited before serving.")
+                    try:
+                        installer._health(worker, endpoint)
+                    except (OSError, ValueError, installer.InstallationError):
+                        if time.monotonic() >= deadline:
+                            self.fail("The installed portal did not pass the loopback health check.")
+                        time.sleep(0.25)
+                    else:
+                        break
+                yield
+            finally:
+                if worker.poll() is None:
+                    try:
+                        self.native_command(root, "stop")
+                        self.assertEqual(worker.wait(timeout=30), 0)
+                    finally:
+                        if worker.poll() is None:
+                            worker.kill()
+                            worker.wait()
 
     def remove_native(self, root, python, port):
         preview = self.native_command(root, "uninstall", "--all")
@@ -278,9 +361,11 @@ class ServiceQualification(unittest.TestCase):
         refusal = self.native_command(root, "uninstall", *options, python=python, installed=True, succeeds=False)
         self.assertIn("independent Python", refusal["error"])
         self.assertTrue(root.exists())
-        self.assertEqual(self.native_command(root, "uninstall", *options)["status"], "removed")
+        removed = self.native_command(root, "uninstall", *options)
+        self.assertEqual(removed["status"], "removed")
+        self.assertEqual(removed["remaining_root_entries"], [])
         self.assertEqual(self.native_command(root, "scan-remnants")["status"], "absent")
-        self.assertFalse(root.exists())
+        self.assertFalse(os.path.lexists(root))
         with socket.socket() as listener:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -334,6 +419,14 @@ class ServiceQualification(unittest.TestCase):
 
     @unittest.skipUnless(OLLAMA, "Supply a pinned local Ollama image.")
     def test_shared_ollama_survives_local_declaration_removal(self):
+        self.exercise_shared_ollama(("EXISTING", "EXTERNAL", "DISABLED"))
+
+    @unittest.skipUnless(OLLAMA and (WHEELHOUSE or MANIFEST), "Supply a local Ollama image and approved wheels.")
+    def test_installed_development_wheels_with_existing_ollama(self):
+        self.assertTrue(WHEELHOUSE and MANIFEST, "Supply both the wheelhouse and the approved manifest.")
+        self.exercise_shared_ollama(("EXISTING",), (Path(WHEELHOUSE).resolve(), Path(MANIFEST).resolve()))
+
+    def exercise_shared_ollama(self, modes, packages=None):
         with self.isolated("ollama") as (parent, claims):
             name = RUN + "-ollama"
             volume = name + "-data"
@@ -351,14 +444,20 @@ class ServiceQualification(unittest.TestCase):
                                  "--label", f"{cli.CLAIM}={client}", OLLAMA, "list")
             self.list_models(clients[0], retry=True)
             self.list_models(clients[1])
-            native, python, port = self.install_native(parent)
-            for mode in ("EXISTING", "EXTERNAL", "DISABLED"):
-                root = parent / mode.lower()
-                self.command(root, "create", "--service", "ollama", "--mode", mode)
-                self.command(root, "remove", "--data", status=1)
-                self.assertEqual(self.remove(root, "--service")["status"], "removed")
-                self.assertFalse(root.exists())
+            native, python, port = self.install_native(parent, packages)
+            with self.serving_native(native) if packages else nullcontext():
+                for mode in modes:
+                    root = parent / mode.lower()
+                    self.command(root, "create", "--service", "ollama", "--mode", mode)
+                    self.command(root, "remove", "--data", status=1)
+                    self.assertEqual(self.remove(root, "--service")["status"], "removed")
+                    self.assertFalse(root.exists())
+                if packages:
+                    for client in clients:
+                        self.list_models(client)
             self.remove_native(native, python, port)
+            self.assertEqual({entry.name for entry in parent.iterdir()},
+                             {"plan.json"} if packages else {"wheels", "manifest.json", "plan.json"})
             for client in clients:
                 self.list_models(client)
             current = self.no_network(name)
