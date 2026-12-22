@@ -135,3 +135,33 @@ available outside the instance.
 
 Use [the native uninstall workflow](UNINSTALL.md#remove-the-installation)
 for the separately installed portal and portable components.
+
+## Qualify removal with vendor services
+
+The opt-in product tests use approved images already present in the selected
+local engine store. From the repository root with `src` on Python's import
+path, set `CRAFT_TEST_SERVICE_RUN` to a unique lowercase test identifier and
+`CRAFT_TEST_SERVICE_ENGINE` to `docker` or `podman`. Supply approved digest
+references in `CRAFT_TEST_SERVICE_QDRANT` or `CRAFT_TEST_SERVICE_OLLAMA`.
+When testing Qdrant, also set `CRAFT_TEST_SERVICE_QDRANT_VERSION` to the
+version that the service reports. To place all test-instance directories
+under a specific temporary parent, set `CRAFT_TEST_SERVICE_TMP`.
+
+```text
+python -B -m unittest discover -s tests -p test_container_service_products.py -v
+```
+
+The Qdrant test reads a synthetic point from a second isolated process
+after container removal, then previews and confirms data erasure separately.
+The Ollama test uses two independent clients in the test instance's network
+namespace and checks that both can still list the empty model inventory after
+the local declarations are removed. Both tests use cached images and private
+network namespaces with port
+publication disabled.
+
+Both tests install the actual native deinstaller modules into a disposable
+virtual environment from synthetic fixture wheels. A loopback-only probe
+worker stands in for the full portal workload. The installed copy rejects
+removal from inside its own installation. The independent bootstrap removes
+the installation, and a final scan verifies the absence of the installed
+deinstaller and its helpers.
