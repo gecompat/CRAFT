@@ -4,9 +4,11 @@ import os
 import unittest
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import contextmanager
+from inspect import signature
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
+from time import monotonic_ns
 from unittest.mock import MagicMock, Mock, patch
 
 from craft_app import __main__ as app
@@ -14,7 +16,9 @@ from craft_app.accounts import LocalAccounts
 from craft_app.distributed_pool import DistributedSqlGovernor
 from craft_app.pool import SqlGovernor, check_pool, model_governor
 from craft_app.update_plan_live import MaintenanceGate
+from craft_shared.distributed import DistributedGovernor, SqlPool
 from craft_shared.request import RequestScope, admission
+from craft_shared.resources import ResourceHost, ResourcePool
 
 
 class Database:
@@ -155,6 +159,121 @@ class SessionPoolTests(unittest.TestCase):
             self.assertEqual(second.kwargs, {"database": "Catalog", "store_id": catalog._identity,
                                              "role": "catalog", "gate": gate})
             self.assertFalse(gate_path.exists())
+
+
+class DistributedRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.database = Database()
+        self.database.distributed = True
+        self.state = {"version": 1, "attempts": {}, "capacity": 1, "min": 0, "max": 1,
+                      "burst": 0, "next": 0, "capacity_controller": "controller"}
+        self.seen = set()
+
+        @contextmanager
+        def pool_transaction(_pool):
+            def register(attempt):
+                self.assertNotIn(attempt, self.seen)
+                self.seen.add(attempt)
+
+            yield self.state, monotonic_ns() // 1_000_000, register
+
+        patcher = patch.object(SqlPool, "transaction", pool_transaction)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.assertEqual(self.state["attempts"], {})
+        self.assertFalse(self.database.lock.locked())
+        self.assertTrue(all(session.closed for session in self.database.sessions))
+
+    def test_existing_callers_need_no_optional_keywords(self):
+        governor = DistributedSqlGovernor(self.database.connect)
+        with governor.slot("plain", kind="interactive", allowed=lambda: True, timeout=0) as lease:
+            self.assertTrue(self.database.lock.locked())
+            lease.check()
+        self.state["capacity"] = 0
+        with self.assertRaises(TimeoutError), governor.slot(
+            "busy", kind="interactive", allowed=self.fail, timeout=0
+        ):
+            self.fail("An immediate request waited for capacity")
+
+    @unittest.skipIf("live_route" in signature(DistributedGovernor.slot).parameters,
+                     "Requires Shared without live routing")
+    def test_older_shared_rejects_explicit_features_before_opening_sql(self):
+        with self.assertRaisesRegex(RuntimeError, "Capacity control requires"):
+            DistributedSqlGovernor(self.database.connect, capacity_controller="controller")
+        governor = DistributedSqlGovernor(self.database.connect)
+        with self.assertRaisesRegex(RuntimeError, "Live routing requires"), governor.slot(
+            "unsupported", kind="interactive", allowed=self.fail, live_route=lambda: True
+        ):
+            self.fail("An unsupported live route admitted work")
+        self.assertEqual(self.database.sessions, [])
+        self.assertEqual(self.seen, set())
+
+    @unittest.skipUnless("distributed" in signature(ResourcePool).parameters,
+                         "Requires Shared with distributed resource pools")
+    def test_resource_host_revokes_and_returns_claim_without_bypassing_mixed_lock(self):
+        verify = Mock()
+        governor = DistributedSqlGovernor(self.database.connect, verify=verify, capacity_controller="controller")
+        pool = ResourcePool(1, distributed=governor)
+        owner = ResourceHost({"model": pool}, {"search": "model"})
+        source = ResourceHost({}, {})
+        owner.configure_sharing(offer=True, receive=False)
+        source.configure_sharing(offer=False, receive=True)
+        allowed = Mock(return_value=True)
+        broker_route = Event()
+        broker_route.set()
+
+        with self.database.lock, self.assertRaisesRegex(RuntimeError, "legacy SQL model lock"), owner.slot(
+            "search", "blocked", source=source, kind="interactive", allowed=allowed, live_route=broker_route.is_set
+        ):
+            self.fail("A distributed request overlapped the exclusive lock")
+        self.assertEqual(self.seen, set())
+        allowed.assert_not_called()
+
+        with self.assertRaises(PermissionError), owner.slot(
+            "search", "running", source=source, kind="interactive",
+            allowed=admission(allowed), live_route=broker_route.is_set
+        ) as lease:
+            self.assertTrue(self.database.lock.locked())
+            self.assertEqual(governor.active, 1)
+            broker_route.clear()
+            lease.check()
+        allowed.assert_called_once_with()
+        self.assertEqual(governor.active, 0)
+        self.assertFalse(self.database.lock.locked())
+        self.assertEqual(verify.call_count, 2)
+
+        legacy = SqlGovernor(self.database.connect)
+        with self.assertRaisesRegex(RuntimeError, "configured for distributed"), legacy.slot(
+            "legacy", kind="interactive", allowed=lambda: True, timeout=0
+        ):
+            self.fail("Legacy worker used a distributed pool")
+        with owner.slot("search", "next", kind="interactive", allowed=lambda: True):
+            self.assertEqual(governor.active, 1)
+
+    @unittest.skipUnless("distributed" in signature(ResourcePool).parameters,
+                         "Requires Shared with distributed resource pools")
+    def test_resource_host_rechecks_route_before_admission_at_zero_capacity(self):
+        governor = DistributedSqlGovernor(self.database.connect, capacity_controller="controller")
+        reader = DistributedSqlGovernor(self.database.connect)
+        pool = ResourcePool(1, distributed=governor)
+        with self.assertRaises(PermissionError):
+            ResourcePool(1, distributed=reader).update_load(1)
+        self.assertEqual(pool.update_load(1).capacity, 0)
+        owner = ResourceHost({"model": pool}, {"search": "model"})
+        # The host accepts the initial route. Shared checks it again while waiting.
+        live_route = Mock(side_effect=(True, False))
+        allowed = Mock(return_value=True)
+        with self.assertRaises(PermissionError), owner.slot(
+            "search", "waiting", kind="interactive", allowed=admission(allowed), live_route=live_route
+        ):
+            self.fail("A revoked route admitted work")
+        self.assertIn("waiting", self.seen)
+        allowed.assert_not_called()
+        self.assertEqual(governor.active, 0)
+        self.assertFalse(self.database.lock.locked())
+        self.assertEqual(pool.update_load(0).capacity, 1)
 
 
 class SqlGovernorTests(unittest.TestCase):

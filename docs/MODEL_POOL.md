@@ -11,6 +11,23 @@ The configured portal and stdio launcher use `CRAFT_MODEL_POOL=legacy` unless th
 
 A configured current legacy worker checks the model row under its exclusive model lock and declines to run when the row exists. A distributed worker holds a compatible shared SQL lock while it has a pending or running claim. It refuses to start model work when an exclusive legacy lock is already held. Keep older builds stopped during distributed operation. Those builds cannot check the durable mode marker and may attempt legacy work if an application lock session is lost.
 
+## Optional resource-host integration
+
+An application embedding CRAFT can explicitly use a `DistributedSqlGovernor`
+with Shared's `ResourcePool(..., distributed=governor)` and `ResourceHost.slot`.
+This requires a Shared build with distributed resource pools and live route
+checks. The host can supply a live route guard independently of the request's
+authorization guard. Shared checks the route while waiting and at cooperative
+lease checks. A revoked route stops the work at a check and follows normal claim cleanup.
+The SQL authority check and mixed-mode lock still apply.
+
+Pass `capacity_controller` to the governor constructor only for the controller
+assigned in the existing SQL pool row. Shared validates the controller and
+bounds before updating capacity. Existing callers can omit both options,
+including with Shared builds that lack these interfaces. Explicit use with
+an incompatible Shared build fails. The portal and stdio launchers retain
+their existing mode and configuration.
+
 ## Check and return capacity
 
 Run the Shared cross-process tests and the two-host SQL probe in a disposable authority as described in the [Shared integration guide](https://github.com/gecompat/CRAFT_Shared/blob/main/docs/INTEGRATION.md#coordinate-a-shared-model-pool-through-sql-server). Compare wait times by class and verify that the foreground uses the available slot while the import is waiting, then verify that import resumes once. Run the application adapter tests with `python -B -m unittest discover -s tests -p test_pool.py`. Use a separate approved synthetic pilot to exercise application search and indexing against the selected authority before any rollout.
