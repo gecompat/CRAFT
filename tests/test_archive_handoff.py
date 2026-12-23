@@ -26,7 +26,7 @@ if importlib.util.find_spec("craft_archive"):
     from craft_archive.scans import Page
 
 
-GRANTS = ("fixture-inspect", "fixture-copy", "fixture-register")
+REGISTER_GRANT = "fixture-register"
 
 
 def broken_sink(_):
@@ -42,7 +42,7 @@ class Fixture:
         self.area = CatalogArea(target_root, home / "catalog.sqlite", journal)
         self.rights = Rights(Store())
         if seed is None:
-            self.rights.change(actor, GRANTS)
+            self.rights.change(actor, ())
             self.rights.change("reader", ())
         else:
             self.rights.store.commit(0, seed)
@@ -58,7 +58,9 @@ class Fixture:
         assignment = Assignment("scan-" + actor, self.source, "fixture-rule", revision,
                                 action="copy", targets=(target,))
         pages = [Page(assignment.key, i, revision, i) for i in (1, 2, 3)]
-        handle, _ = self.adapter.bind(assignment, pages)
+        handle, filing = self.adapter.bind(assignment, pages)
+        self.grants = (filing["inspect"], filing["copy"], REGISTER_GRANT)
+        self.rights.change(actor, self.grants)
         version, _ = self.adapter.assign(handle, {"letter": (3, 1)}, pending=(2,))
         batch_source = BatchSource(assignment.key, self.source, revision, stamp, 3)
         batch = BatchArchive(self.adapter._binding(handle).scan, batch_source, journal,
@@ -68,7 +70,7 @@ class Fixture:
         output = ("Synthetic approved output for " + actor).encode()
         document = DocumentApproval(key, batch.layout, batch_source, "letter", target, "fixture-rule",
                                     digest(output), output)
-        self.approval = CatalogApproval(actor, handle, version, document, (3, 1), GRANTS, "2025", "vendor")
+        self.approval = CatalogApproval(actor, handle, version, document, (3, 1), self.grants, "2025", "vendor")
         self.key = key
         with transfer._file_lock(_area_lock_path(self.area, transfer)):
             result = batch.store(actor, key)
@@ -81,7 +83,7 @@ class Fixture:
         current, labels, _, _ = self.rights.session(self.token)
         return (actor == current and source == self.approval.document.source
                 and requested == self.approval.document and pages == (3, 1)
-                and actions == ("inspect", "copy") and set(GRANTS[:2]) <= labels)
+                and actions == ("inspect", "copy") and set(self.grants[:2]) <= labels)
 
     def load_document(self, actor, key):
         record = self.load(actor, key)
@@ -182,6 +184,28 @@ class ArchiveHandoffTests(unittest.TestCase):
         self.assertEqual(str(hidden.exception), str(missing.exception))
         self.assertFalse(fixture.area.database.exists())
 
+    def test_existing_filing_labels_from_another_handle_are_refused(self):
+        fixture = Fixture(self.home)
+        other = fixture.inbox / "separate.fixture"
+        other.write_bytes(b"Synthetic separate archive job.")
+        revision = digest(other.read_bytes())
+        assignment = Assignment("separate-job", other, "fixture-rule", revision,
+                                action="copy", targets=(fixture.area.root / "separate-output.fixture",))
+        handle, filing = fixture.adapter.bind(assignment, [Page(assignment.key, 1, revision, 1)])
+        self.assertNotEqual(handle, fixture.approval.handle)
+        foreign = (filing["inspect"], filing["copy"], fixture.grants[2])
+        self.assertNotEqual(foreign[:2], fixture.grants[:2])
+        fixture.rights.change(fixture.actor, foreign)
+        self.assertLessEqual(set(foreign), fixture.rights.session(fixture.token)[1])
+        fixture.approval = replace(fixture.approval, grants=foreign)
+        with self.assertRaises(ArchiveUnavailable) as denied:
+            fixture.register()
+        with self.assertRaises(ArchiveUnavailable) as missing:
+            fixture.register(key=uuid4().hex)
+        self.assertEqual(str(denied.exception), str(missing.exception))
+        self.assertFalse(fixture.area.database.exists())
+        self.assertEqual(fixture.file_evidence(), fixture.before)
+
     def test_unavailable_approval_store_has_unknown_cause_and_neutral_output(self):
         fixture = Fixture(self.home)
         with self.assertRaises(ArchiveUnavailable) as missing:
@@ -237,7 +261,7 @@ class ArchiveHandoffTests(unittest.TestCase):
 
         def revoke(catalog, *args, **kwargs):
             result = original(catalog, *args, **kwargs)
-            fixture.rights.change(fixture.actor, GRANTS[:2])
+            fixture.rights.change(fixture.actor, fixture.grants[:2])
             return result
 
         with patch.object(Catalog, "_register", revoke), self.assertRaises(ArchiveUnavailable):
@@ -246,7 +270,7 @@ class ArchiveHandoffTests(unittest.TestCase):
         self.assertEqual(fixture.file_evidence(), fixture.before)
         with self.assertRaises(ArchiveUnavailable):
             fixture.register()
-        fixture.rights.change(fixture.actor, GRANTS)
+        fixture.rights.change(fixture.actor, fixture.grants)
         self.assertEqual(fixture.register().key, fixture.placement.key)
 
     def test_cancellation_after_candidate_write_rolls_back(self):
@@ -300,7 +324,7 @@ class ArchiveHandoffTests(unittest.TestCase):
     def test_distinct_craft_callers_share_the_area_lease_through_commit(self):
         authority = Rights(Store())
         for actor in ("operator-a", "operator-b"):
-            authority.change(actor, GRANTS)
+            authority.change(actor, ())
         authority.change("reader", ())
         _, seed = authority.store.load()
         fixture = Fixture(self.home, actor="operator-a", seed=seed)

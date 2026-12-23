@@ -64,6 +64,9 @@ def _load(service, token, scope, approval_id, load_approval, document_type):
             or len(set(approval.grants)) != 3 or not set(approval.grants) <= rights):
         raise _Denied("access")
     binding = service._binding(approval.handle)
+    filing = binding.filing_grants
+    if approval.grants[:2] != (filing.get("inspect"), filing.get("copy")):
+        raise _Denied("access")
     assignment = binding.assignment
     source = approval.document.source
     if (type(approval.revision) is not int or approval.revision != binding.scan.revision

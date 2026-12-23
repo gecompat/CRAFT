@@ -72,8 +72,9 @@ The optional in-process Archive adapter offers
 for the synthetic pilot. The trusted application supplies a single private
 `CatalogArea` and a live, actor-scoped lookup for the exact `CatalogApproval`.
 The approval binds the CRAFT review handle and revision, the document and its
-physical page order, separate inspection, copy and catalog registration grants,
-and the classification metadata. Clients cannot supply these records as
+physical page order, and classification metadata. Inspection and copy must
+use the filing grants issued for that exact review handle. Registration uses
+its own trusted grant. Clients cannot supply these records as
 proof. A fresh Shared `RequestScope` and current CRAFT session are required
 on every attempt. `review_filing` still reports whole-file review metadata.
 
