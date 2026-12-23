@@ -34,7 +34,8 @@ class PreflightTests(unittest.TestCase):
         self.options = ["preflight", "--wheelhouse", str(self.wheelhouse),
                         "--manifest", str(self.manifest)]
 
-    def wheel(self, distribution, version="1.0", tag="py3-none-any", headers="", name=None):
+    def wheel(self, distribution, version="1.0", tag="py3-none-any", headers="", name=None,
+              *, module=None):
         stem = f"{distribution.replace('-', '_')}-{version}"
         path = self.wheelhouse / f"{stem}-{tag}.whl"
         dist_info = f"{stem}.dist-info"
@@ -42,7 +43,7 @@ class PreflightTests(unittest.TestCase):
             f"{dist_info}/METADATA": (f"Metadata-Version: 2.1\nName: {name or distribution}\n"
                                       f"Version: {version}\n{headers}\n"),
             f"{dist_info}/WHEEL": f"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: {tag}\n",
-            f"{distribution.replace('-', '_')}/__init__.py":
+            f"{module or distribution.replace('-', '_')}/__init__.py":
                 "raise RuntimeError('Package code must never run during preflight')\n",
         }
         records = []
@@ -126,6 +127,39 @@ class PreflightTests(unittest.TestCase):
         self.wheel("craft-evidence-shared")
         self.wheel("craft-knowledge")
         self.invoke("approved commits must match")
+
+    def test_archive_requires_matching_commit_wheel_and_package(self):
+        self.wheel("craft-evidence")
+        self.wheel("craft-evidence-shared")
+        self.document["commits"]["craft-archive"] = "c" * 40
+        self.invoke("approved commits must match")
+        wrong_name = self.wheel("craft-archive", version="0.1.0.dev2", name="other")
+        self.invoke("metadata disagree")
+        del self.document["wheels"][wrong_name.name]
+        old = self.wheel("craft-archive", version="0.1.0.dev1")
+        self.invoke("supported Archive wheel version is 0.1.0.dev2")
+        del self.document["wheels"][old.name]
+        self.wheel("craft-archive", version="0.1.0.dev2", module="other")
+        self.invoke("must provide the craft_archive package")
+        path = self.wheel("craft-archive", version="0.1.0.dev2")
+        data = path.read_bytes()
+        path.unlink()
+        self.invoke("absent")
+        path.write_bytes(data + b"different")
+        self.invoke("checksum mismatch")
+        path.write_bytes(data)
+        del self.document["commits"]["craft-archive"]
+        self.invoke("approved commits must match")
+
+    def test_archive_preflight_without_knowledge(self):
+        self.wheel("craft-evidence")
+        self.wheel("craft-evidence-shared")
+        self.wheel("craft-archive", version="0.1.0.dev2")
+        self.document["commits"]["craft-archive"] = "c" * 40
+        self.manifest.write_text(json.dumps(self.document), encoding="ascii")
+        self.assertEqual(preflight(self.wheelhouse, self.manifest)["versions"], {
+            "craft-evidence": "1.0", "craft-evidence-shared": "1.0", "craft-archive": "0.1.0.dev2",
+        })
 
     def test_invalid_archive_and_disagreeing_identity(self):
         path = self.wheel("craft-evidence", name="other")

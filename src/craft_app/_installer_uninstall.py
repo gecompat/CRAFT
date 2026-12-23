@@ -479,7 +479,7 @@ def _plan(root, root_id, mounts, args):
     resources.append(_resource("portal", "owned" if verified else "unverified",
                                "All generations are removed together; there is no portal or rollback afterwards.",
                                ownership="installer" if verified else "unknown",
-                               consumers="Portal and any bundled Knowledge module.",
+                               consumers="Portal and any bundled Knowledge or Archive library.",
                                files=len(entries), data="external and retained"))
     blocked = any(item["status"] == "blocked" or (
         item["status"] == "unverified" and (whole or portal and item["component"] == "portal"))

@@ -7,7 +7,7 @@ import re
 import sys
 import sysconfig
 
-from ._installer_packages import InstallationError, _identity, _index, _verified_metadata, _versions, read
+from ._installer_packages import InstallationError, _index, _verified_metadata, _versions, read
 
 
 @contextmanager
@@ -33,7 +33,7 @@ def _bundled_packaging():
         sys.path.remove(str(wheel))
 
 
-def _check_wheel(filename, dist_info, fields, wheel_fields, target_tags):
+def _check_wheel(filename, dist_info, fields, wheel_fields, identity, target_tags):
     from pip._vendor.packaging.specifiers import SpecifierSet
     from pip._vendor.packaging.tags import parse_tag
     from pip._vendor.packaging.utils import parse_wheel_filename
@@ -41,7 +41,7 @@ def _check_wheel(filename, dist_info, fields, wheel_fields, target_tags):
 
     try:
         name, version, _, tags = parse_wheel_filename(filename)
-        declared_name, declared_version = _identity(fields)
+        declared_name, declared_version = identity
         expected_info = "-".join(filename.split("-", 2)[:2]) + ".dist-info"
         if (name, version, dist_info) != (declared_name, Version(declared_version), expected_info):
             raise InstallationError("Wheel filename and package metadata disagree.")
@@ -63,7 +63,6 @@ def _check_wheel(filename, dist_info, fields, wheel_fields, target_tags):
             raise InstallationError("Wheel requires a different Python version.")
     except ValueError:
         raise InstallationError("Invalid wheel version, tags or Python requirement.") from None
-    return declared_name, declared_version
 
 
 def _check_dependencies(versions, metadata):
@@ -114,10 +113,10 @@ def preflight(wheelhouse, manifest):
         identities = []
         metadata = {}
         for filename, digest in document["wheels"].items():
-            dist_info, fields, wheel_fields = _verified_metadata(wheelhouse / filename, digest)
-            name, version = _check_wheel(filename, dist_info, fields, wheel_fields, target_tags)
-            identities.append((name, version))
-            metadata[name] = fields
+            dist_info, fields, wheel_fields, identity = _verified_metadata(wheelhouse / filename, digest)
+            _check_wheel(filename, dist_info, fields, wheel_fields, identity, target_tags)
+            identities.append(identity)
+            metadata[identity[0]] = fields
         versions = _versions(document, identities)
         _check_dependencies(versions, metadata)
     return {"preflight": True, "release": document["release"], "wheel_count": len(versions),

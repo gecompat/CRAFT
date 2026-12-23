@@ -14,6 +14,12 @@ import tempfile
 from zipfile import BadZipFile, ZipFile
 
 
+_BASE_PACKAGES = {"craft-evidence", "craft-evidence-shared"}
+_ARCHIVE = "craft-archive"
+_APPLICATION_PACKAGES = _BASE_PACKAGES | {"craft-knowledge", _ARCHIVE}
+_ARCHIVE_VERSION = "0.1.0.dev2"
+
+
 class InstallationError(Exception):
     """Only operator-safe messages may be presented by the CLI."""
 
@@ -64,14 +70,13 @@ def inspect_config(slot, config, versions=None):
 
 
 def _index(document):
-    required = {"craft-evidence", "craft-evidence-shared"}
     if (not isinstance(document, dict)
             or set(document) != {"schema", "release", "commits", "wheels"}
             or type(document["schema"]) is not int or document["schema"] != 1
             or not isinstance(document["release"], str)
             or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", document["release"])
             or not isinstance(document["commits"], dict)
-            or set(document["commits"]) not in (required, required | {"craft-knowledge"})
+            or not _BASE_PACKAGES <= document["commits"].keys() <= _APPLICATION_PACKAGES
             or any(not isinstance(value, str) or not re.fullmatch("[0-9a-f]{40}", value)
                    for value in document["commits"].values())
             or not isinstance(document["wheels"], dict) or not document["wheels"]):
@@ -113,9 +118,12 @@ def _verified_metadata(source, digest, target=None):
                 parser = BytesParser()
                 fields = parser.parsebytes(wheel.read(metadata), headersonly=True)
                 wheel_fields = parser.parsebytes(wheel.read(wheel_info), headersonly=True)
+                identity = _identity(fields)
+                if identity[0] == _ARCHIVE and paths.count("craft_archive/__init__.py") != 1:
+                    raise InstallationError("The Archive wheel must provide the craft_archive package.")
         except BadZipFile:
             raise InstallationError("Invalid wheel archive. Check the approved release.") from None
-    return dist_info, fields, wheel_fields
+    return dist_info, fields, wheel_fields, identity
 
 
 def _identity(fields):
@@ -132,8 +140,8 @@ def _identity(fields):
 
 
 def _copy_verified(source, target, digest):
-    _, fields, _ = _verified_metadata(source, digest, target)
-    return _identity(fields)
+    _, _, _, identity = _verified_metadata(source, digest, target)
+    return identity
 
 
 def _versions(document, identities):
@@ -142,9 +150,10 @@ def _versions(document, identities):
         if name in versions:
             raise InstallationError("Select exactly one wheel per package and target.")
         versions[name] = version
-    applications = {"craft-evidence", "craft-evidence-shared", "craft-knowledge"}
-    if set(versions) & applications != set(document["commits"]):
+    if versions.keys() & _APPLICATION_PACKAGES != document["commits"].keys():
         raise InstallationError("Application wheels and approved commits must match.")
+    if _ARCHIVE in versions and versions[_ARCHIVE] != _ARCHIVE_VERSION:
+        raise InstallationError(f"The supported Archive wheel version is {_ARCHIVE_VERSION}.")
     return versions
 
 

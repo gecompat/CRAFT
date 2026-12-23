@@ -46,8 +46,9 @@ placeholder and list all dependency wheels.
 
 Use a public release label of up to 64 letters, digits, periods, underscores
 or hyphens starting with a letter or digit. Commit IDs and SHA-256 digests
-use 40 and 64 lowercase hexadecimal characters respectively. Include the
-`craft-knowledge` commit when its wheel is present. The operator attests
+use 40 and 64 lowercase hexadecimal characters respectively. For each
+optional package you select, include its wheel and its source commit
+(`craft-knowledge` or `craft-archive`). The operator attests
 the link between the source commits and the approved builds. The installer
 checks the copied bytes against the manifest and records the inventory in
 the private slot receipt. It cannot authenticate the manifest itself.
@@ -63,8 +64,8 @@ python -B -m craft_app.installer preflight --wheelhouse WHEELS --manifest approv
 
 Preflight reads the manifest and wheels without an installation root or a
 network connection. It checks the listed hashes, the CRAFT and Shared
-inventory (including Knowledge when listed), wheel metadata, platform
-tags, Python requirements and the versions required by the active
+inventory (including selected Knowledge and Archive wheels), wheel metadata,
+platform tags, Python requirements and the versions required by the active
 dependency markers. It follows requested dependency extras and rejects
 active direct URL requirements. It uses the interpreter's trusted
 `ensurepip` bundle for packaging rules and never imports the reviewed wheels.
@@ -76,6 +77,16 @@ JSON object with an `error` field to standard error. Keep the wheelhouse
 protected during verification and installation. Installation rechecks the
 copied files and still verifies dependency installation, native imports,
 the network plan and portal startup.
+
+### Include Archive in an offline installation
+
+Add the approved `craft-archive` wheel at version `0.1.0.dev2` and its
+SHA-256 to `wheels`, and its source commit to `commits`. Preflight checks
+that the wheel contains the `craft_archive` package. Use the same approved
+manifest and wheelhouse for `install` or `update`. The package is installed
+in the selected portal generation. Leave Archive out of the runtime
+`modules` setting. Archive integration in the portal is pending, and the
+installer starts no Archive service. Knowledge can be selected independently.
 
 ## Check the packages without operator data
 
@@ -173,8 +184,9 @@ retaining explicitly supplied modules, URL and proxy. Unknown settings are
 rejected. An update without a configuration preserves the current plan.
 
 - Use `"modules": ["knowledge"]` only with its approved wheel and
-  [operator settings](KNOWLEDGE.md). Archive has no runtime. Neither a
-  library nor a standard input/output session needs its own TCP port.
+  [operator settings](KNOWLEDGE.md). Archive is available as an optional wheel
+  and has no portal runtime. Neither a library nor a standard input/output
+  session needs its own TCP port.
 - For [direct HTTPS](PILOT.md#optional-direct-https), optionally run
   `python -B -m craft_app.local_tls portal-private` from a private working
   directory with the matching application and Shared dependencies installed.
