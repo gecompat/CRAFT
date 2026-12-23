@@ -11,7 +11,7 @@ CRAFT Universe is designed to help people and teams find answers in their own do
 | **CRAFT** | The base application owns search, source references, access checks, the browser portal and the `craft-universe` MCP server. The local PDF pilot runs with CRAFT Shared. Knowledgebase is optional, and the base application works independently of Archive and Safe. |
 | [**CRAFT Shared**](https://github.com/gecompat/CRAFT_Shared) | The Python library supplies PDF extraction, page-aware passage processing and controls for model selection and capacity. The application using it owns access decisions and document storage. |
 | [**CRAFT Knowledgebase**](https://github.com/gecompat/CRAFT_Knowledgebase) | The optional local Python pilot turns private observations into suggestions for human review and supports separately approved lessons for a defined audience. CRAFT can expose approved lessons and lookup skills through the portal and MCP when an operator configures a prepared Knowledgebase store. |
-| [**CRAFT Archive**](https://github.com/gecompat/CRAFT_Archive) | The standalone local Python pilot reviews supplied scan metadata, copies explicitly assigned originals and previews changes to existing placements. Integration with an installed CRAFT catalog remains to be evaluated. |
+| [**CRAFT Archive**](https://github.com/gecompat/CRAFT_Archive) | The standalone local Python pilot reviews supplied scan metadata, copies explicitly assigned originals and previews changes to existing placements. Its local catalog preserves page references through confirmed moves and returns. Connecting those updates to an installed CRAFT index or portal is the caller's responsibility. [Archive catalog exercise](https://github.com/gecompat/CRAFT_Archive/blob/main/docs/CATALOG.md#try-the-synthetic-exercise) |
 | [**CRAFT Safe**](https://github.com/gecompat/CRAFT_Safe) | A planned personal vault for highly sensitive information such as passwords. Its design uses CRAFT identity services and a protected client for retrieval. The public repository contains the design outline and plan. |
 
 In the PDF pilot, Shared extracts text and prepares passages for CRAFT. CRAFT checks access, ranks permitted passages and returns links to evidence through the browser portal or the [`craft-universe` MCP server](docs/PILOT.md#connect-an-mcp-client). With the optional Knowledgebase connected, those interfaces also serve approved lessons. Archive runs its own local filing exercises today. Safe's protected retrieval flow is planned.
@@ -35,6 +35,8 @@ In the PDF pilot, Shared extracts text and prepares passages for CRAFT. CRAFT ch
 
 The [sample generator](src/craft_app/fixtures.py) draws the northern answer into an image and stores the southern answer as text. The PDF pilot compares exact and meaning-based searches and opens each cited page. A reader with access only to the southern document gets no northern hit and cannot open its page in either interface. See the [example searches and access checks](src/craft_app/clients_check.py).
 
+For a Python application that needs an exact result first and an optional candidate to review later, see the [local progressive search pilot](docs/PROGRESSIVE_SEARCH.md). The portal and MCP retain their existing exact, semantic and hybrid search modes.
+
 ## Try it locally
 
 Use Python 3.10 or later on Windows or Linux. Place the [CRAFT](https://github.com/gecompat/CRAFT) and [CRAFT Shared](https://github.com/gecompat/CRAFT_Shared) checkouts side by side, with the shared checkout named `CRAFT_Shared`. Run this from the root of the CRAFT checkout. Use `python3` if that is the Python command on your system.
@@ -43,7 +45,7 @@ Use Python 3.10 or later on Windows or Linux. Place the [CRAFT](https://github.c
 python -B -c "import sys, unittest; sys.path[:0] = ['src', 'tests', '../CRAFT_Shared/src']; unittest.main(module='test_interfaces', argv=['unittest', '-v', 'PortalTests', 'ProtocolTests.test_lifecycle_and_validation'])"
 ```
 
-A successful run reports four tests and ends with `OK`. It checks the portal over loopback HTTP and MCP request handling in process using simulated results. It uses CRAFT and Shared directly from the checkouts with the Python standard library. To exercise a separate MCP client process and generate and search actual sample PDFs, follow the [PDF pilot guide](docs/PILOT.md).
+A successful run reports nine tests and ends with `OK`. It checks the portal over loopback HTTP and MCP request handling in process using simulated results. It uses CRAFT and Shared directly from the checkouts with the Python standard library. To exercise a separate MCP client process and generate and search actual sample PDFs, follow the [PDF pilot guide](docs/PILOT.md).
 
 ## Sources and access
 

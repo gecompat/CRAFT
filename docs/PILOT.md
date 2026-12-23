@@ -61,7 +61,7 @@ local Python API.
 
 Use the existing catalog, live permissions database and verified model settings described above. Follow [runtime SQL setup](SEARCH.md#open-the-verified-databases-at-runtime) to supply the two verified store IDs and the serving login. Also supply `CRAFT_SOURCE` for the source directory and `CRAFT_TOKEN` for a current session via the trusted launcher. `CRAFT_PORT` still selects the SQL port. Start the portal with `python -m craft_app portal --config network.json`. Open `http://127.0.0.1:8181/` only after the process prints `{"ready":true}`. For IPv6 use `::1` and open `http://[::1]:8181/`. On a binding error, check the selected local address, permissions and port. The portal never changes ports automatically.
 
-The configured process checks an authorized exact search, rejects an invalid session and calls its own HTTP listener. Readiness covers those checks. Full semantic search, external access and recovery need separate verification. To add [Knowledgebase](KNOWLEDGE.md), supply its existing operator settings and set `"modules": ["knowledge"]` at the top level. The configured session must also pass a knowledge search in that context. Omit `--knowledge` when using a file. Archive has no runtime yet.
+The configured process checks an authorized exact search, rejects an invalid session and calls its own HTTP listener. Readiness covers those checks. Full semantic search, external access and recovery need separate verification. To add [Knowledgebase](KNOWLEDGE.md), supply its existing operator settings and set `"modules": ["knowledge"]` at the top level. The configured session must also pass a knowledge search in that context. Omit `--knowledge` when using a file. Archive has a [standalone local pilot](https://github.com/gecompat/CRAFT_Archive/blob/main/docs/CATALOG.md#try-the-synthetic-exercise). The configured CRAFT portal loads Knowledgebase only when requested. Archive catalog updates require a caller-provided connection to any installed CRAFT index or portal.
 
 With `--supervised`, keep standard input open until shutdown. The supervisor checks `GET /health` locally at the bound address with the internal Host and no forwarding headers or Origin. It reports session availability without refreshing idle time. For a disposable package check, add `--probe` to the supervised command. This requires loopback and uses only empty in-memory stores and a temporary session. It cannot verify operator data, SQL or a model.
 
@@ -104,6 +104,24 @@ authority, source, model and current session settings through the trusted
 launcher described above. Keep credentials and session tokens out of the
 client configuration. After initialization, the base server lists `search`
 and `open`.
+
+### Interpret MCP failures
+
+If a search is partial, use an exact query for a known phrase or try again
+later. If an open returns `Unavailable.`, refresh the search and use a
+current result. Ask the operator to check access if the item is still
+needed. The same response covers missing and hidden items.
+
+Trusted Python callers embedding the stdio server can supply a
+`diagnostic_sink` to `craft_app.mcp.run`. Its in-process events record a
+safe operation, component, category, known or undetermined cause, message
+and opaque reference. The reference belongs to the diagnostic event. The
+stdio client receives the usual MCP reply and can identify the failed
+request by its JSON-RPC ID where available. There is no MCP diagnostic tool.
+A missing diagnostic or failing sink leaves the client outcome unchanged.
+
+For the optional exact-first Python workflow, see the
+[progressive search pilot](PROGRESSIVE_SEARCH.md).
 
 ## Optional direct HTTPS
 
