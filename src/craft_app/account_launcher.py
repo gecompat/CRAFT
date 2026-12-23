@@ -5,7 +5,7 @@ from getpass import getpass, GetPassWarning
 import sys
 import warnings
 
-from .__main__ import _open_authority, _run_local_client, _session
+from .__main__ import _MCPStartupFailure, _mcp_session, _open_authority, _run_local_client, _session
 from .accounts import LocalAccounts
 
 
@@ -29,7 +29,8 @@ def _launch(args):
             return accounts.sign_in_from_os()
         return accounts.sign_in(args.login, _private_password("Password: "))
 
-    catalog, token = _session(args.knowledge, authenticate=authenticate)
+    start = _mcp_session if args.transport == "mcp" else _session
+    catalog, token = start(args.knowledge, authenticate=authenticate)
     _run_local_client(args.transport, catalog, token)
 
 
@@ -111,5 +112,7 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         main()
+    except _MCPStartupFailure as error:
+        sys.exit(str(error))
     except Exception as error:
         sys.exit("Local account operation failed: " + type(error).__name__)

@@ -1,5 +1,17 @@
 # MCP diagnostics
 
+## Start failures
+
+The direct MCP command and the local account launcher report session setup
+failures on standard error and exit with status 1. Standard output stays
+empty. Check the required local settings and approved files for a
+configuration failure. For an access failure, confirm sign-in and access
+with the operator. If the cause is undetermined, ask the operator to check
+the setup before retrying. These notices have no reference because the
+session journal is not available during setup.
+
+## Session diagnostics
+
 The local MCP server keeps up to 128 recent diagnostic events in each
 process-local session journal. Events expire from the readable journal after
 ten minutes and are discarded when the session ends. The journal tracks
@@ -23,8 +35,8 @@ classification.
 
 The portal continues to diagnose its own requests through its own journal.
 This journal describes MCP request handling up to preparation of the reply.
-It does not establish that the client received the bytes or diagnose process
-startup and stdio transport failures. If an operator sees a timeout or unknown
+It does not establish that the client received the bytes or diagnose stdio
+transport failures. If an operator sees a timeout or unknown
 failure, check the operation's configured dependencies before repeating the
 read. If a reply is partial, use only its returned evidence and check the
 configured search capabilities before requesting another result. Diagnosis

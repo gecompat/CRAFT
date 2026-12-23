@@ -1,5 +1,6 @@
 """Start a local portal or stdio client session with operator-supplied settings."""
 import argparse
+from contextlib import redirect_stdout
 from ipaddress import ip_address
 import os
 from pathlib import Path
@@ -22,11 +23,30 @@ MODEL = {"model.onnx": "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cb
          "tokenizer.json": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"}
 
 
-def load_model():
+class _MCPStartupFailure(Exception):
+    """A fixed, operator-safe exit message for setup before stdio starts."""
+
+
+_MCP_CONFIGURATION = "MCP session could not start. Check the required settings and approved local files before retrying."
+_MCP_ACCESS = "MCP session could not start. Confirm sign-in and access with the operator before retrying."
+_MCP_UNKNOWN = "MCP session could not start. The cause is undetermined. Ask the operator to check the local setup."
+
+
+def _session_configuration_error(mcp_startup, message):
+    return _MCPStartupFailure(_MCP_CONFIGURATION) if mcp_startup else ValueError(message)
+
+
+def load_model(*, mcp_startup=False):
     root = Path(os.environ["CRAFT_MODEL"])
     for name, expected in MODEL.items():
-        if digest((root / name).read_bytes()) != expected:
-            raise ValueError("Unexpected local model artifact")
+        try:
+            data = (root / name).read_bytes()
+        except FileNotFoundError:
+            if mcp_startup:
+                raise _MCPStartupFailure(_MCP_CONFIGURATION) from None
+            raise
+        if digest(data) != expected:
+            raise _session_configuration_error(mcp_startup, "Unexpected local model artifact")
     return Embedder(root)
 
 
@@ -65,12 +85,21 @@ def _open_authority():
     return Rights(auth_store), connect_authority
 
 
-def _session(knowledge, *, authenticate=None):
+def _check_startup_access(check, value, *, mcp_startup):
+    try:
+        return check(value)
+    except PermissionError:
+        if mcp_startup:
+            raise _MCPStartupFailure(_MCP_ACCESS) from None
+        raise
+
+
+def _session(knowledge, *, authenticate=None, mcp_startup=False):
     token = os.environ["CRAFT_TOKEN"] if authenticate is None else None
     catalog_name = os.environ["CRAFT_DB"]
     catalog_id = os.environ["CRAFT_DB_ID"]
     if catalog_name == os.environ["CRAFT_AUTH_DB"]:
-        raise ValueError("Separate SQL databases required")
+        raise _session_configuration_error(mcp_startup, "Separate SQL databases required")
     auth, connect_authority = _open_authority()
     auth_store = auth.store
     gate = None
@@ -80,18 +109,37 @@ def _session(knowledge, *, authenticate=None):
     catalog_store = Store.open(connection_factory(catalog_name), database=catalog_name,
                                store_id=catalog_id, role="catalog", gate=gate)
     if catalog_store._identity == auth_store._identity:
-        raise ValueError("Separate SQL store identities required")
+        raise _session_configuration_error(mcp_startup, "Separate SQL store identities required")
     if authenticate is None:
-        auth.check(token)
+        _check_startup_access(auth.check, token, mcp_startup=mcp_startup)
     governor = model_governor(connect_authority, verify=auth_store._verify_connection,
                               mode=os.environ.get("CRAFT_MODEL_POOL", "legacy"))
     catalog = Catalog(catalog_store, auth,
-                      os.environ["CRAFT_SOURCE"], load_model(), governor)
+                      os.environ["CRAFT_SOURCE"], load_model(mcp_startup=mcp_startup), governor)
     if knowledge:
         catalog = knowledge_service(catalog)
     if authenticate is not None:
-        token = authenticate(auth)
+        token = _check_startup_access(authenticate, auth, mcp_startup=mcp_startup)
     return catalog, token
+
+
+def _mcp_session(knowledge, *, authenticate=None):
+    required = {"CRAFT_DB", "CRAFT_DB_ID", "CRAFT_AUTH_DB", "CRAFT_AUTH_DB_ID",
+                "CRAFT_HOST", "CRAFT_USER", "CRAFT_PASSWORD", "CRAFT_SOURCE", "CRAFT_MODEL"}
+    if authenticate is None:
+        required.add("CRAFT_TOKEN")
+    if knowledge:
+        required.update(("CRAFT_KNOWLEDGE_DB", "CRAFT_KNOWLEDGE_WITNESS",
+                         "CRAFT_DOMAIN", "CRAFT_CUSTOMER"))
+    if not required <= os.environ.keys():
+        raise _MCPStartupFailure(_MCP_CONFIGURATION)
+    try:
+        with open(os.devnull, "w", encoding="utf-8") as discard, redirect_stdout(discard):
+            return _session(knowledge, authenticate=authenticate, mcp_startup=True)
+    except _MCPStartupFailure:
+        raise
+    except Exception:
+        raise _MCPStartupFailure(_MCP_UNKNOWN) from None
 
 
 def _probe(knowledge):
@@ -164,13 +212,16 @@ def main():
         return
     if args.supervised or args.probe:
         parser.error("Supervision and package probes require a configured portal.")
-    catalog, token = _session(args.knowledge)
+    start = _mcp_session if args.transport == "mcp" else _session
+    catalog, token = start(args.knowledge)
     _run_local_client(args.transport, catalog, token)
 
 
 if __name__ == "__main__":
     try:
         main()
+    except _MCPStartupFailure as error:
+        sys.exit(str(error))
     except NetworkError as error:
         sys.exit(str(error))
     except Exception as error:
