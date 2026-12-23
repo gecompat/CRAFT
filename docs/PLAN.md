@@ -3,6 +3,7 @@
 ## Current state
 
 - The [synthetic PDF pilot](PILOT.md) exercises document extraction, exact and meaning-based search, page references and access checks through the browser portal and MCP. The guide records a full Linux exercise and a supplementary Windows browser exercise, with their different scopes. Start with the [README example](../README.md#start-with-one-question).
+- The [progressive search pilot](PROGRESSIVE_SEARCH.md) offers a Python caller an early exact page and one optional background search. Any additional candidate is retrieved under a fresh authorization decision.
 - The [installer](INSTALL.md) consumes approved wheels and provides local supervision, update and recovery procedures. Separate guides cover [scoped removal](UNINSTALL.md) and [optional dedicated container services](CONTAINER_SERVICES.md). These workflows are available for qualified test setups. The public demonstration uses generated data.
 - The [coordinated update plan](UPDATE_PLAN.md#switch-an-installed-bundle) supports an explicitly designated, already running installer supervisor on one application host. Qualification against a live SQL target is pending.
 - Search reads retain a [consistent set of authorized revisions](SEARCH.md). The optional [knowledge adapter](KNOWLEDGE.md) connects a separately prepared module. Search and source opening remain usable with the base application alone.

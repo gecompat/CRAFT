@@ -2,7 +2,7 @@
 import base64
 from collections import Counter
 from dataclasses import dataclass, field
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
 import io
 import json
@@ -31,31 +31,40 @@ _request = ContextVar("request", default="")
 _binding = ContextVar("binding")
 
 
-def measured(method):
+@contextmanager
+def _measure(catalog, operation, scope):
     """Keep process-local, content-free request summaries, including failures."""
+    request = uuid.uuid4().hex
+    marker = _request.set(request)
+    start = time.monotonic()
+    outcome = "failed"
+    try:
+        with scope:
+            active = _binding.set(scope)
+            try:
+                yield
+                scope.check()
+            finally:
+                _binding.reset(active)
+        outcome = "completed"
+    finally:
+        try:
+            attempts = [a for a in catalog.governor.history if a.attempt_id.startswith(request + "/")]
+            catalog.usage.append({"request": request, "operation": operation,
+                                  "seconds": time.monotonic()-start, "outcome": outcome,
+                                  "tokens": None, "cost": None,
+                                  "calls": [vars(a).copy() for a in attempts]})
+        except Exception:
+            pass
+        finally:
+            _request.reset(marker)
+
+
+def measured(method):
     @wraps(method)
     def call(self, *args, **kwargs):
-        request = uuid.uuid4().hex
-        marker = _request.set(request)
-        start = time.monotonic()
-        outcome = "failed"
-        try:
-            with RequestScope() as scope:
-                active = _binding.set(scope)
-                try:
-                    result = method(self, *args, **kwargs)
-                    scope.check()
-                finally:
-                    _binding.reset(active)
-            outcome = "completed"
-            return result
-        finally:
-            attempts = [a for a in self.governor.history if a.attempt_id.startswith(request + "/")]
-            self.usage.append({"request": request, "operation": method.__name__,
-                               "seconds": time.monotonic()-start, "outcome": outcome,
-                               "tokens": None, "cost": None,
-                               "calls": [vars(a).copy() for a in attempts]})
-            _request.reset(marker)
+        with _measure(self, method.__name__, RequestScope()):
+            return method(self, *args, **kwargs)
     return call
 
 
@@ -316,19 +325,28 @@ class Catalog:
     def _model_guard(self, profile):
         return _binding.get().guard(lambda: profile in self.available & self.allowed_profiles)
 
-    def _encode(self, text, profile, query):
+    @contextmanager
+    def _model_slot(self, profile, kind, budget=None):
+        timeout = budget.remaining() if budget else 60
+        with self.governor.slot(_request.get() + "/" + uuid.uuid4().hex,
+                                kind=kind, allowed=self._model_guard(profile), timeout=timeout) as lease:
+            lease.check()
+            if budget:
+                budget.remaining()
+            yield lease
+            lease.check()
+            if budget:
+                budget.remaining()
+
+    def _encode(self, text, profile, query, *, kind=None, budget=None):
         if profile not in self.available & self.allowed_profiles or not self.model:
             raise ValueError("Profile unavailable")
-        with self.governor.slot(_request.get() + "/" + uuid.uuid4().hex,
-                                kind="interactive" if query else "background",
-                                allowed=self._model_guard(profile), timeout=60) as lease:
-            lease.check()
+        with self._model_slot(profile, kind or ("interactive" if query else "background"), budget) as lease:
             self._authorize_route("query" if query else "index")
             start = time.monotonic()
             vector = self.model.encode([text], profile, query=query)[0]
             lease.record(model_seconds=time.monotonic()-start, cache_hit=False)
             self.stats["queries" if query else "passages"] += 1
-            lease.check()
         return {"vector": vector, "profile": PROFILES[profile]}
 
     def _admit_input(self, label, guard, *, name=None):
@@ -421,6 +439,14 @@ class Catalog:
     @measured
     @admitted
     def search(self, token, query, mode="hybrid"):
+        return self._search(token, query, mode, kind="interactive")
+
+    def _followup_search(self, token, query, budget):
+        with _measure(self, "search_followup", budget.scope), self.db._traffic():
+            budget.remaining()
+            return self._search(token, query, "hybrid", kind="background", budget=budget)
+
+    def _search(self, token, query, mode, *, kind, budget=None):
         if mode not in ("exact", "semantic", "hybrid") or not query.strip() or len(query) > 1024:
             raise ValueError("Invalid search")
         with self.db.request(self.rights.store, token, action="search", query=query,
@@ -437,7 +463,7 @@ class Catalog:
             if mode != "exact":
                 for profile in sorted(selected):
                     self.checkpoint("before_model")
-                    question = self._encode(query, profile, True)
+                    question = self._encode(query, profile, True, kind=kind, budget=budget)
                     rankings.append(request.semantic(profile, question))
             scores = Counter()
             for ranking in rankings:
@@ -452,16 +478,15 @@ class Catalog:
             if tied:
                 # Compare tied passages in one transient space, using the last
                 # query vector and its profile. Never compare raw index scores.
-                with self.governor.slot(_request.get() + "/" + uuid.uuid4().hex,
-                                        kind="interactive", allowed=self._model_guard(profile),
-                                        timeout=60) as lease:
-                    lease.check()
+                with self._model_slot(profile, kind, budget) as lease:
                     self._authorize_route("rerank")
                     start = time.monotonic()
                     vectors = self.model.encode([p["passage"] for p in tied], profile)
                     lease.record(model_seconds=time.monotonic() - start)
                     self.stats["reranked"] += len(tied)
                     lease.check()
+                    if budget:
+                        budget.remaining()
                     for page, vector in zip(tied, vectors, strict=True):
                         tie_scores[page["anchor"]] = similarity(
                             question, {"profile": PROFILES[profile], "vector": vector})
@@ -474,6 +499,8 @@ class Catalog:
         hits.sort(key=lambda hit: (
             -hit["score"], -tie_scores.get(hit["anchor"], 0), hit["anchor"]))
         self.checkpoint("before_output")
+        if budget:
+            budget.remaining()
         if mode != "exact" and not selected <= self.available & self.allowed_profiles:
             raise PermissionError("Model route unavailable")
         return {"hits": hits, "partial": bool(profiles - selected) and mode != "exact"}
