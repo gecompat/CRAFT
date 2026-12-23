@@ -4,6 +4,7 @@ import json
 import secrets
 import sys
 from collections import deque
+from contextlib import contextmanager
 from threading import Lock
 from time import monotonic
 
@@ -307,11 +308,59 @@ class _Session:
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
-def run(service, token, *, diagnostic_sink=None):
-    """Serve one session. Only protocol messages may reach standard output."""
-    session = _Session(service, token, diagnostic_sink=diagnostic_sink)
-    for raw in sys.stdin.buffer:
+class _StdioFailure(Exception):
+    """A fixed exit message used by the local CLI."""
+
+
+_INPUT_FAILED = "MCP input could not be read. The session ended. Check the client connection before reconnecting."
+_OUTPUT_FAILED = (
+    "MCP reply delivery could not be confirmed. The session ended. Check the connection before starting a new request."
+)
+
+
+@contextmanager
+def _stream_operation(session, operation, *, cli):
+    try:
+        yield
+    except OSError as error:
+        message = _INPUT_FAILED if operation == "read" else _OUTPUT_FAILED
+        cause = "The stream reported a broken pipe." if isinstance(error, BrokenPipeError) else _UNKNOWN
+        session._record(operation, "mcp.stdio", "transport", cause, message)
+        if cli:
+            raise _StdioFailure(message) from None
+        raise
+
+
+def _serve_stdio(session, *, cli=False):
+    with _stream_operation(session, "read", cli=cli):
+        requests = iter(sys.stdin.buffer)
+    while True:
+        with _stream_operation(session, "read", cli=cli):
+            raw = next(requests, None)
+        if raw is None:
+            return
         reply = session.respond(raw, encode=True)
-        if reply is not None:
-            sys.stdout.buffer.write(reply)
-            sys.stdout.buffer.flush()
+        if reply is None:
+            continue
+        with _stream_operation(session, "write", cli=cli):
+            output = sys.stdout.buffer
+            if cli:
+                # The interpreter must have no buffered reply to flush again on exit.
+                output = getattr(output, "raw", output)
+            remaining = memoryview(reply)
+            while remaining:
+                written = output.write(remaining)
+                if written is None or not 0 < written <= len(remaining):
+                    raise OSError("MCP reply write made no progress.")
+                remaining = remaining[written:]
+        with _stream_operation(session, "flush", cli=cli):
+            output.flush()
+
+
+def _run_cli(service, token):
+    _serve_stdio(_Session(service, token), cli=True)
+
+
+def run(service, token, *, diagnostic_sink=None):
+    """Serve until EOF or propagate the original terminal I/O error to the host."""
+    _serve_stdio(_Session(service, token, diagnostic_sink=diagnostic_sink))

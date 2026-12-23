@@ -16,7 +16,7 @@ The local MCP server keeps up to 128 recent diagnostic events in each
 process-local session journal. Events expire from the readable journal after
 ten minutes and are discarded when the session ends. The journal tracks
 protocol errors, failed tool calls and response handling, failed final access
-checks, and search results marked partial.
+checks, search results marked partial, and terminal stdio failures.
 
 Each event carries an opaque internal reference, a fixed operation label,
 component, category, sanitized cause, and reply message and code where
@@ -33,11 +33,27 @@ stay out of events. The internal reference grants no access. Missing and
 forbidden items retain the same reply and receive the same diagnostic
 classification.
 
-The portal continues to diagnose its own requests through its own journal.
-This journal describes MCP request handling up to preparation of the reply.
-It does not establish that the client received the bytes or diagnose stdio
-transport failures. If an operator sees a timeout or unknown
-failure, check the operation's configured dependencies before repeating the
-read. If a reply is partial, use only its returned evidence and check the
-configured search capabilities before requesting another result. Diagnosis
-failures do not change the result or authorization decision.
+If an operator sees a timeout or unknown failure, check the operation's
+configured dependencies before repeating the read. If a reply is partial,
+use only its returned evidence and check the configured search capabilities
+before requesting another result. Diagnosis failures do not change the result
+or authorization decision.
+
+## Stdio termination
+
+Normal end of input closes the session without a failure notice. A read
+failure ends the session. A write or flush failure leaves delivery of the
+current reply unconfirmed. Stop serving the session and check the client
+connection before starting a new request. The server never retries a failed
+reply.
+
+The CLI exits with status 1 and reports the transport outcome on standard
+error. Standard output remains the response channel. CLI replies are written
+without a pending Python output buffer to flush again during shutdown. The
+CLI notice carries no diagnostic reference.
+
+For Python hosts, `mcp.run` propagates the original stream error. The host
+owns its streams and cleanup. A configured trusted sink can receive the
+failed operation (`read`, `write` or `flush`) and safe cause from the
+existing session journal. A recorded reply or a successful write is not
+confirmation that the client received it.

@@ -25,7 +25,7 @@ from unittest.mock import patch
 
 import pymssql
 from craft_shared import embeddings
-from craft_app import mcp, service
+from craft_app import service
 from craft_app.accounts import LocalAccounts
 from craft_app.store import Store
 
@@ -61,12 +61,6 @@ def digest(data):
         return "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
     return real_digest(data)
 
-def closed_output(*args):
-    reached.add("transport")
-    raise BrokenPipeError("private synthetic transport detail")
-
-if scenario == "transport":
-    mcp.run = closed_output
 sys.argv[:] = [module, *arguments]
 try:
     with (patch.object(pymssql, "connect", unexpected_sql),
@@ -83,8 +77,6 @@ finally:
         assert "authenticate" in reached
     if scenario.startswith("unknown"):
         assert "open" in reached and "authenticate" not in reached
-    if scenario == "transport":
-        assert "transport" in reached
 """
 
 _COMMANDS = {
@@ -95,7 +87,7 @@ _INITIALIZE = b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protoco
 
 
 class MCPStartupTests(unittest.TestCase):
-    def run_command(self, command, scenario, *options, data=b""):
+    def run_command(self, command, scenario, *options, data=b"", closed_pipe=False):
         module, *arguments = _COMMANDS[command]
         with TemporaryDirectory(prefix="mcp-start-") as directory:
             local = Path(directory)
@@ -117,8 +109,16 @@ class MCPStartupTests(unittest.TestCase):
                 (local / "model.onnx").write_bytes(
                     b"unapproved synthetic model" if scenario == "rejected-model" else b"synthetic model")
             (local / "tokenizer.json").write_bytes(b"synthetic tokenizer")
-            return subprocess.run([sys.executable, "-B", "-c", _ENTRY, module, scenario, *arguments, *options],
-                                  input=data, capture_output=True, env=settings, timeout=30)
+            invocation = [sys.executable, "-B", "-c", _ENTRY, module, scenario, *arguments, *options]
+            if not closed_pipe:
+                return subprocess.run(invocation, input=data, capture_output=True, env=settings, timeout=30)
+            reader, writer = os.pipe()
+            os.close(reader)
+            try:
+                return subprocess.run(invocation, input=data, stdout=writer, stderr=subprocess.PIPE,
+                                      env=settings, timeout=30)
+            finally:
+                os.close(writer)
 
     def assert_notice(self, result, message):
         self.assertEqual(result.returncode, 1)
@@ -156,12 +156,14 @@ class MCPStartupTests(unittest.TestCase):
                 self.assertEqual(reply["id"], 1)
                 self.assertEqual(reply["result"]["serverInfo"]["name"], "craft-universe")
 
-    def test_stdio_failure_is_outside_startup_reporting(self):
-        expected = {"direct": "Session unavailable: BrokenPipeError",
-                    "launcher": "Local account operation failed: BrokenPipeError"}
-        for command, message in expected.items():
+    def test_closed_output_pipe_reports_only_safe_stderr_at_both_entry_points(self):
+        message = ("MCP reply delivery could not be confirmed. The session ended. "
+                   "Check the connection before starting a new request.")
+        for command in _COMMANDS:
             with self.subTest(command=command):
-                self.assert_notice(self.run_command(command, "transport"), message)
+                result = self.run_command(command, "transport", data=_INITIALIZE, closed_pipe=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr.decode("ascii").splitlines(), [message])
 
     def test_existing_usage_error_preserves_exit_status(self):
         result = self.run_command("direct", "usage", "--supervised")

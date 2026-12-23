@@ -179,7 +179,10 @@ def _configured(server, supervised):
 
 def _run_local_client(transport, catalog, token):
     if transport == "mcp":
-        mcp.run(catalog, token)
+        try:
+            mcp._run_cli(catalog, token)
+        except mcp._StdioFailure as error:
+            sys.exit(str(error))
     else:
         with portal.serve(catalog, token, local_sign_out=True) as server:
             print("Local portal http://127.0.0.1:%d" % server.server_port, flush=True)
