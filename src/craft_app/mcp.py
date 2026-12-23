@@ -180,7 +180,7 @@ class _Session:
             result = {
                 "protocolVersion": PROTOCOL,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "craft", "version": __version__},
+                "serverInfo": {"name": "craft-universe", "version": __version__},
             }
         elif method == "ping":
             result = {}

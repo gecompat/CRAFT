@@ -27,8 +27,8 @@ name is the only other required profile field. Passwords must have at least
 python -m craft_app.account_launcher launch portal --login sample-reader
 ```
 
-Select `mcp` to launch a stdio session, or add `--knowledge` when the optional
-knowledge store is configured. The launcher obtains passwords through a
+Select `mcp` to launch a [`craft-universe` stdio session](PILOT.md#connect-an-mcp-client).
+Add `--knowledge` when the optional knowledge store is configured. The launcher obtains passwords through a
 private prompt and passes the bearer to the selected local client in memory.
 Keep passwords and bearers out of command arguments, configuration and logs.
 Windows and Linux use the same local password flow. In a trusted Python

@@ -65,6 +65,28 @@ The configured process checks an authorized exact search, rejects an invalid ses
 
 With `--supervised`, keep standard input open until shutdown. The supervisor checks `GET /health` locally at the bound address with the internal Host and no forwarding headers or Origin. It reports session availability without refreshing idle time. For a disposable package check, add `--probe` to the supervised command. This requires loopback and uses only empty in-memory stores and a temporary session. It cannot verify operator data, SQL or a model.
 
+## Connect an MCP client
+
+Register the stdio server as `craft-universe`. This is the name the server
+returns in the MCP initialize response.
+
+```json
+{
+  "mcpServers": {
+    "craft-universe": {
+      "command": "python",
+      "args": ["-B", "-m", "craft_app", "mcp"]
+    }
+  }
+}
+```
+
+Use the interpreter with CRAFT and Shared installed. Supply the catalog,
+authority, source, model and current session settings through the trusted
+launcher described above. Keep credentials and session tokens out of the
+client configuration. After initialization, the base server lists `search`
+and `open`.
+
 ## Optional direct HTTPS
 
 Use the current shared library from the same checkout pair. Start in a private directory accessible only to the portal account. On Windows check the parent ACL first. For automatic setup run the first command once, then start the portal with the usual prerequisites.

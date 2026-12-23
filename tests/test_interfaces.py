@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import unittest
@@ -144,6 +145,15 @@ class ProtocolTests(unittest.TestCase):
         command = [sys.executable, "-B", "-c", code]
         roots = [Path(__file__).resolve().parent, Path(mcp.__file__).resolve().parents[1]]
         env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, roots)), CRAFT_TOKEN="example")
+        initialize = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                      "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                                 "clientInfo": {"name": "example", "version": "1"}}}
+        handshake = subprocess.run(command, env=env, input=json.dumps(initialize) + "\n",
+                                   text=True, encoding="utf-8", capture_output=True, check=True, timeout=30)
+        reply = json.loads(handshake.stdout)
+        self.assertEqual(reply["id"], 1)
+        self.assertEqual(reply["result"]["serverInfo"],
+                         {"name": "craft-universe", "version": mcp.__version__})
         report = probe.run(command, "東京 – résumé", "semantic", env=env)
         self.assertEqual(report["protocol"], "2025-11-25")
         self.assertEqual(report["tools"], ["search", "open"])

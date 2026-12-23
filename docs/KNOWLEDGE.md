@@ -36,7 +36,8 @@ Supply these additional settings through the trusted launcher. They never come f
 | `CRAFT_DOMAIN` | One explicit knowledge domain |
 | `CRAFT_CUSTOMER` | One explicit customer scope |
 
-Start one transport with `python -B -m craft_app portal --knowledge` or `python -B -m craft_app mcp --knowledge`. Without the flag, neither transport loads the module. A missing module, invalid context or unconfirmed database prevents an explicitly requested knowledge session from starting.
+Start the portal with `python -B -m craft_app portal --knowledge` or append
+`--knowledge` to the [`craft-universe` stdio command](PILOT.md#connect-an-mcp-client). Without the flag, neither transport loads the module. A missing module, invalid context or unconfirmed database prevents an explicitly requested knowledge session from starting.
 
 An application that already holds an initialized catalog and a knowledge store can bind them directly. The caller owns the session and the lifetime of the loopback server.
 
