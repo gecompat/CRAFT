@@ -65,6 +65,24 @@ The configured process checks an authorized exact search, rejects an invalid ses
 
 With `--supervised`, keep standard input open until shutdown. The supervisor checks `GET /health` locally at the bound address with the internal Host and no forwarding headers or Origin. It reports session availability without refreshing idle time. For a disposable package check, add `--probe` to the supervised command. This requires loopback and uses only empty in-memory stores and a temporary session. It cannot verify operator data, SQL or a model.
 
+### Diagnose portal feedback
+
+Follow the next step beside the failed operation. If your token was rejected,
+get a current token from the trusted launcher. If a page or statement is
+unavailable, use the same guidance whether its reference is stale or access
+has changed. For a partial PDF search, try Exact or repeat the search later.
+A browser timeout ends the wait for a reply. The server may still be working,
+so confirm the session state before repeating an unconfirmed sign-out.
+
+Share an opaque reference, when displayed, with the authorized operator.
+Trusted Python callers that own the listener returned by `portal.serve` can
+match it in `server.diagnostics()`. The snapshot has at most 128 events from
+the last ten minutes. It records safe operation, component, category, cause
+when known, and feedback. There is no browser endpoint or persistent log for
+these events. A connection failure or a response from an intermediary may
+have no portal event. Denials and missing objects share the same outward
+response, without an individual reference.
+
 ## Connect an MCP client
 
 Register the stdio server as `craft-universe`. This is the name the server

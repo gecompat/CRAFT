@@ -4,14 +4,47 @@ import json
 import secrets
 import socket
 import ssl
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from socketserver import TCPServer
+from threading import Lock
+from time import monotonic
 
 from craft_shared.network import NetworkError, configure_socket, validate
 
 from .gateway import Gateway, check_access, endpoint
-from .mcp import invoke, tools_for
+from .mcp import InvalidArguments, invoke, tools_for
+
+_ACTIONS = {
+    "search": "Search could not finish.",
+    "open": "The source page could not be opened.",
+    "knowledge_search": "Knowledge search could not finish.",
+    "knowledge_open": "The statement could not be opened.",
+    "knowledge_skills": "The skills list could not be loaded.",
+    "knowledge_skill": "The skill definition could not be opened.",
+    "knowledge_run": "The skill could not finish.",
+    "sign_out": "Sign-out could not be confirmed.",
+    "health": "The portal readiness check failed.",
+    "portal": "The portal request could not finish.",
+}
+_GUIDANCE = {
+    "400": "Check your input or reload the portal and try again.",
+    "401": "Your access token was rejected or expired. Get a current token and try again.",
+    "403": "It is unavailable with this session. Use a current token or ask the operator for help.",
+    "404": "Reload the portal from its usual address and try again.",
+    "503": "The service is temporarily unavailable. Wait a moment and try again.",
+    "timeout": "The request timed out. Try again or ask the operator for help.",
+    "connection": "The browser could not reach the portal. Check your connection and try again.",
+    "invalid": "The portal returned an unexpected response. Reload it and try again.",
+    "other": "Try again. If the problem persists, ask the operator for help.",
+}
+_PARTIAL = "Partial results. Some matches may be missing. Try Exact or repeat the search later."
+
+
+def _feedback(operation, status):
+    guidance = "timeout" if status in (408, 504) else str(status)
+    return f"{_ACTIONS[operation]} {_GUIDANCE.get(guidance, _GUIDANCE['other'])}"
 
 _SWITCH = """
 <div id="collection" role="group" aria-label="Collection">
@@ -107,6 +140,7 @@ img{display:block;width:100%;height:auto;margin-top:16px;border:1px solid #d5dfd
 </article></div></main>
 <script nonce="NONCE">
 "use strict";
+const [actions, guidance, partialMessage] = PORTAL_FEEDBACK;
 const byId = id => document.getElementById(id);
 const token = byId("token"), query = byId("query"), hits = byId("hits");
 const viewer = byId("evidence"), statusLine = byId("status");
@@ -123,6 +157,7 @@ function statusText(message, error=false){
 }
 function resetResults(){
   pending?.abort();
+  pending = undefined;
   hits.replaceChildren();
   byId("guide").hidden = section!=="pdf";
   const [title,tip] = {
@@ -137,6 +172,68 @@ function clearSession(){
   resetResults();
   statusText("Enter your access token and a search query.");
 }
+function referenceSuffix(reference){
+  return reference ? " Reference: "+reference+"." : "";
+}
+function showFailure(path, {failure, reference}){
+  const reason = failure===408 || failure===504 ? "timeout" : failure;
+  statusText(actions[path.slice(1)]+" "+
+    (Object.hasOwn(guidance,reason) ? guidance[reason] : guidance.other)+
+    referenceSuffix(reference),true);
+}
+function validResult(path, result){
+  if(!result || typeof result!=="object" || Array.isArray(result)) return false;
+  const hasText = (item, fields) => item && fields.every(field => typeof item[field]==="string");
+  switch(path){
+    case "/search": return Array.isArray(result.hits) && typeof result.partial==="boolean"
+      && result.hits.every(hit => hasText(hit,["document","revision","text","anchor"])
+        && Number.isInteger(hit.page));
+    case "/open": return hasText(result,["document","revision","text","image"])
+      && Number.isInteger(result.page);
+    case "/knowledge_search": return Array.isArray(result.hits)
+      && result.hits.every(hit => hasText(hit,["key","text"]));
+    case "/knowledge_skills": return Array.isArray(result.skills)
+      && result.skills.every(skill => hasText(skill,["key","name"]));
+    case "/knowledge_skill": return typeof result.claim==="string";
+    case "/sign_out": return result.signed_out===true;
+    default: return typeof result.text==="string";
+  }
+}
+async function exchange(path, body, bearer, controller){
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 120000);
+  try {
+    let response;
+    try {
+      response = await fetch(path.slice(1), {
+        method:"POST", signal:controller.signal, redirect:"error", credentials:"omit",
+        headers:{"Content-Type":"application/json","Authorization":"Bearer "+bearer},
+        body:JSON.stringify(body)
+      });
+    } catch {
+      return {failure:timedOut ? "timeout" : "connection"};
+    }
+    const header = response.headers.get("CRAFT-Reference");
+    const reference = /^[a-f0-9]{32}$/.test(header ?? "") ? header : "";
+    if(!response.ok){
+      const outcome = response.status===500 && response.headers.get("CRAFT-Outcome")==="timeout";
+      return {failure:outcome ? "timeout" : response.status, reference};
+    }
+    try {
+      const type = response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+      const result = type==="application/json" ? await response.json() : null;
+      if(validResult(path,result)) return {result, reference};
+    } catch {
+      if(timedOut) return {failure:"timeout", reference};
+    }
+    return {failure:"invalid", reference};
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const clear = byId("clear");
 clear.onclick = async () => {
   const bearer = token.value;
@@ -145,15 +242,9 @@ clear.onclick = async () => {
     token.disabled = clear.disabled = true;
     statusText("Signing out…");
     try {
-      const response = await fetch("sign_out", {
-        method:"POST", redirect:"error", credentials:"omit",
-        headers:{"Content-Type":"application/json","Authorization":"Bearer "+bearer},
-        body:"{}"
-      });
-      if(!response.ok || (await response.json()).signed_out!==true) throw new Error();
-      statusText("Signed out.");
-    } catch {
-      statusText("Could not confirm sign-out.",true);
+      const reply = await exchange("/sign_out",{},bearer,new AbortController());
+      if(reply.failure) showFailure("/sign_out",reply);
+      else statusText("Signed out.");
     } finally {
       token.disabled = clear.disabled = false;
     }
@@ -169,26 +260,24 @@ async function request(path, body, show){
   pending?.abort();
   const controller = new AbortController();
   pending = controller;
+  const reply = await exchange(path,body,token.value,controller);
+  if(pending!==controller) return;
+  pending = undefined;
+  if(reply.failure){
+    if(reply.failure===401){
+      clearSession();
+      token.focus();
+    }else if(section!=="pdf"){
+      resetResults();
+    }
+    showFailure(path,reply);
+    return;
+  }
   try {
-    const response = await fetch(path.slice(1), {
-      method:"POST", signal:controller.signal, redirect:"error", credentials:"omit",
-      headers:{"Content-Type":"application/json","Authorization":"Bearer "+token.value},
-      body:JSON.stringify(body)
-    });
-    if(controller.signal.aborted) return;
-    if(!response.ok){
-      if(section!=="pdf") resetResults();
-      statusText(response.status===401 ? "Check your access token." :
-        "Request unavailable. Check your input or try again.",true);
-      return;
-    }
-    const result = await response.json();
-    if(!controller.signal.aborted) show(result);
+    show(reply.result,reply.reference);
   } catch {
-    if(!controller.signal.aborted){
-      if(section!=="pdf") resetResults();
-      statusText("Could not load results. Check your connection and try again.",true);
-    }
+    resetResults();
+    showFailure(path,{failure:"invalid"});
   }
 }
 function reference(item){
@@ -278,10 +367,10 @@ byId("search").onsubmit = event=>{
   if(section==="knowledge") return loadKnowledge(false);
   statusText("Searching…");
   const mode = document.querySelector("input[name=mode]:checked").value;
-  request("/search",{query:query.value.trim(),mode},result=>{
+  request("/search",{query:query.value.trim(),mode},(result,diagnosticReference)=>{
     const count = result.hits.length;
     const summary = (count ? count+" result"+(count===1?"":"s") : "No results. Try a different query or mode.")
-      +(result.partial?" · Partial results. Some sources were unavailable.":"");
+      +(result.partial?" · "+partialMessage+referenceSuffix(diagnosticReference):"");
     statusText(summary);
     byId("guide").hidden = count>0;
     for(const hit of result.hits){
@@ -295,12 +384,43 @@ byId("search").onsubmit = event=>{
   });
 };
 </script></body></html>"""
+_PAGE = _PAGE.replace("PORTAL_FEEDBACK", json.dumps([_ACTIONS, _GUIDANCE, _PARTIAL]))
 
 
 class _Server(ThreadingHTTPServer):
     allow_reuse_address = False
     allow_reuse_port = False
     tls_context = None
+
+    def __init__(self, *args):
+        self._diagnostics = deque(maxlen=128)
+        self._diagnostic_lock = Lock()
+        super().__init__(*args)
+
+    def _expire_diagnostics(self, now):
+        while self._diagnostics and now - self._diagnostics[0][0] >= 600:
+            self._diagnostics.popleft()
+
+    def _record(self, operation, status, category, component, cause, message):
+        # No request or exception fields enter the journal. Keep failure of
+        # diagnosis independent of the status and message sent to the client.
+        try:
+            reference = secrets.token_hex(16)
+            entry = dict(reference=reference, operation=operation, status=status,
+                         category=category, component=component, cause=cause, message=message)
+            with self._diagnostic_lock:
+                now = monotonic()
+                self._expire_diagnostics(now)
+                self._diagnostics.append((now, entry))
+            return reference
+        except Exception:
+            return None
+
+    def diagnostics(self):
+        """Return recent safe events to a trusted caller holding this server object."""
+        with self._diagnostic_lock:
+            self._expire_diagnostics(monotonic())
+            return tuple(entry.copy() for _, entry in self._diagnostics)
 
     def finish_request(self, request, client_address):
         if self.tls_context is None:
@@ -318,7 +438,8 @@ class _Server(ThreadingHTTPServer):
 
     def handle_error(self, request, client_address):
         # Socket failures must not produce tracebacks or access logs.
-        pass
+        self._record("portal", None, "transport", "http", "Cause undetermined.",
+                     _feedback("portal", "connection"))
 
 
 class _V6Server(_Server):
@@ -326,6 +447,8 @@ class _V6Server(_Server):
 
 
 class _Handler(BaseHTTPRequestHandler):
+    operation = "portal"
+
     def setup(self):
         super().setup()
         self.connection.settimeout(10)
@@ -334,18 +457,34 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def send_error(self, code, message=None, explain=None):
-        self._reply(code, {"error": "Request unavailable."})
+        return self._failure(code, "request", "http", "HTTP request rejected.")
 
-    def _reply(self, code, data, nonce=None, *, checks=()):
+    def _failure(self, code, category, component, cause, *, outcome=None):
+        reference = self.server._record(self.operation, code, category, component, cause,
+                                        _feedback(self.operation, outcome or code))
+        # Denied and missing responses keep their original wire representation.
+        return self._reply(code, {"error": "Request unavailable."},
+                           reference=None if code in (403, 404) else reference,
+                           outcome=outcome)
+
+    def _reply(self, code, data, nonce=None, *, checks=(), reference=None, outcome=None):
+        try:
+            body = (data.encode("utf-8") if nonce
+                    else json.dumps(data, allow_nan=False).encode("utf-8"))
+        except (TypeError, ValueError, RecursionError):
+            if checks:
+                return self._failure(403, "unavailable", "delivery",
+                                     "Protected response could not be delivered.")
+            return self._failure(500, "response", "portal", "Response could not be encoded.")
         if not checks:
-            return self._write_reply(code, data, nonce)
+            return self._write_reply(code, body, nonce, reference, outcome)
         # Stage headers and body on this handler only. No status, content
         # length or protected payload reaches the socket before authorization.
         output = self.wfile
         with BytesIO() as pending:
             try:
                 self.wfile = pending
-                self._write_reply(code, data, nonce)
+                self._write_reply(code, body, nonce, reference, outcome)
                 response = pending.getvalue()
             finally:
                 self.wfile = output
@@ -353,16 +492,12 @@ class _Handler(BaseHTTPRequestHandler):
             for verify in checks:
                 verify()
         except Exception:
-            return self.send_error(403)
+            return self._failure(403, "unavailable", "delivery",
+                                 "Final access check did not confirm delivery. Cause undetermined.")
         output.write(response)
 
-    def _write_reply(self, code, data, nonce):
-        if nonce:
-            body = data.encode("utf-8")
-            mime = "text/html"
-        else:
-            body = json.dumps(data, allow_nan=False).encode("utf-8")
-            mime = "application/json"
+    def _write_reply(self, code, body, nonce, reference, outcome):
+        mime = "text/html" if nonce else "application/json"
         policy = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         if nonce:
             policy += (f"; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'"
@@ -374,6 +509,10 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        if reference:
+            self.send_header("CRAFT-Reference", reference)
+        if outcome:
+            self.send_header("CRAFT-Outcome", outcome)
         if code == 401:
             self.send_header("WWW-Authenticate", "Bearer")
         self.end_headers()
@@ -389,20 +528,22 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health" and self.server.gateway.configured:
+            self.operation = "health"
             if not self._permitted(health=True):
-                return self.send_error(403)
+                return self._failure(403, "rejected", "gateway", "Gateway policy rejected the request.")
             # A supervisor must never keep an idle operator session alive.
             service = self.server.service
             catalog = service.catalog if "/knowledge_search" in self.server.paths else service
             try:
                 catalog.rights.check(self.server.token)
             except Exception:
-                return self.send_error(503)
+                return self._failure(503, "not_ready", "session",
+                                     "Session readiness check failed. Cause undetermined.")
             return self._reply(200, {"ready": True})
         if not self._permitted():
-            return self.send_error(403)
+            return self._failure(403, "rejected", "gateway", "Gateway policy rejected the request.")
         if self.path != self.server.gateway.prefix + "/":
-            return self.send_error(404)
+            return self._failure(404, "unavailable", "routing", "No portal route matched.")
         nonce = secrets.token_urlsafe(24)
         switch = _SWITCH if "/knowledge_search" in self.server.paths else ""
         button = ('<button id="clear" type="button" data-sign-out="true">Sign out</button>'
@@ -418,39 +559,59 @@ class _Handler(BaseHTTPRequestHandler):
         if ("Transfer-Encoding" not in self.headers and len(sizes) == 1
                 and sizes[0].isascii() and sizes[0].isdigit() and len(sizes[0]) <= 5):
             size = int(sizes[0])
-        raw = self.rfile.read(min(size, 65537)) if size is not None else b""
+        try:
+            raw = self.rfile.read(min(size, 65537)) if size is not None else b""
+        except TimeoutError:
+            self.server._record("portal", None, "timeout", "http", "Request body timed out.",
+                                _feedback("portal", "timeout"))
+            raise
         if not self._permitted():
-            return self.send_error(403)
+            return self._failure(403, "rejected", "gateway", "Gateway policy rejected the request.")
         prefix = self.server.gateway.prefix
         path = self.path.removeprefix(prefix)
         if not self.path.startswith(prefix) or path not in self.server.paths:
-            return self.send_error(404)
+            return self._failure(404, "unavailable", "routing", "No portal route matched.")
+        self.operation = path[1:]
         headers = self.headers.get_all("Authorization", [])
         if len(headers) != 1 or not secrets.compare_digest(
             headers[0].encode("latin-1"), self.server.authorization
         ):
-            return self.send_error(401)
+            return self._failure(401, "credentials", "session", "Bearer credential was not accepted.")
         if (size is None or size > 65536 or len(raw) != size
                 or self.headers.get_content_type() != "application/json"):
-            return self.send_error(400)
+            return self._failure(400, "input", "http", "Invalid request body framing or media type.")
         try:
             args = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            return self._failure(400, "input", "http", "Request body could not be read as JSON.")
+        component = "session" if path == "/sign_out" else "evidence"
+        if path.startswith("/knowledge_"):
+            component = "knowledge"
+        try:
             checks = []
             if path == "/sign_out":
                 if args != {}:
-                    return self.send_error(400)
+                    raise InvalidArguments
                 self.server.sign_out(self.server.token)
                 result = {"signed_out": True}
             else:
                 result = invoke(self.server.service, self.server.token, path[1:], args,
                                 checks=checks)
+        except InvalidArguments:
+            return self._failure(400, "input", "portal", "Arguments did not match the operation.")
         except (ValueError, RecursionError):
-            return self.send_error(400)
+            return self._failure(400, "rejected", component, "Operation rejected input. Cause undetermined.")
         except PermissionError:
-            return self.send_error(403)
+            return self._failure(403, "unavailable", component, "Operation unavailable. Cause undetermined.")
+        except TimeoutError:
+            return self._failure(500, "timeout", component, "Operation timed out.", outcome="timeout")
         except Exception:
-            return self.send_error(500)
-        self._reply(200, result, checks=checks)
+            return self._failure(500, "failed", component, "Cause undetermined.")
+        reference = None
+        if path == "/search" and isinstance(result, dict) and result.get("partial") is True:
+            reference = self.server._record(self.operation, 200, "partial", component,
+                                            "Only part of the search ran. Cause undetermined.", _PARTIAL)
+        self._reply(200, result, checks=checks, reference=reference)
 
 
 def serve(service, token, port=0, *, config=None, local_sign_out=False, supervised_startup=False):

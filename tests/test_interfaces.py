@@ -8,6 +8,8 @@ import threading
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from craft_app import mcp, portal, probe
 
@@ -18,6 +20,8 @@ class Evidence:
             raise PermissionError("hidden context")
         if query == "error":
             raise RuntimeError("hidden context")
+        if query == "internal timeout":
+            raise TimeoutError("hidden context")
         hits = [] if query == "none" else [{
             "document": "Example", "revision": "1", "page": 2,
             "text": query, "score": 1.0, "anchor": "ref",
@@ -39,6 +43,7 @@ class Evidence:
 class PortalTests(unittest.TestCase):
     def setUp(self):
         server = portal.serve(Evidence(), "example")
+        self.server = server
         self.addCleanup(server.server_close)
         self.host, self.port = server.server_address
         thread = threading.Thread(target=server.serve_forever, args=(0.02,))
@@ -61,6 +66,8 @@ class PortalTests(unittest.TestCase):
                 raw = body if isinstance(body, bytes) else json.dumps(body).encode()
                 connection.request("POST", path, raw, defaults)
             reply = connection.getresponse()
+            self.reference = reply.getheader("CRAFT-Reference")
+            self.outcome = reply.getheader("CRAFT-Outcome")
             self.assertEqual(reply.getheader("Cache-Control"), "no-store")
             self.assertIn("frame-ancestors 'none'", reply.getheader("Content-Security-Policy"))
             return reply.status, reply.read().decode("utf-8")
@@ -105,10 +112,94 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(self.send("/open", {"anchor": "ref", "token": "other"})[0], 400)
         denied = self.send("/open", {"anchor": "denied"})
         self.assertEqual(denied[0], 403)
+        self.assertIsNone(self.reference)
         self.assertEqual(self.send("/open", {"anchor": "missing"}), denied)
+        self.assertIsNone(self.reference)
+        events = self.server.diagnostics()[-2:]
+        self.assertEqual(events[0] | {"reference": events[1]["reference"]}, events[1])
         status, error = self.send("/search", {"query": "error"})
         self.assertEqual(status, 500)
         self.assertNotIn("hidden context", error + denied[1])
+        self.assertEqual(self.server.diagnostics()[-1], {
+            "reference": self.reference, "operation": "search", "status": 500,
+            "category": "failed", "component": "evidence", "cause": "Cause undetermined.",
+            "message": "Search could not finish. Try again. If the problem persists, ask the operator for help.",
+        })
+
+    def test_partial_authentication_and_health_diagnostics(self):
+        status, body = self.send("/search", {"query": "synthetic input", "mode": "semantic"})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["partial"])
+        self.assertRegex(self.reference, r"^[a-f0-9]{32}$")
+        event = self.server.diagnostics()[-1]
+        self.assertEqual((event["reference"], event["category"], event["message"]),
+                         (self.reference, "partial", portal._PARTIAL))
+        status, _ = self.send("/search", {"query": "synthetic input"}, Authorization="Bearer other")
+        self.assertEqual(status, 401)
+        event = self.server.diagnostics()[-1]
+        self.assertEqual((event["reference"], event["component"], event["category"]),
+                         (self.reference, "session", "credentials"))
+        with (patch.object(self.server.gateway, "configured", True),
+              patch.object(self.server.service, "rights", SimpleNamespace(
+                  check=lambda _: self.fail("synthetic private detail")), create=True)):
+            self.assertEqual(self.send("/health")[0], 503)
+        event = self.server.diagnostics()[-1]
+        self.assertEqual((event["reference"], event["operation"], event["category"]),
+                         (self.reference, "health", "not_ready"))
+        self.assertNotIn("synthetic", repr(self.server.diagnostics()))
+
+    def test_diagnostics_failure_does_not_change_response(self):
+        expected = self.send("/search", {"query": "error"})
+        with patch.object(portal.secrets, "token_hex", side_effect=RuntimeError("private detail")):
+            self.assertEqual(self.send("/search", {"query": "error"}), expected)
+            self.assertIsNone(self.reference)
+        status, _ = self.send("/diagnostics")
+        self.assertEqual(status, 404)
+
+    def test_internal_timeout_has_actionable_feedback_even_without_diagnostics(self):
+        generic = self.send("/search", {"query": "error"})
+        self.assertIsNone(self.outcome)
+        self.assertEqual(self.send("/search", {"query": "internal timeout"}), generic)
+        self.assertEqual(self.outcome, "timeout")
+        event = self.server.diagnostics()[-1]
+        self.assertEqual((event["reference"], event["category"], event["cause"]),
+                         (self.reference, "timeout", "Operation timed out."))
+        self.assertEqual(event["message"],
+                         "Search could not finish. The request timed out. Try again or ask the operator for help.")
+        with patch.object(portal.secrets, "token_hex", side_effect=RuntimeError("private detail")):
+            self.assertEqual(self.send("/search", {"query": "internal timeout"}), generic)
+            self.assertEqual(self.outcome, "timeout")
+            self.assertIsNone(self.reference)
+
+    def test_diagnostics_expire_and_are_bounded(self):
+        with patch.object(portal, "monotonic", return_value=100) as clock:
+            refs = [self.server._record("search", 500, "failed", "evidence",
+                                        "Cause undetermined.", portal._feedback("search", 500))
+                    for _ in range(130)]
+            current = self.server.diagnostics()
+            self.assertEqual([event["reference"] for event in current], refs[2:])
+            current[-1]["cause"] = "modified"
+            self.assertEqual(self.server.diagnostics()[-1]["cause"], "Cause undetermined.")
+            clock.return_value = 700
+            self.assertEqual(self.server.diagnostics(), ())
+
+    def test_failed_delivery_returns_the_same_unavailable_response(self):
+        def knowledge_request(token, operation, value, *, before_send):
+            if value == "missing":
+                raise LookupError("internal detail")
+            def refuse():
+                raise PermissionError("internal detail")
+            before_send(refuse)
+            return {"key": value, "text": "never sent"}
+
+        with (patch.object(self.server, "paths", self.server.paths | {"/knowledge_open"}),
+              patch.object(self.server.service, "knowledge_request", knowledge_request, create=True)):
+            failed = self.send("/knowledge_open", {"key": "ref"})
+            self.assertEqual(failed[0], 403)
+            self.assertIsNone(self.reference)
+            self.assertEqual(self.server.diagnostics()[-1]["component"], "delivery")
+            self.assertEqual(self.send("/knowledge_open", {"key": "missing"}), failed)
+            self.assertIsNone(self.reference)
 
 
 class ProtocolTests(unittest.TestCase):
