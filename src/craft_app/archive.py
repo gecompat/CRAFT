@@ -20,6 +20,7 @@ from .service import _stamp, digest, source
 
 _ACTIONS = ("preview", "search", "ocr")
 _BROKER = "archive-review"
+_UNAVAILABLE_MESSAGE = "Archive request unavailable. Start a new request or ask your operator for help."
 _CAUSES = {
     "authority": "The configured CRAFT authority could not be confirmed.",
     "session": "The CRAFT session could not be admitted.",
@@ -46,7 +47,15 @@ class ArchiveUnavailable(PermissionError):
     """Public outcome. The reference is independent of objects and failure categories."""
 
     def __init__(self, reference):
-        super().__init__("Archive request unavailable. Start a new request or ask your operator for help.")
+        super().__init__(_UNAVAILABLE_MESSAGE)
+        self.reference = reference
+
+
+class ArchiveRegistrationError(RuntimeError):
+    """Safe outcome for an unconfirmed catalog registration."""
+
+    def __init__(self, message, reference):
+        super().__init__(message)
         self.reference = reference
 
 
@@ -57,6 +66,9 @@ class ArchiveDiagnostic:
     operation: str
     cause: str
     message: str
+    category: str | None = None
+    stage: str | None = None
+    public_message: str | None = None
 
 
 def _unavailable(method):
@@ -66,13 +78,16 @@ def _unavailable(method):
             return method(self, *args, **kwargs)
         except CancelledError:
             stopped = CancelledError("Archive request cancelled.")
-            stopped.reference = self._record(method.__name__, "cancelled")
+            stopped.reference = self._record(method.__name__, "cancelled", category="cancellation",
+                                             public_message=str(stopped))
             raise stopped from None
-        except ArchiveUnavailable:
+        except (ArchiveUnavailable, ArchiveRegistrationError):
             raise
         except Exception as error:
             cause = error.cause if isinstance(error, _Denied) else "unknown"
-            raise ArchiveUnavailable(self._record(method.__name__, cause)) from None
+            category = "unknown" if cause == "unknown" else "request"
+            reference = self._record(method.__name__, cause, category=category, public_message=_UNAVAILABLE_MESSAGE)
+            raise ArchiveUnavailable(reference) from None
     return call
 
 
@@ -153,11 +168,16 @@ class ArchiveService:
         self._authority, self._issuer = authority, issuer
         self._bindings, self._keys, self._pending = {}, {}, {}
 
-    def _record(self, operation, cause):
+    def _record(self, operation, cause, *, category=None, stage=None, message=None, public_message=None):
         reference = uuid4().hex
-        event = ArchiveDiagnostic(reference, "archive", operation, cause, _CAUSES[cause])
-        with self._lock:
-            self._diagnostics.append(event)
+        detail = message or _CAUSES[cause]
+        event = ArchiveDiagnostic(reference, "archive", operation, cause, detail, category, stage,
+                                  public_message or detail)
+        try:
+            with self._lock:
+                self._diagnostics.append(event)
+        except Exception:
+            return None
         if self._diagnostic_sink is not None:
             try:
                 self._diagnostic_sink(event)
@@ -404,3 +424,10 @@ class ArchiveService:
                     raise _Denied("source_revision")
             _check_scope(scope)
             return {"source_revision": item.revision}
+
+    @_unavailable
+    def register_batch_document(self, token, approval_id, scope, *, area, load_approval):
+        """Internal pilot call. Area and approval lookup come from trusted application code."""
+        from .archive_handoff import register_document
+
+        return register_document(self, token, approval_id, scope, area, load_approval)

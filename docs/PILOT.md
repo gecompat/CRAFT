@@ -65,6 +65,36 @@ The configured process checks an authorized exact search, rejects an invalid ses
 
 With `--supervised`, keep standard input open until shutdown. The supervisor checks `GET /health` locally at the bound address with the internal Host and no forwarding headers or Origin. It reports session availability without refreshing idle time. For a disposable package check, add `--probe` to the supervised command. This requires loopback and uses only empty in-memory stores and a temporary session. It cannot verify operator data, SQL or a model.
 
+### Register a confirmed batch document locally
+
+The optional in-process Archive adapter offers
+`ArchiveService.register_batch_document(token, approval_id, scope, area=..., load_approval=...)`
+for the synthetic pilot. The trusted application supplies a single private
+`CatalogArea` and a live, actor-scoped lookup for the exact `CatalogApproval`.
+The approval binds the CRAFT review handle and revision, the document and its
+physical page order, separate inspection, copy and catalog registration grants,
+and the classification metadata. Clients cannot supply these records as
+proof. A fresh Shared `RequestScope` and current CRAFT session are required
+on every attempt. `review_filing` still reports whole-file review metadata.
+
+Use an output already confirmed by Archive in that area's transfer journal. All cooperating writers in the
+managed area must share its file lease and use the order area lease, transfer
+lock, SQLite transaction. Keep the configured scope stable and exclude
+non-cooperating writers. The method holds the lease through confirmation of
+the catalog commit. Archive verifies the source, stored output and journal
+again. A repeated approved request can confirm the same entry after a lost
+response. On an unconfirmed outcome, reconcile the approved placement and
+catalog before retrying. Diagnostics use safe messages and an opaque
+reference when the trusted operator's diagnostic buffer can retain an event.
+
+The call needs the optional Archive package with
+`Catalog.register_batch_document`. It only registers a confirmed placement.
+Source and output files stay in place. Portal, MCP and configuration entry
+points keep their existing behavior. There is no OCR-text or index update.
+With CRAFT, Shared and Archive packages available, use
+`python -B -m unittest discover -s tests -p test_archive_handoff.py` from the
+repository root to exercise the local workflow with fictional files.
+
 ### Diagnose portal feedback
 
 Follow the next step beside the failed operation. If your token was rejected,
