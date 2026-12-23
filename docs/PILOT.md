@@ -151,6 +151,11 @@ stdio client receives the usual MCP reply and can identify the failed
 request by its JSON-RPC ID where available. There is no MCP diagnostic tool.
 A missing diagnostic or failing sink leaves the client outcome unchanged.
 
+The local Python reference client, `craft_app.probe.run`, distinguishes
+session setup failures, lost connections and reply timeouts. If it reports
+uncertain delivery, check the local server before submitting a new request.
+The client sends each request once.
+
 For the optional exact-first Python workflow, see the
 [progressive search pilot](PROGRESSIVE_SEARCH.md).
 
