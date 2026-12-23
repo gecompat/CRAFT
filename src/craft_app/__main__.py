@@ -7,14 +7,7 @@ from pathlib import Path
 import sys
 from threading import Thread
 
-import pymssql
-
-from craft_shared.embeddings import Embedder
-from craft_shared.network import NetworkError
-from . import gateway, portal, mcp
-from .service import Catalog, Rights, digest
-from .store import Store
-from .pool import model_governor
+from ._mcp_startup import _MCP_UNKNOWN, _mcp_runtime_imports
 
 
 MAINTENANCE_READINESS = "sealed-sql-v1"
@@ -29,7 +22,6 @@ class _MCPStartupFailure(Exception):
 
 _MCP_CONFIGURATION = "MCP session could not start. Check the required settings and approved local files before retrying."
 _MCP_ACCESS = "MCP session could not start. Confirm sign-in and access with the operator before retrying."
-_MCP_UNKNOWN = "MCP session could not start. The cause is undetermined. Ask the operator to check the local setup."
 
 
 def _session_configuration_error(mcp_startup, message):
@@ -189,7 +181,7 @@ def _run_local_client(transport, catalog, token):
             server.serve_forever()
 
 
-def main():
+def _parser():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("transport", choices=("mcp", "portal"))
     parser.add_argument("--knowledge", action="store_true",
@@ -197,7 +189,15 @@ def main():
     parser.add_argument("--config", type=Path, help="Portal network configuration")
     parser.add_argument("--supervised", action="store_true", help="Stop at end of standard input")
     parser.add_argument("--probe", action="store_true", help="Isolated package check only")
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    parser = _parser()
+    _run(parser, parser.parse_args())
+
+
+def _run(parser, args):
     if args.config is not None:
         if args.transport != "portal" or args.knowledge:
             parser.error("Use --config with portal and select modules only in the file.")
@@ -220,9 +220,26 @@ def main():
     _run_local_client(args.transport, catalog, token)
 
 
+# Select the CLI boundary before importing the runtime. Library imports still
+# load the same dependencies and propagate their original import failures.
+_cli_args = None
+if __name__ == "__main__":
+    _cli_parser = _parser()
+    _cli_args = _cli_parser.parse_args()
+
+with _mcp_runtime_imports(_cli_args is not None and _cli_args.transport == "mcp"):
+    import pymssql
+
+    from craft_shared.embeddings import Embedder
+    from craft_shared.network import NetworkError
+    from . import gateway, portal, mcp
+    from .service import Catalog, Rights, digest
+    from .store import Store
+    from .pool import model_governor
+
 if __name__ == "__main__":
     try:
-        main()
+        _run(_cli_parser, _cli_args)
     except _MCPStartupFailure as error:
         sys.exit(str(error))
     except NetworkError as error:

@@ -10,6 +10,11 @@ with the operator. If the cause is undetermined, ask the operator to check
 the setup before retrying. These notices have no reference because the
 session journal is not available during setup.
 
+If the MCP command cannot load its runtime, check the installed dependencies
+with the operator. The command keeps import output out of stdout and reports
+a fixed notice on stderr. Python callers importing the modules still receive
+the original import exceptions.
+
 ## Session diagnostics
 
 The local MCP server keeps up to 128 recent diagnostic events in each
