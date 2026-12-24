@@ -48,8 +48,8 @@ def _area_lock_path(area, storage):
     return parent / ("caller-" + key + ".lock")
 
 
-def _load(service, token, scope, approval_id, load_approval, document_type):
-    actor, rights, policy = service._decision(token, scope)
+def _load(service, token, scope, approval_id, load_approval, document_type, *, decision=None):
+    actor, rights, policy = service._decision(token, scope) if decision is None else decision
     try:
         approval = load_approval(actor, approval_id)
     except PermissionError:

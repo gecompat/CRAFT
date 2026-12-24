@@ -96,6 +96,30 @@ With CRAFT, Shared and Archive packages available, use
 `python -B -m unittest discover -s tests -p test_archive_handoff.py` from the
 repository root to exercise the local workflow with fictional files.
 
+For the local batch completion pilot, explicitly initialize an
+`OperationStore` in a dedicated private directory and enable completion on the
+existing synthetic Archive catalog with `Catalog.enable_batch_completion()`.
+On Windows, give the store directory an operator-only ACL before setup.
+The internal `ArchiveService.complete_batch` call takes a stable operation ID,
+a fresh request scope and session, and a tuple of current approval IDs, exact
+transfer jobs and classifications. Supply `pin_approvals(actor, operation_id)`
+as a context manager whose lookup returns current `CompletionApproval` records.
+Keep that approval view protected against updates until the context exits.
+Its lookup must read the pinned approval view without calling the CRAFT Store.
+
+The private store keeps the operation ID and a digest of its source, reviewed
+layout, area and exact outputs. Rebuild the live layout and approvals from
+authoritative inputs before retrying. `confirm_only=True` confirms an existing
+receipt without creating one. At the final catalog callback, CRAFT pins the
+local authority and checks the current session, grants and approval expiry
+with a five-second admission reserve. The authority and area lease stay pinned
+through catalog return. The reserve covers the expected short commit boundary.
+OS scheduling and SQLite storage can delay the physical write.
+
+Use one local authoritative Store and cooperating writers for this pilot. The
+caller preserves the original source and existing transfers. Exercise the
+boundary with `python -B -m unittest discover -s tests -p test_archive_completion.py`.
+
 ### Diagnose portal feedback
 
 Follow the next step beside the failed operation. If your token was rejected,

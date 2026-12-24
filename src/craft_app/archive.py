@@ -34,6 +34,13 @@ _CAUSES = {
     "job": "The OCR job could not be admitted.",
     "policy": "The authority revision changed during OCR.",
     "cancelled": "The request was cancelled.",
+    "operation_binding": "The existing operation binding could not be matched.",
+    "approval_expiry": "The current approval window is too short for completion.",
+    "exclusive_control_unconfirmed": "The exclusive catalog area could not be confirmed.",
+    "operation_store": "The private operation store could not be confirmed.",
+    "receipt_unconfirmed": "The existing completion receipt could not be confirmed.",
+    "catalog_set_unconfirmed": "The registered set did not match the confirmed batch.",
+    "completed_transfer_unconfirmed": "The approved transfer evidence could not be confirmed.",
     "unknown": "The cause could not be determined.",
 }
 
@@ -240,8 +247,11 @@ class ArchiveService:
     def _decision(self, token, scope):
         _check_scope(scope)
         _, state = self._authority.load()
+        return self._resolve(state, token, self._authority.now())
+
+    def _resolve(self, state, token, now):
         try:
-            actor, allowed, issuer, revision = resolve_session(state, token, self._authority.now())
+            actor, allowed, issuer, revision = resolve_session(state, token, now)
         except PermissionError:
             raise _Denied("session") from None
         if issuer != self._issuer:
@@ -431,3 +441,12 @@ class ArchiveService:
         from .archive_handoff import register_document
 
         return register_document(self, token, approval_id, scope, area, load_approval)
+
+    @_unavailable
+    def complete_batch(self, token, operation_id, documents, scope, *, area, operations,
+                       pin_approvals, confirm_only):
+        """Complete or confirm a bound batch from trusted local application code."""
+        from .archive_completion import complete_batch
+
+        return complete_batch(self, token, operation_id, documents, scope, area, operations,
+                              pin_approvals, confirm_only)
