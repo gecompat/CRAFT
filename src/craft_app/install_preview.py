@@ -162,6 +162,7 @@ input, button {{ font: inherit; margin: .25rem .4rem .25rem 0; padding: .35rem .
 button {{ background: #104737; color: white; border: 1px solid #104737; }}
 section {{ margin-top: 1rem; }} h2 {{ margin-top: 0; }} dt {{ font-weight: bold; }}
 dd {{ margin: 0 0 .75rem; }}
+details {{ overflow-wrap: anywhere; }}
 </style>
 <main><h1>CRAFT installation preview</h1>
 <p>Check the supplied offline packages and a portal port on this device.
