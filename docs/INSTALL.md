@@ -64,10 +64,12 @@ the browser.
 python -B -m craft_app.install_preview --wheelhouse WHEELS --manifest approved.json
 ```
 
-Choose a portal port and run the checks. The page shows the offline package
-result and whether the port can be bound on this device. The result is a
-point-in-time check. An available port is released immediately and can be
-claimed before installation. The existing installer verifies the files and
+The **Setup overview** identifies the suggested port or the port submitted
+for the current check. It shows the scope of the preview and what to confirm
+separately before installation. Choose a portal port and run the checks.
+The results show the offline package result and whether the port can be
+bound on this device at the time of the check. An available port is released
+immediately and can be claimed before installation. The existing installer verifies the files and
 network plan again during installation. The preview does not install packages
 or check credentials, provision services, validate LAN or TLS access, or
 write configuration.

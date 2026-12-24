@@ -141,7 +141,9 @@ def _diagnostic(issues):
             f'<dl>{"".join(entries)}</dl></details>')
 
 
-def _page(port, result=None, issues=()):
+def _page(port, result=None, issues=(), *, submitted=False):
+    port_origin = "Port submitted for this check" if submitted else "Suggested by this preview"
+    check_state = "The results below apply to this port." if submitted else "Run checks to test this port."
     results = ""
     if result is not None:
         packages, binding, next_step = map(escape, result)
@@ -178,7 +180,16 @@ The preview creates no installation and does not reserve the portal port.</p>
 <label for="port">Portal port</label>
 <input id="port" name="port" type="number" min="1" max="65535" step="1" value="{port}" required>
 <button type="submit">Run checks</button>
-</form>{results}
+</form>
+<section aria-labelledby="setup-overview">
+<h2 id="setup-overview">Setup overview</h2>
+<dl>
+<dt>Proposed portal port</dt><dd>{port} · {port_origin}</dd>
+<dt>Scope of checks</dt><dd>Offline package bundle and port availability for access from this device only.</dd>
+<dt>Pending before installation</dt><dd>Confirm the installation location, approved package bundle and portal port separately.</dd>
+</dl>
+<p>{check_state}</p>
+</section>{results}
 <form method="post">
 <button type="submit" name="action" value="stop">Close preview</button>
 </form></main></html>"""
@@ -262,7 +273,8 @@ class _Handler(BaseHTTPRequestHandler):
             "Review the results and continue with the local installer using the same approved files "
             "and port. The installer checks the files and port again."
         )
-        self._reply(200, _page(port, (_summary(packages), _summary(binding), next_step), issues))
+        self._reply(200, _page(port, (_summary(packages), _summary(binding), next_step), issues,
+                               submitted=True))
 
 
 class _PreviewServer(HTTPServer):

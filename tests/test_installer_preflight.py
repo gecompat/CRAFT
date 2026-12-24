@@ -243,6 +243,11 @@ class PreviewTests(WheelFixture):
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
         self.assertIn('value="8181"', page)
         self.assertNotIn("Preview results", page)
+        self.assertIn("<h2 id=\"setup-overview\">Setup overview</h2>", page)
+        self.assertIn("8181 · Suggested by this preview", page)
+        self.assertIn("Run checks to test this port.", page)
+        self.assertIn("Offline package bundle and port availability for access from this device only.", page)
+        self.assertIn("Confirm the installation location, approved package bundle and portal port separately.", page)
 
         with socket.socket() as occupied:
             network.configure_socket(occupied)
@@ -258,13 +263,30 @@ class PreviewTests(WheelFixture):
             self.assertIn("Local network preflight", page)
             self.assertIn("run the preview again", page)
             self.assertIn(f'value="{port}"', page)
+            self.assertIn(f"{port} · Port submitted for this check", page)
+            self.assertIn("The results below apply to this port.", page)
         for _ in range(2):
             status, _, page = self.submit(body)
             self.assertEqual(status, 200)
             self.assertIn(f"Local port {port} was available", page)
+            self.assertIn(f"{port} · Port submitted for this check", page)
             self.assertIn("installer checks the files and port again", page)
             self.assertNotIn(str(self.area), page)
             self.assertNotIn("Local diagnosis", page)
+        self.assertEqual(self.snapshot(), baseline)
+
+    def test_setup_overview_does_not_label_invalid_input_as_checked(self):
+        baseline = self.snapshot()
+        with (patch.object(install_preview, "preflight") as packages,
+              patch.object(network, "preflight") as binding):
+            status, _, page = self.submit("port=65536")
+        self.assertEqual(status, 400)
+        self.assertIn("8181 · Suggested by this preview", page)
+        self.assertIn("Run checks to test this port.", page)
+        self.assertNotIn("Port submitted for this check", page)
+        self.assertNotIn("The results below apply to this port.", page)
+        packages.assert_not_called()
+        binding.assert_not_called()
         self.assertEqual(self.snapshot(), baseline)
 
     def test_modified_wheel_and_unknown_failure_have_safe_output(self):
