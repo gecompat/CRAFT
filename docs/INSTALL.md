@@ -77,6 +77,13 @@ Keep the printed URL private. Use `--no-browser` to print the URL for a local
 browser or a test driver. Stop the launcher with Ctrl+C to close the preview.
 On WSL, use a browser that can reach the same local listener.
 
+On a blocked check, expand **Local diagnosis** in that preview result. Its
+reference ties the safe cause and the displayed message to that check
+attempt. The reference does not open a separate page or grant access.
+Diagnosis is part of the current protected response only and is not logged
+or retained by the launcher. If diagnosis is unavailable, the result and
+next step remain visible. Repeating the checks creates a fresh preview.
+
 ## Qualify wheels before installation or update
 
 Use the same Python interpreter and target platform that will run the

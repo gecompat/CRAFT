@@ -1,14 +1,17 @@
 """Preview a local CRAFT installation from approved files."""
 
 import argparse
+import errno
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
 import re
 from pathlib import Path
-from secrets import token_urlsafe
+from secrets import token_hex, token_urlsafe
 from socketserver import TCPServer
 import sys
 from threading import Thread
+from typing import NamedTuple
 import webbrowser
 
 from craft_shared import network
@@ -23,48 +26,130 @@ _POLICY = ("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
            "base-uri 'none'; frame-ancestors 'none'")
 
 
-def _check(wheelhouse, manifest, port):
+class _Issue(NamedTuple):
+    component: str
+    category: str
+    cause: str
+    message: str
+
+
+_UNKNOWN = "Cause undetermined."
+_PACKAGE_INPUT = _Issue(
+    "Offline package verifier", "Input unavailable", "An approved input could not be read.",
+    "Check that the approved manifest and wheels are present and readable, then try again.",
+)
+_PACKAGE_REJECTIONS = {
+    "Preflight needs an interpreter with an ensurepip bundle.": (
+        "Python prerequisite missing", "The target interpreter has no ensurepip bundle.",
+        "Use the target Python with ensurepip and run the preview again.",
+    ),
+    "Expected a complete approved release manifest.": (
+        "Invalid manifest", "The verifier rejected the manifest structure.",
+        "Select the complete approved release manifest in the launcher and try again.",
+    ),
+    "Wheel checksum mismatch. Verify the approved source.": (
+        "Integrity check failed", "A wheel did not match its approved SHA-256 digest.",
+        "Wheel checksum mismatch. Verify the approved source and try again.",
+    ),
+    "Wheel is incompatible with this Python platform.": (
+        "Platform mismatch", "A wheel does not support the target platform.",
+        "Supply the approved wheels for this platform and try again.",
+    ),
+    "Wheel requires a different Python version.": (
+        "Python version mismatch", "A wheel requires a different Python version.",
+        "Check the target Python version and the approved bundle, then try again.",
+    ),
+    "An active dependency wheel is missing from the manifest.": (
+        "Dependency missing", "A needed dependency is absent from the approved manifest.",
+        "Use a complete approved bundle for the target Python and try again.",
+    ),
+}
+
+
+def _check_packages(wheelhouse, manifest):
     try:
         inventory = preflight(wheelhouse, manifest)
     except InstallationError as exc:
-        packages = str(exc)
+        # Match only known, fixed verifier messages. No exception text is displayed.
+        reason = exc.args[0] if len(exc.args) == 1 and type(exc.args[0]) is str else ""
+        if reason in _PACKAGE_REJECTIONS:
+            return _Issue("Offline package verifier", *_PACKAGE_REJECTIONS[reason])
+        if reason == "Required wheel absent. Restore the approved wheelhouse.":
+            return _PACKAGE_INPUT
+        return _Issue("Offline package verifier", "Package check rejected", _UNKNOWN,
+                      "The approved bundle did not pass the offline check. Cause undetermined. "
+                      "Verify the manifest, wheel inventory and Python requirements, then try again.")
+    except (json.JSONDecodeError, UnicodeError):
+        return _Issue("Offline package verifier", "Invalid package metadata",
+                      "The verifier could not decode a package input.",
+                      "Check the approved UTF-8 manifest and wheel metadata, then try again.")
+    except OSError:
+        return _PACKAGE_INPUT
     except Exception:
-        packages = ("The package check could not be completed. Check that the approved files "
-                    "are readable and this Python includes ensurepip, then try again.")
-    else:
-        packages = None
+        return _Issue("Offline package verifier", "Check incomplete", _UNKNOWN,
+                      "The package check could not be completed. Cause undetermined. "
+                      "Check the approved files and Python with ensurepip, then try again.")
+    return f"Passed. Release {inventory['release']}, {inventory['wheel_count']} wheels."
 
+
+def _check_port(port):
     config = {"schema": 1, "services": [{"name": "portal", "bind": _LOOPBACK, "port": port}]}
     try:
         network.preflight(network.validate(config))
     except network.NetworkError as exc:
-        binding = str(exc)
+        cause = exc.__context__
+        if isinstance(cause, OSError):
+            if cause.errno == errno.EADDRINUSE:
+                return _Issue("Local network preflight", "Binding conflict",
+                              "The operating system reported that the port is in use.",
+                              "The selected port is in use. Choose another port and recheck.")
+            if cause.errno in (errno.EACCES, getattr(errno, "WSAEACCES", errno.EACCES)):
+                return _Issue("Local network preflight", "Binding denied",
+                              "The operating system denied the bind. Cause undetermined.",
+                              "Check port permissions or choose another port and recheck.")
+        return _Issue("Local network preflight", "Binding unavailable", _UNKNOWN,
+                      "The port could not be verified. Cause undetermined. "
+                      "Check local networking or choose another port and recheck.")
     except Exception:
-        binding = "The port check could not be completed. Check local networking and try again."
-    else:
-        binding = None
-
-    package_summary = ("Blocked. " + packages if packages else
-                       f"Passed. Release {inventory['release']}, {inventory['wheel_count']} wheels.")
-    network_summary = ("Blocked. " + binding if binding else
-                       f"Passed. Local port {port} was available at the time of the check.")
-    next_step = (
-        "Resolve the blocked checks and run the preview again." if packages or binding else
-        "Review the results and continue with the local installer using the same approved files "
-        "and port. The installer checks the files and port again."
-    )
-    return package_summary, network_summary, next_step
+        return _Issue("Local network preflight", "Check incomplete", _UNKNOWN,
+                      "The port check could not be completed. Cause undetermined. "
+                      "Check local networking and try again.")
+    return f"Passed. Local port {port} was available at the time of the check."
 
 
-def _page(port, result=None):
+def _summary(check):
+    return f"Blocked. {check.message}" if isinstance(check, _Issue) else check
+
+
+def _diagnostic(issues):
+    reference = token_hex(16)
+    entries = []
+    for issue in issues:
+        component, category, cause, message = map(
+            escape, (issue.component, issue.category, issue.cause, _summary(issue)))
+        entries.append(f"<dt>{component}</dt><dd>{category}. {cause}<br>{message}</dd>")
+    return (f'<details><summary>Local diagnosis</summary><p>Reference {reference}</p>'
+            '<p>Operation: check the approved packages and local portal port. '
+            'No installation was created and no port was reserved.</p>'
+            f'<dl>{"".join(entries)}</dl></details>')
+
+
+def _page(port, result=None, issues=()):
     results = ""
     if result is not None:
         packages, binding, next_step = map(escape, result)
+        diagnosis = ""
+        if issues:
+            try:
+                diagnosis = _diagnostic(issues)
+            except Exception:
+                # The check outcome and its guidance survive failure of diagnosis.
+                pass
         results = f"""<section aria-labelledby="results">
 <h2 id="results">Preview results</h2>
 <dl><dt>Offline packages</dt><dd>{packages}</dd>
 <dt>Local network</dt><dd>{binding}</dd></dl>
-<p>{next_step}</p></section>"""
+<p>{next_step}</p>{diagnosis}</section>"""
     return f"""<!doctype html>
 <html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -152,7 +237,15 @@ class _Handler(BaseHTTPRequestHandler):
             )))
             return
         port = int(field[1])
-        self._reply(200, _page(port, _check(self.server.wheelhouse, self.server.manifest, port)))
+        packages = _check_packages(self.server.wheelhouse, self.server.manifest)
+        binding = _check_port(port)
+        issues = tuple(check for check in (packages, binding) if isinstance(check, _Issue))
+        next_step = (
+            "Resolve the blocked checks and run the preview again." if issues else
+            "Review the results and continue with the local installer using the same approved files "
+            "and port. The installer checks the files and port again."
+        )
+        self._reply(200, _page(port, (_summary(packages), _summary(binding), next_step), issues))
 
 
 class _PreviewServer(HTTPServer):

@@ -8,6 +8,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from uuid import uuid4
 from zipfile import ZipFile
 
 from craft_app import install_preview, installer
-from craft_app._installer_packages import provision
+from craft_app._installer_packages import InstallationError, provision
 from craft_app._installer_preflight import preflight
 from craft_shared import network
 
@@ -249,6 +250,8 @@ class PreviewTests(WheelFixture):
             self.assertEqual(status, 200)
             self.assertIn("Release example, 2 wheels", page)
             self.assertIn("Blocked.", page)
+            self.assertRegex(page, r"Reference [0-9a-f]{32}</p>")
+            self.assertIn("Local network preflight", page)
             self.assertIn("run the preview again", page)
             self.assertIn(f'value="{port}"', page)
         for _ in range(2):
@@ -257,6 +260,7 @@ class PreviewTests(WheelFixture):
             self.assertIn(f"Local port {port} was available", page)
             self.assertIn("installer checks the files and port again", page)
             self.assertNotIn(str(self.area), page)
+            self.assertNotIn("Local diagnosis", page)
         self.assertEqual(self.snapshot(), baseline)
 
     def test_modified_wheel_and_unknown_failure_have_safe_output(self):
@@ -264,12 +268,52 @@ class PreviewTests(WheelFixture):
         baseline = self.snapshot()
         _, _, page = self.submit(f"port={self.server.server_port}")
         self.assertIn("Wheel checksum mismatch", page)
+        self.assertIn("A wheel did not match its approved SHA-256 digest.", page)
         self.assertNotIn(str(self.area), page)
         with patch.object(install_preview, "preflight", side_effect=RuntimeError("private marker")):
             _, _, page = self.submit(f"port={self.server.server_port}")
         self.assertIn("package check could not be completed", page)
         self.assertNotIn("private marker", page)
         self.assertEqual(self.snapshot(), baseline)
+
+    def test_partial_preview_survives_unknown_network_error_and_diagnosis_failure(self):
+        baseline = self.snapshot()
+        body = f"port={self.server.server_port}"
+        with patch.object(network, "preflight", side_effect=RuntimeError("private marker")):
+            status, _, page = self.submit(body)
+            self.assertEqual(status, 200)
+            self.assertIn("Passed. Release example, 2 wheels.", page)
+            message = "Blocked. The port check could not be completed. Cause undetermined."
+            self.assertEqual(page.count(message), 2)
+            reference = re.search(r"Reference ([0-9a-f]{32})</p>", page)[1]
+            self.assertNotIn("private marker", page)
+            self.assertNotIn(self.server.route, page)
+            self.assertEqual(self.request(route=f"/{reference}/")[0], 404)
+            status, _, denied = self.request(headers={"Origin": "http://other.invalid"})
+            self.assertEqual(status, 403)
+            self.assertNotIn(reference, denied)
+
+            with patch.object(install_preview, "token_hex", side_effect=RuntimeError("sink marker")):
+                status, _, without = self.submit(body)
+            self.assertEqual(status, 200)
+            self.assertEqual(re.sub(r"<details>.*?</details>", "", page), without)
+        self.assertEqual(self.snapshot(), baseline)
+
+    def test_two_failed_checks_share_a_fresh_safe_reference(self):
+        body = f"port={self.server.server_port}"
+        with (patch.object(install_preview, "preflight", side_effect=InstallationError(
+                    str(self.manifest))),
+              patch.object(network, "preflight", side_effect=network.NetworkError(self.server.route))):
+            _, _, first = self.submit(body)
+            _, _, second = self.submit(body)
+        pattern = r"Reference ([0-9a-f]{32})</p>"
+        self.assertEqual(len(re.findall(pattern, first)), 1)
+        self.assertEqual(len(re.findall(pattern, second)), 1)
+        self.assertNotEqual(re.search(pattern, first)[1], re.search(pattern, second)[1])
+        self.assertIn("Offline package verifier", first)
+        self.assertIn("Local network preflight", first)
+        self.assertNotIn(str(self.manifest), first)
+        self.assertNotIn(self.server.route, first)
 
     def test_request_gate_precedes_package_and_port_checks(self):
         body = f"port={self.server.server_port}"
