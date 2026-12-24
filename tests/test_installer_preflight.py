@@ -3,24 +3,28 @@
 from base64 import urlsafe_b64encode
 from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
+from http.client import HTTPConnection
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
+from threading import Event, Thread
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 from zipfile import ZipFile
 
-from craft_app import installer
+from craft_app import install_preview, installer
 from craft_app._installer_packages import provision
 from craft_app._installer_preflight import preflight
+from craft_shared import network
 
 
-class PreflightTests(unittest.TestCase):
+class WheelFixture(unittest.TestCase):
     def setUp(self):
         area = tempfile.TemporaryDirectory(prefix=f"preflight-{uuid4().hex}-")
         self.addCleanup(area.cleanup)
@@ -58,6 +62,12 @@ class PreflightTests(unittest.TestCase):
         self.document["wheels"][path.name] = sha256(path.read_bytes()).hexdigest()
         return path
 
+    def snapshot(self):
+        return {path.relative_to(self.area): path.read_bytes() if path.is_file() else None
+                for path in self.area.rglob("*")}
+
+
+class PreflightTests(WheelFixture):
     def invoke(self, error):
         self.manifest.write_text(json.dumps(self.document), encoding="ascii")
         initial = self.snapshot()
@@ -88,10 +98,6 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(checked["versions"], receipt["versions"])
         self.assertEqual(receipt["manifest"], self.document)
         self.assertEqual(list(slot.iterdir()), [slot / "env"])
-
-    def snapshot(self):
-        return {path.relative_to(self.area): path.read_bytes() if path.is_file() else None
-                for path in self.area.rglob("*")}
 
     def test_cli_with_approved_wheels_and_marker(self):
         self.wheel("craft-evidence", headers=(
@@ -195,3 +201,105 @@ class PreflightTests(unittest.TestCase):
             "Requires-Dist: craft-evidence-shared @ https://example.invalid/synthetic-private.whl\n"))
         self.wheel("craft-evidence-shared")
         self.invoke("direct URL dependencies")
+
+
+class PreviewTests(WheelFixture):
+    def setUp(self):
+        super().setUp()
+        self.payload = self.wheel("craft-evidence", headers="Requires-Dist: craft-evidence-shared\n")
+        self.wheel("craft-evidence-shared")
+        self.manifest.write_text(json.dumps(self.document), encoding="ascii")
+        with patch.object(socket, "getfqdn", side_effect=AssertionError):
+            self.server = install_preview._PreviewServer(self.wheelhouse, self.manifest)
+        self.addCleanup(self.server.server_close)
+        worker = Thread(target=self.server.serve_forever, kwargs={"poll_interval": .01})
+        worker.start()
+        self.addCleanup(worker.join, 3)
+        self.addCleanup(self.server.shutdown)
+
+    def request(self, method="GET", body=None, headers=None, route=None):
+        connection = HTTPConnection(*self.server.server_address, timeout=5)
+        try:
+            connection.request(method, route or self.server.route, body, headers or {})
+            reply = connection.getresponse()
+            return reply.status, dict(reply.getheaders()), reply.read().decode("utf-8")
+        finally:
+            connection.close()
+
+    def submit(self, body, **headers):
+        fields = {"Origin": self.server.origin, "Content-Type": "application/x-www-form-urlencoded"}
+        return self.request("POST", body, fields | headers)
+
+    def test_preview_reads_only_approved_files_and_can_recheck_port(self):
+        baseline = self.snapshot()
+        status, headers, page = self.request()
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+        self.assertIn('value="8181"', page)
+        self.assertNotIn("Preview results", page)
+
+        with socket.socket() as occupied:
+            network.configure_socket(occupied)
+            occupied.bind((install_preview._LOOPBACK, 0))
+            occupied.listen(1)
+            port = occupied.getsockname()[1]
+            body = f"port={port}"
+            status, _, page = self.submit(body)
+            self.assertEqual(status, 200)
+            self.assertIn("Release example, 2 wheels", page)
+            self.assertIn("Blocked.", page)
+            self.assertIn("run the preview again", page)
+            self.assertIn(f'value="{port}"', page)
+        for _ in range(2):
+            status, _, page = self.submit(body)
+            self.assertEqual(status, 200)
+            self.assertIn(f"Local port {port} was available", page)
+            self.assertIn("installer checks the files and port again", page)
+            self.assertNotIn(str(self.area), page)
+        self.assertEqual(self.snapshot(), baseline)
+
+    def test_modified_wheel_and_unknown_failure_have_safe_output(self):
+        self.payload.write_bytes(b"synthetic change")
+        baseline = self.snapshot()
+        _, _, page = self.submit(f"port={self.server.server_port}")
+        self.assertIn("Wheel checksum mismatch", page)
+        self.assertNotIn(str(self.area), page)
+        with patch.object(install_preview, "preflight", side_effect=RuntimeError("private marker")):
+            _, _, page = self.submit(f"port={self.server.server_port}")
+        self.assertIn("package check could not be completed", page)
+        self.assertNotIn("private marker", page)
+        self.assertEqual(self.snapshot(), baseline)
+
+    def test_request_gate_precedes_package_and_port_checks(self):
+        body = f"port={self.server.server_port}"
+        origin = {"Origin": self.server.origin}
+        with (patch.object(install_preview, "preflight") as packages,
+              patch.object(network, "preflight") as binding):
+            self.assertEqual(self.request(headers={"Host": "other.invalid"})[0], 403)
+            self.assertEqual(self.request(headers={"Origin": "http://other.invalid"})[0], 403)
+            self.assertEqual(self.request(route="/")[0], 404)
+            self.assertEqual(self.request("POST", body)[0], 403)
+            self.assertEqual(self.submit(body, Origin="null")[0], 403)
+            self.assertEqual(self.submit(body, Host="other.invalid")[0], 403)
+            self.assertEqual(self.request("POST", body, origin)[0], 415)
+            self.assertEqual(self.submit("port=65536")[0], 400)
+            self.assertEqual(self.submit(body + "&manifest=other")[0], 400)
+            packages.assert_not_called()
+            binding.assert_not_called()
+
+    def test_launch_opens_browser_by_default_and_supports_test_mode(self):
+        for flags, launches in (([], 1), (["--no-browser"], 0)):
+            output = StringIO()
+            opened = Event()
+            with (patch.object(install_preview._PreviewServer, "serve_forever",
+                               side_effect=lambda: self.assertTrue(opened.wait(3)) if launches else None),
+                  patch.object(install_preview.webbrowser, "open", side_effect=lambda url: opened.set() or True)
+                  as browser,
+                  redirect_stdout(output)):
+                self.assertEqual(install_preview.main([*self.options[1:], *flags]), 0)
+            url = output.getvalue().strip()
+            self.assertRegex(url, r"^http://127\.0\.0\.1:[0-9]+/[\w-]{32}/$")
+            self.assertEqual(browser.call_count, launches)
+            if launches:
+                browser.assert_called_once_with(url)

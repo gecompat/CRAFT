@@ -53,6 +53,30 @@ the link between the source commits and the approved builds. The installer
 checks the copied bytes against the manifest and records the inventory in
 the private slot receipt. It cannot authenticate the manifest itself.
 
+## Preview a local installation in the browser
+
+From an environment with CRAFT and its matching Shared package already
+available, use the target Python interpreter to start the preview. The
+launcher supplies the approved local wheelhouse and manifest before opening
+the browser.
+
+```text
+python -B -m craft_app.install_preview --wheelhouse WHEELS --manifest approved.json
+```
+
+Choose a portal port and run the checks. The page shows the offline package
+result and whether the port can be bound on this device. The result is a
+point-in-time check. An available port is released immediately and can be
+claimed before installation. The existing installer verifies the files and
+network plan again during installation. The preview does not install packages
+or check credentials, provision services, validate LAN or TLS access, or
+write configuration.
+
+The preview opens the default browser on a separate temporary loopback port.
+Keep the printed URL private. Use `--no-browser` to print the URL for a local
+browser or a test driver. Stop the launcher with Ctrl+C to close the preview.
+On WSL, use a browser that can reach the same local listener.
+
 ## Qualify wheels before installation or update
 
 Use the same Python interpreter and target platform that will run the
