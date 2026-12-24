@@ -1,7 +1,7 @@
 """Verify offline package qualification through the installer CLI."""
 
 from base64 import urlsafe_b64encode
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from hashlib import sha256
 from http.client import HTTPConnection
 from io import StringIO
@@ -327,31 +327,69 @@ class PreviewTests(WheelFixture):
             self.assertEqual(self.request(headers={"Host": "other.invalid"})[0], 403)
             self.assertEqual(self.request(headers={"Origin": "http://other.invalid"})[0], 403)
             self.assertEqual(self.request(route="/")[0], 404)
-            self.assertEqual(self.request("POST", body)[0], 403)
-            self.assertEqual(self.submit(body, Origin="null")[0], 403)
-            self.assertEqual(self.submit(body, Host="other.invalid")[0], 403)
-            self.assertEqual(self.request("POST", body, origin)[0], 415)
+            # These decisions happen before the server reads a body.
+            self.assertEqual(self.request("POST", b"")[0], 403)
+            self.assertEqual(self.submit(b"", Origin="null")[0], 403)
+            self.assertEqual(self.submit(b"", Host="other.invalid")[0], 403)
+            self.assertEqual(self.request("POST", b"", origin)[0], 415)
             self.assertEqual(self.submit("port=65536")[0], 400)
             self.assertEqual(self.submit(body + "&manifest=other")[0], 400)
             packages.assert_not_called()
             binding.assert_not_called()
+        self.assert_preview_stops()
 
     def test_stop_requires_a_bound_post_and_releases_the_preview_port(self):
         baseline = self.snapshot()
         body = "action=stop"
         origin = {"Origin": self.server.origin, "Content-Type": "application/x-www-form-urlencoded"}
-        self.assertIn("Close preview", self.request()[2])
         self.assertEqual(self.request(route=self.server.route + "?" + body)[0], 404)
-        self.assertEqual(self.request("POST", body, origin, route="/")[0], 404)
-        self.assertEqual(self.request("POST", body)[0], 403)
-        self.assertEqual(self.submit(body, Host="other.invalid")[0], 403)
-        self.assertEqual(self.submit(body, Origin="http://other.invalid")[0], 403)
+        self.assertEqual(self.request("POST", b"", origin, route="/")[0], 404)
+        self.assertEqual(self.request("POST", b"")[0], 403)
+        self.assertEqual(self.submit(b"", Host="other.invalid")[0], 403)
+        self.assertEqual(self.submit(b"", Origin="http://other.invalid")[0], 403)
         self.assertEqual(self.submit(body + "&port=8181")[0], 400)
-        self.assertEqual(self.request()[0], 200)
+        self.assert_preview_stops()
+        self.assertEqual(self.snapshot(), baseline)
 
+    def test_late_body_on_rejected_route_cannot_stop_preview(self):
+        baseline = self.snapshot()
+        body = b"action=stop"
+        request_closed = Event()
+        shutdown_request = self.server.shutdown_request
+
+        def observe_close(request):
+            shutdown_request(request)
+            request_closed.set()
+
+        with (patch.object(self.server, "shutdown_request", side_effect=observe_close),
+              closing(HTTPConnection(*self.server.server_address, timeout=5)) as connection):
+            connection.putrequest("POST", "/")
+            connection.putheader("Origin", self.server.origin)
+            connection.putheader("Content-Type", "application/x-www-form-urlencoded")
+            connection.putheader("Content-Length", str(len(body)))
+            connection.endheaders()
+            self.assertTrue(request_closed.wait(5))
+            # Winsock can abort this connection when the body follows the close.
+            try:
+                connection.send(body)
+                reply = connection.getresponse()
+                page = reply.read()
+            except ConnectionAbortedError as error:
+                if os.name != "nt" or error.winerror != 10053:
+                    raise
+            else:
+                self.assertEqual(reply.status, 404)
+                self.assertEqual(page, b"Request rejected. Reopen the preview from the local launcher.")
+        self.assert_preview_stops()
+        self.assertEqual(self.snapshot(), baseline)
+
+    def assert_preview_stops(self):
+        status, _, page = self.request()
+        self.assertEqual(status, 200)
+        self.assertIn("Close preview", page)
         with (patch.object(install_preview, "preflight") as packages,
               patch.object(network, "preflight") as binding):
-            status, headers, page = self.submit(body)
+            status, headers, page = self.submit("action=stop")
             self.assertEqual(status, 200)
             self.assertEqual(int(headers["Content-Length"]), len(page.encode("utf-8")))
             self.assertIn("<h1>Preview closed</h1>", page)
@@ -365,7 +403,6 @@ class PreviewTests(WheelFixture):
             network.configure_socket(replacement)
             replacement.bind(self.server.server_address)
             replacement.listen(1)
-        self.assertEqual(self.snapshot(), baseline)
 
     def test_launch_opens_browser_by_default_and_supports_test_mode(self):
         for flags, launches in (([], 1), (["--no-browser"], 0)):
