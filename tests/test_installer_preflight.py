@@ -15,7 +15,7 @@ import sys
 import tempfile
 from threading import Event, Thread
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -554,17 +554,21 @@ class PreviewLocationTests(_PreviewFixture):
         self.assertNotIn("Passed. Release example, 2 wheels.", page)
         self.assertEqual(self.snapshot(), baseline)
 
-    def test_over_nested_manifest_blocks_packages_without_preventing_preview_start(self):
-        depth = sys.getrecursionlimit() + 100
-        self.manifest.write_bytes(b"[" * depth + b'"private-synthetic-manifest-marker"' + b"]" * depth)
+    def test_manifest_parser_recursion_blocks_packages_without_preventing_preview_start(self):
+        source = '{"synthetic":"private-synthetic-manifest-marker"}'
+        self.manifest.write_bytes(source.encode("ascii"))
         baseline = self.snapshot()
-        self.start_preview(self.target)
+        with patch("craft_app._installer_packages.json.loads",
+                   side_effect=RecursionError("private-synthetic-parser-marker")) as parse:
+            self.start_preview(self.target)
+        parse.assert_called_once_with(source, object_pairs_hook=ANY)
         self.assertEqual(self.request()[0], 200)
 
         page = self.check()
         self.assertIn("Blocked. Check that the approved manifest and wheels are present and readable", page)
         self.assertIn("Checked. The target was unused", page)
         self.assertNotIn("private-synthetic-manifest-marker", page)
+        self.assertNotIn("private-synthetic-parser-marker", page)
         self.assertNotIn("RecursionError", page)
         self.assertEqual(self.snapshot(), baseline)
 
