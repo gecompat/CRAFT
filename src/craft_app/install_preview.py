@@ -5,6 +5,7 @@ import errno
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 import re
 from pathlib import Path
 from secrets import token_hex, token_urlsafe
@@ -17,7 +18,8 @@ import webbrowser
 from craft_shared import network
 
 from ._installer_packages import InstallationError
-from ._installer_preflight import preflight
+from ._installer_preflight import preflight, _preflight_inventory
+from ._preview_inputs import BoundLocation, BoundPackages, InputChanged
 
 
 _LOOPBACK = "127.0.0.1"
@@ -44,6 +46,11 @@ _UNKNOWN = "Cause undetermined."
 _PACKAGE_INPUT = _Issue(
     "Offline package verifier", "Input unavailable", "An approved input could not be read.",
     "Check that the approved manifest and wheels are present and readable, then try again.",
+)
+_PACKAGE_CHANGED = _Issue(
+    "Offline package verifier", "Selection changed",
+    "The approved inputs no longer match the launcher selection.",
+    "Reopen the preview with the approved manifest and wheels.",
 )
 _PACKAGE_REJECTIONS = {
     "Preflight needs an interpreter with an ensurepip bundle.": (
@@ -73,9 +80,10 @@ _PACKAGE_REJECTIONS = {
 }
 
 
-def _check_packages(wheelhouse, manifest):
+def _check_packages(wheelhouse, manifest, *, bound=None):
     try:
-        inventory = preflight(wheelhouse, manifest)
+        inventory = (preflight(wheelhouse, manifest) if bound is None
+                     else _preflight_inventory(wheelhouse, bound.inventory))
     except InstallationError as exc:
         # Match only known, fixed verifier messages. No exception text is displayed.
         reason = exc.args[0] if len(exc.args) == 1 and type(exc.args[0]) is str else ""
@@ -97,6 +105,37 @@ def _check_packages(wheelhouse, manifest):
                       "The package check could not be completed. Cause undetermined. "
                       "Check the approved files and Python with ensurepip, then try again.")
     return f"Passed. Release {inventory['release']}, {inventory['wheel_count']} wheels."
+
+
+def _location_problem(error):
+    changed = isinstance(error, InputChanged)
+    cause = error.args[0] if isinstance(error, InstallationError) else _UNKNOWN
+    return _Issue("Installation location", "Location changed" if changed else "Location unavailable",
+                  cause, "Choose an unused local location and reopen the preview.")
+
+
+def _check_location(server):
+    if server.location is None or isinstance(server.location, _Issue):
+        return server.location
+    try:
+        server.location.verify()
+    except (InstallationError, OSError, ValueError) as error:
+        server.location = _location_problem(error)
+        return server.location
+    if os.name == "nt":
+        return ("Checked. The target was unused and its parent path matched the launcher selection. "
+                "Verify Windows folder permissions before installation.")
+    return ("Checked. The target was unused and its parent path matched the selection. "
+            "The parent directory is owned by the current operator and excludes group and other access.")
+
+
+def _verify_bound_packages(server):
+    if isinstance(server.bound_packages, BoundPackages):
+        try:
+            server.bound_packages.verify()
+        except (InstallationError, OSError, ValueError):
+            server.bound_packages = _PACKAGE_CHANGED
+    return server.bound_packages
 
 
 def _check_port(port):
@@ -141,12 +180,18 @@ def _diagnostic(issues):
             f'<dl>{"".join(entries)}</dl></details>')
 
 
-def _page(port, result=None, issues=(), *, submitted=False):
+def _page(port, result=None, issues=(), *, submitted=False, location_selected=False, location=None):
     port_origin = "Port submitted for this check" if submitted else "Suggested by this preview"
     check_state = "The results below apply to this port." if submitted else "Run checks to test this port."
+    location_scope = (
+        "<dt>Installation location</dt><dd>Selected by the local launcher. Run checks to inspect it.</dd>"
+        if location_selected and result is None else ""
+    )
     results = ""
     if result is not None:
         packages, binding, next_step = map(escape, result)
+        location_result = (f"<dt>Installation location</dt><dd>{escape(location)}</dd>"
+                           if location is not None else "")
         diagnosis = ""
         if issues:
             try:
@@ -157,7 +202,7 @@ def _page(port, result=None, issues=(), *, submitted=False):
         results = f"""<section aria-labelledby="results">
 <h2 id="results">Preview results</h2>
 <dl><dt>Offline packages</dt><dd>{packages}</dd>
-<dt>Local network</dt><dd>{binding}</dd></dl>
+<dt>Local network</dt><dd>{binding}</dd>{location_result}</dl>
 <p>{next_step}</p>{diagnosis}</section>"""
     return f"""<!doctype html>
 <html lang="en"><meta charset="utf-8">
@@ -186,6 +231,7 @@ The preview creates no installation and does not reserve the portal port.</p>
 <dl>
 <dt>Proposed portal port</dt><dd>{port} · {port_origin}</dd>
 <dt>Scope of checks</dt><dd>Offline package bundle and port availability for access from this device only.</dd>
+{location_scope}
 <dt>Pending before installation</dt><dd>Confirm the installation location, approved package bundle and portal port separately.</dd>
 </dl>
 <p>{check_state}</p>
@@ -236,7 +282,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self._allowed():
-            self._reply(200, _page(_DEFAULT_PORT))
+            self._reply(200, _page(_DEFAULT_PORT, location_selected=self.server.location is not None))
 
     def do_POST(self):
         if not self._allowed(post=True):
@@ -262,27 +308,44 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(400, _page(_DEFAULT_PORT, (
                 "Not checked.", "Not checked. Enter a port from 1 to 65535.",
                 "Correct the portal port and run the checks again.",
-            )))
+            ), location="Not checked." if self.server.location is not None else None))
             return
         port = int(field[1])
-        packages = _check_packages(self.server.wheelhouse, self.server.manifest)
+        _check_location(self.server)
+        bound = _verify_bound_packages(self.server)
+        packages = (bound if isinstance(bound, _Issue)
+                    else _check_packages(self.server.wheelhouse, self.server.manifest, bound=bound))
         binding = _check_port(port)
-        issues = tuple(check for check in (packages, binding) if isinstance(check, _Issue))
+        location = _check_location(self.server)
+        after = _verify_bound_packages(self.server)
+        if isinstance(after, _Issue):
+            packages = after
+        issues = tuple(check for check in (packages, binding, location) if isinstance(check, _Issue))
         next_step = (
             "Resolve the blocked checks and run the preview again." if issues else
             "Review the results and continue with the local installer using the same approved files "
             "and port. The installer checks the files and port again."
         )
         self._reply(200, _page(port, (_summary(packages), _summary(binding), next_step), issues,
-                               submitted=True))
+                               submitted=True, location=_summary(location) if location is not None else None))
 
 
 class _PreviewServer(HTTPServer):
     allow_reuse_address = False
 
-    def __init__(self, wheelhouse, manifest):
+    def __init__(self, wheelhouse, manifest, *, target_root=None):
         self.wheelhouse = wheelhouse.absolute()
         self.manifest = manifest.absolute()
+        self.location = self.bound_packages = None
+        if target_root is not None:
+            try:
+                self.location = BoundLocation(target_root)
+            except (InstallationError, OSError, ValueError) as error:
+                self.location = _location_problem(error)
+            try:
+                self.bound_packages = BoundPackages(self.wheelhouse, self.manifest)
+            except (InstallationError, OSError, ValueError):
+                self.bound_packages = _PACKAGE_INPUT
         self.route = f"/{token_urlsafe(24)}/"
         super().__init__((_LOOPBACK, 0), _Handler)
         self.host = f"{_LOOPBACK}:{self.server_port}"
@@ -312,10 +375,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--wheelhouse", required=True, type=Path)
     parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--target-root", type=Path, help="Inspect a launcher-selected unused local location.")
     parser.add_argument("--no-browser", action="store_true", help="Print the private preview URL only.")
     options = parser.parse_args(argv)
     try:
-        with _PreviewServer(options.wheelhouse, options.manifest) as server:
+        with _PreviewServer(options.wheelhouse, options.manifest, target_root=options.target_root) as server:
             url = server.origin + server.route
             print(url, flush=True)
             if not options.no_browser:

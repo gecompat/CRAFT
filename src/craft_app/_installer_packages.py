@@ -18,6 +18,7 @@ _BASE_PACKAGES = {"craft-evidence", "craft-evidence-shared"}
 _ARCHIVE = "craft-archive"
 _APPLICATION_PACKAGES = _BASE_PACKAGES | {"craft-knowledge", _ARCHIVE}
 _ARCHIVE_VERSION = "0.1.0.dev2"
+_DOCUMENT_LIMIT = 1024 * 1024
 
 
 class InstallationError(Exception):
@@ -33,8 +34,11 @@ def _unique(items):
 
 def read(path):
     with path.open("rb") as stream:
-        raw = stream.read(1024 * 1024 + 1)
-    if len(raw) > 1024 * 1024:
+        return _decode_document(stream.read(_DOCUMENT_LIMIT + 1))
+
+
+def _decode_document(raw):
+    if len(raw) > _DOCUMENT_LIMIT:
         raise InstallationError("Document too large. Check the selected file.")
     return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique)
 

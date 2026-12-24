@@ -103,7 +103,11 @@ def _check_dependencies(versions, metadata):
 
 def preflight(wheelhouse, manifest):
     """Check declared wheel compatibility without installation or package imports."""
-    document = _index(read(manifest))
+    return _preflight_inventory(wheelhouse, read(manifest))
+
+
+def _preflight_inventory(wheelhouse, document):
+    document = _index(document)
     with _bundled_packaging():
         try:
             from pip._vendor.packaging.tags import sys_tags

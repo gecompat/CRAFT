@@ -204,14 +204,17 @@ class PreflightTests(WheelFixture):
         self.invoke("direct URL dependencies")
 
 
-class PreviewTests(WheelFixture):
+class _PreviewFixture(WheelFixture):
     def setUp(self):
         super().setUp()
         self.payload = self.wheel("craft-evidence", headers="Requires-Dist: craft-evidence-shared\n")
         self.wheel("craft-evidence-shared")
         self.manifest.write_text(json.dumps(self.document), encoding="ascii")
+
+    def start_preview(self, target_root=None):
         with patch.object(socket, "getfqdn", side_effect=AssertionError):
-            self.server = install_preview._PreviewServer(self.wheelhouse, self.manifest)
+            self.server = install_preview._PreviewServer(self.wheelhouse, self.manifest,
+                                                         target_root=target_root)
         self.addCleanup(self.server.server_close)
         def serve():
             with self.server:
@@ -235,6 +238,12 @@ class PreviewTests(WheelFixture):
         fields = {"Origin": self.server.origin, "Content-Type": "application/x-www-form-urlencoded"}
         return self.request("POST", body, fields | headers)
 
+
+class PreviewTests(_PreviewFixture):
+    def setUp(self):
+        super().setUp()
+        self.start_preview()
+
     def test_preview_reads_only_approved_files_and_can_recheck_port(self):
         baseline = self.snapshot()
         status, headers, page = self.request()
@@ -248,6 +257,7 @@ class PreviewTests(WheelFixture):
         self.assertIn("Run checks to test this port.", page)
         self.assertIn("Offline package bundle and port availability for access from this device only.", page)
         self.assertIn("Confirm the installation location, approved package bundle and portal port separately.", page)
+        self.assertNotIn("<dt>Installation location</dt>", page)
 
         with socket.socket() as occupied:
             network.configure_socket(occupied)
@@ -273,6 +283,7 @@ class PreviewTests(WheelFixture):
             self.assertIn("installer checks the files and port again", page)
             self.assertNotIn(str(self.area), page)
             self.assertNotIn("Local diagnosis", page)
+            self.assertNotIn("<dt>Installation location</dt>", page)
         self.assertEqual(self.snapshot(), baseline)
 
     def test_setup_overview_does_not_label_invalid_input_as_checked(self):
@@ -441,3 +452,122 @@ class PreviewTests(WheelFixture):
             self.assertEqual(browser.call_count, launches)
             if launches:
                 browser.assert_called_once_with(url)
+
+
+class PreviewLocationTests(_PreviewFixture):
+    def setUp(self):
+        super().setUp()
+        self.parent = self.area / "private-parent-marker"
+        self.parent.mkdir(mode=0o700)
+        self.target = self.parent / "private-target-marker"
+        with socket.socket() as available:
+            network.configure_socket(available)
+            available.bind(("127.0.0.1", 0))
+            self.port = available.getsockname()[1]
+        self.body = f"port={self.port}"
+
+    def check(self):
+        status, _, page = self.submit(self.body)
+        self.assertEqual(status, 200)
+        self.assertNotIn(str(self.area), page)
+        self.assertNotIn(self.parent.name, page)
+        self.assertNotIn(self.target.name, page)
+        return page
+
+    def test_selected_location_full_check_and_orderly_close(self):
+        self.start_preview(self.target)
+        baseline = self.snapshot()
+        _, _, page = self.request()
+        self.assertIn("Selected by the local launcher", page)
+        self.assertNotIn("The target was unused", page)
+        page = self.check()
+        self.assertIn("Passed. Release example, 2 wheels.", page)
+        self.assertIn("was available at the time of the check", page)
+        self.assertIn("Checked. The target was unused", page)
+        if os.name == "nt":
+            self.assertIn("Verify Windows folder permissions before installation.", page)
+            self.assertNotIn("excludes group and other access", page)
+        else:
+            self.assertIn("excludes group and other access", page)
+        with patch.object(install_preview.BoundLocation, "verify") as verify:
+            status, _, page = self.submit(self.body + "&target=synthetic-browser-path")
+            self.assertEqual(status, 400)
+            self.assertNotIn("synthetic-browser-path", page)
+            self.assertIn("<dt>Installation location</dt><dd>Not checked.", page)
+            status, headers, page = self.submit("action=stop")
+            self.assertEqual(status, 200)
+            self.assertEqual(int(headers["Content-Length"]), len(page.encode("utf-8")))
+            self.assertIn("<h1>Preview closed</h1>", page)
+            verify.assert_not_called()
+        self.worker.join(3)
+        self.assertFalse(self.worker.is_alive())
+        with socket.socket() as replacement:
+            network.configure_socket(replacement)
+            replacement.bind(self.server.server_address)
+            replacement.listen(1)
+        self.assertEqual(self.snapshot(), baseline)
+
+    def test_existing_target_blocks_and_preserves_contents(self):
+        self.target.mkdir()
+        (self.target / "staging.json").write_text("synthetic retained record", encoding="ascii")
+        baseline = self.snapshot()
+        self.start_preview(self.target)
+        page = self.check()
+        self.assertIn("Passed. Release example, 2 wheels.", page)
+        self.assertIn("Blocked. Choose an unused local location and reopen the preview.", page)
+        self.assertNotIn("synthetic retained record", page)
+        self.assertEqual(self.snapshot(), baseline)
+
+    def test_parent_replacement_invalidates_previous_location(self):
+        self.start_preview(self.target)
+        self.assertIn("Checked. The target was unused", self.check())
+        original = self.parent.with_name("old-synthetic-parent")
+        self.parent.rename(original)
+        self.parent.mkdir(mode=0o700)
+        baseline = self.snapshot()
+        page = self.check()
+        self.assertIn("The selected parent directory changed.", page)
+        self.assertNotIn("Checked. The target was unused", page)
+        self.assertEqual(self.snapshot(), baseline)
+
+    def test_target_appearing_during_checks_blocks_location(self):
+        self.start_preview(self.target)
+        check_port = install_preview._check_port
+
+        def finish_port_check(port):
+            self.target.mkdir()
+            return check_port(port)
+
+        with patch.object(install_preview, "_check_port", side_effect=finish_port_check):
+            page = self.check()
+        self.assertIn("Blocked. Choose an unused local location and reopen the preview.", page)
+        self.assertNotIn("Checked. The target was unused", page)
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_launcher_manifest_change_invalidates_previous_package_result(self):
+        self.start_preview(self.target)
+        self.assertIn("Passed. Release example, 2 wheels.", self.check())
+        self.manifest.write_bytes(self.manifest.read_bytes() + b"\n")
+        baseline = self.snapshot()
+        page = self.check()
+        self.assertIn("The approved inputs no longer match the launcher selection.", page)
+        self.assertNotIn("Passed. Release example, 2 wheels.", page)
+        self.assertEqual(self.snapshot(), baseline)
+
+    def test_deep_location_is_rejected(self):
+        target = self.parent.joinpath(*(["unused"] * 33))
+        baseline = self.snapshot()
+        self.start_preview(target)
+        self.assertIn("Choose a short, absolute path on local storage.", self.check())
+        self.assertEqual(self.snapshot(), baseline)
+
+    def test_cli_passes_target_only_from_launcher(self):
+        output = StringIO()
+        with (patch.object(install_preview._PreviewServer, "serve_forever"),
+              patch.object(install_preview, "BoundLocation", wraps=install_preview.BoundLocation) as inspect,
+              redirect_stdout(output)):
+            self.assertEqual(install_preview.main([*self.options[1:], "--no-browser",
+                                                   "--target-root", str(self.target)]), 0)
+        inspect.assert_called_once_with(self.target)
+        self.assertRegex(output.getvalue().strip(), r"^http://127\.0\.0\.1:[0-9]+/[\w-]{32}/$")
+        self.assertFalse(self.target.exists())

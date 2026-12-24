@@ -74,6 +74,15 @@ network plan again during installation. The preview does not install packages
 or check credentials, provision services, validate LAN or TLS access, or
 write configuration.
 
+A trusted local launcher can also pass `--target-root PRIVATE_ROOT` to check
+an unused installation location alongside the selected package bundle and
+port. The preview reports the location check without displaying the path.
+On Linux, use a plain path on local storage under a private directory you
+own. On Windows, the check compares the plain path and its directory
+identities. Verify the inherited folder permissions separately before
+installation. Reopen the preview after changing the location or package
+selection. These checks describe what was observed during the preview.
+
 The preview opens the default browser on a separate temporary loopback port.
 Keep the printed URL private. Use `--no-browser` to print the URL for a local
 browser or a test driver. Select **Close preview** and wait for confirmation.
