@@ -74,7 +74,8 @@ write configuration.
 
 The preview opens the default browser on a separate temporary loopback port.
 Keep the printed URL private. Use `--no-browser` to print the URL for a local
-browser or a test driver. Stop the launcher with Ctrl+C to close the preview.
+browser or a test driver. Select **Close preview** and wait for confirmation.
+You can then close the tab. Ctrl+C in the launcher also ends the preview.
 On WSL, use a browser that can reach the same local listener.
 
 On a blocked check, expand **Local diagnosis** in that preview result. Its

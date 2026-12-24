@@ -213,9 +213,13 @@ class PreviewTests(WheelFixture):
         with patch.object(socket, "getfqdn", side_effect=AssertionError):
             self.server = install_preview._PreviewServer(self.wheelhouse, self.manifest)
         self.addCleanup(self.server.server_close)
-        worker = Thread(target=self.server.serve_forever, kwargs={"poll_interval": .01})
-        worker.start()
-        self.addCleanup(worker.join, 3)
+        def serve():
+            with self.server:
+                self.server.serve_forever(poll_interval=.01)
+
+        self.worker = Thread(target=serve)
+        self.worker.start()
+        self.addCleanup(self.worker.join, 3)
         self.addCleanup(self.server.shutdown)
 
     def request(self, method="GET", body=None, headers=None, route=None):
@@ -331,6 +335,37 @@ class PreviewTests(WheelFixture):
             self.assertEqual(self.submit(body + "&manifest=other")[0], 400)
             packages.assert_not_called()
             binding.assert_not_called()
+
+    def test_stop_requires_a_bound_post_and_releases_the_preview_port(self):
+        baseline = self.snapshot()
+        body = "action=stop"
+        origin = {"Origin": self.server.origin, "Content-Type": "application/x-www-form-urlencoded"}
+        self.assertIn("Close preview", self.request()[2])
+        self.assertEqual(self.request(route=self.server.route + "?" + body)[0], 404)
+        self.assertEqual(self.request("POST", body, origin, route="/")[0], 404)
+        self.assertEqual(self.request("POST", body)[0], 403)
+        self.assertEqual(self.submit(body, Host="other.invalid")[0], 403)
+        self.assertEqual(self.submit(body, Origin="http://other.invalid")[0], 403)
+        self.assertEqual(self.submit(body + "&port=8181")[0], 400)
+        self.assertEqual(self.request()[0], 200)
+
+        with (patch.object(install_preview, "preflight") as packages,
+              patch.object(network, "preflight") as binding):
+            status, headers, page = self.submit(body)
+            self.assertEqual(status, 200)
+            self.assertEqual(int(headers["Content-Length"]), len(page.encode("utf-8")))
+            self.assertIn("<h1>Preview closed</h1>", page)
+            self.assertNotIn(self.server.route, page)
+            packages.assert_not_called()
+            binding.assert_not_called()
+
+        self.worker.join(3)
+        self.assertFalse(self.worker.is_alive())
+        with socket.socket() as replacement:
+            network.configure_socket(replacement)
+            replacement.bind(self.server.server_address)
+            replacement.listen(1)
+        self.assertEqual(self.snapshot(), baseline)
 
     def test_launch_opens_browser_by_default_and_supports_test_mode(self):
         for flags, launches in (([], 1), (["--no-browser"], 0)):

@@ -24,6 +24,13 @@ _LOOPBACK = "127.0.0.1"
 _DEFAULT_PORT = 8181
 _POLICY = ("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
            "base-uri 'none'; frame-ancestors 'none'")
+_STOPPED = """<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CRAFT preview closed</title>
+<main><h1>Preview closed</h1>
+<p>You can close this tab. To start another preview, use the local launcher.</p>
+</main></html>"""
 
 
 class _Issue(NamedTuple):
@@ -171,7 +178,10 @@ The preview creates no installation and does not reserve the portal port.</p>
 <label for="port">Portal port</label>
 <input id="port" name="port" type="number" min="1" max="65535" step="1" value="{port}" required>
 <button type="submit">Run checks</button>
-</form>{results}</main></html>"""
+</form>{results}
+<form method="post">
+<button type="submit" name="action" value="stop">Close preview</button>
+</form></main></html>"""
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -230,6 +240,12 @@ class _Handler(BaseHTTPRequestHandler):
             return
         length = int(lengths[0])
         body = self.rfile.read(length)
+        if body == b"action=stop" and len(body) == length:
+            self._reply(200, _STOPPED)
+            # shutdown must run outside the single serving thread. The response
+            # is written first, then the serving loop exits and closes its socket.
+            Thread(target=self.server.shutdown, daemon=True).start()
+            return
         field = re.fullmatch(rb"port=([0-9]{1,5})", body) if len(body) == length else None
         if field is None or not 1 <= int(field[1]) <= 65535:
             self._reply(400, _page(_DEFAULT_PORT, (
