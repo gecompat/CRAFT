@@ -344,7 +344,7 @@ class _PreviewServer(HTTPServer):
                 self.location = _location_problem(error)
             try:
                 self.bound_packages = BoundPackages(self.wheelhouse, self.manifest)
-            except (InstallationError, OSError, ValueError):
+            except (InstallationError, OSError, RecursionError, ValueError):
                 self.bound_packages = _PACKAGE_INPUT
         self.route = f"/{token_urlsafe(24)}/"
         super().__init__((_LOOPBACK, 0), _Handler)

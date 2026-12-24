@@ -554,6 +554,20 @@ class PreviewLocationTests(_PreviewFixture):
         self.assertNotIn("Passed. Release example, 2 wheels.", page)
         self.assertEqual(self.snapshot(), baseline)
 
+    def test_over_nested_manifest_blocks_packages_without_preventing_preview_start(self):
+        depth = sys.getrecursionlimit() + 100
+        self.manifest.write_bytes(b"[" * depth + b'"private-synthetic-manifest-marker"' + b"]" * depth)
+        baseline = self.snapshot()
+        self.start_preview(self.target)
+        self.assertEqual(self.request()[0], 200)
+
+        page = self.check()
+        self.assertIn("Blocked. Check that the approved manifest and wheels are present and readable", page)
+        self.assertIn("Checked. The target was unused", page)
+        self.assertNotIn("private-synthetic-manifest-marker", page)
+        self.assertNotIn("RecursionError", page)
+        self.assertEqual(self.snapshot(), baseline)
+
     def test_deep_location_is_rejected(self):
         target = self.parent.joinpath(*(["unused"] * 33))
         baseline = self.snapshot()
