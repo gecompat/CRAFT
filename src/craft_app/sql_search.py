@@ -163,7 +163,9 @@ def project(cursor, generation, state):
                 continue
             for page in item.get("pages", ()):
                 blocks = " ".join(_normalized(x) for x in page["blocks"])
-                key = "\x03".join(phrase(x) for x in blocks.split("  "))
+                # Imported evidence can contain reserved markers. Keep them as
+                # hard phrase boundaries in the key and preserve the source text.
+                key = "\x03".join(phrase(x) for x in re.split(r"  |[\x00-\x03]", blocks))
                 row = dict(document=_bounded(label, 400), filename=item["file"],
                            revision=_bounded(item["revision"], 128), page=page["page"],
                            anchor=_bounded(page["anchor"], 256), profile=_bounded(item["profile"], 128),

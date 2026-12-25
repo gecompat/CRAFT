@@ -2,23 +2,30 @@
 
 from contextlib import closing
 from hashlib import sha256
+import json
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from craft_app.service import Rights
-from craft_app.sql_search import needle, phrase
+from craft_app.sql_search import PROJECT, needle, phrase, project
 from craft_app.store import Store
 from craft_shared.documents import contains_phrase
+
+
+_CONTROL_BLOCKS = ("first\x00second\x01third\x02fourth\x03fifth", "sixth")
+_CONTROL_MATCHES = (("first", True), ("second", True), ("third", True), ("fourth", True),
+                    ("fifth sixth", True), ("first second", False), ("second third", False),
+                    ("third fourth", False), ("fourth fifth", False))
 
 
 def _embedding(perfect=True):
     return {"profile": "sample-space", "vector": [1., 0.] * 192 if perfect else [0., 1.] * 192}
 
 
-def _document(prefix, count, perfect):
+def _document(prefix, count, perfect, *, extra_blocks=()):
     pages = []
     for number in range(1, count + 1):
-        blocks = ["Straße alpha", "beta", "", "gamma unit-17"]
+        blocks = ["Straße alpha", "beta", "", "gamma unit-17", *extra_blocks]
         evidence = "\n".join(blocks)
         pages.append(dict(page=number, anchor=f"{prefix}-{number:03}", evidence=evidence,
                           text=evidence, blocks=blocks, embedding=_embedding(perfect)))
@@ -33,7 +40,8 @@ def _contract(case, catalog, authority, *, sql):
     reader.group("one", ["Visible", "visible"])
     reader.group("two", ["Visible"])
     reader.policy("reader", groups=["one", "two"], denied=["visible"])
-    items = {"Visible": _document("z", 1, False), "visible": _document("a", 105, True)}
+    items = {"Visible": _document("z", 1, False, extra_blocks=("", *_CONTROL_BLOCKS)),
+             "visible": _document("a", 105, True)}
     items["visible"]["file"] = "other.pdf"
     case.assertEqual(catalog.candidate("Visible"), (0, None))
     generation = catalog.commit(0, {"items": items})
@@ -74,10 +82,13 @@ def _contract(case, catalog, authority, *, sql):
     with case.assertRaises(PermissionError):
         read.exact()
 
-    for term, hit in (("unit-17", True), ("Unit-1", False), ("STRASSE", True),
-                      ("alpha beta", True), ("beta gamma", False)):
+    page = items["Visible"]["pages"][0]
+    for term, hit in (("unit-17", True), ("Unit-1", False), ("STRASSE", True), ("alpha beta", True),
+                      ("beta gamma", False), *_CONTROL_MATCHES):
         with catalog.request(authority, token, action="search", query=term) as read:
             case.assertEqual(read.exact(), ["z-001"] if hit else [], term)
+            if hit:
+                case.assertEqual(read.details(["z-001"])[0]["text"], page["evidence"])
 
     with catalog.request(authority, token, **query) as first:
         case.assertEqual(first.exact(), ["z-001"])
@@ -123,6 +134,28 @@ class RequestTests(TestCase):
         encoded = phrase("unit-17 example alpha") + "\x03" + phrase("end")
         for term in ("unit", "-17", "17", "XAMPLE", "example alpha", "alpha end", "end"):
             self.assertEqual(needle(term) in encoded, contains_phrase(blocks, term))
+
+    def test_projection_preserves_evidence_with_reserved_controls(self):
+        item = _document("marker", 1, False, extra_blocks=("", *_CONTROL_BLOCKS))
+        page = item["pages"][0]
+        evidence = page["evidence"]
+        cursor = Mock()
+        project(cursor, 1, {"items": {"marker": item}})
+        cursor.execute.assert_called_once()
+        statement, (payload, generation) = cursor.execute.call_args.args
+        self.assertEqual((statement, generation), (PROJECT, 1))
+        [row] = json.loads(payload)
+        self.assertEqual(row["evidence"], evidence)
+        self.assertEqual(row["passage"], evidence)
+        self.assertEqual(page["evidence"], evidence)
+        self.assertEqual(page["blocks"][-2:], list(_CONTROL_BLOCKS))
+        for term, hit in _CONTROL_MATCHES:
+            with self.subTest(term=term):
+                self.assertEqual(needle(term) in row["phrase"], hit)
+                self.assertEqual(contains_phrase(page["blocks"], term), hit)
+        for control in "\x00\x01\x02\x03":
+            with self.assertRaises(ValueError):
+                needle(f"first{control}second")
 
     def test_isolation_after_abort_and_nested_read(self):
         catalog, authority = Store(), Store()
