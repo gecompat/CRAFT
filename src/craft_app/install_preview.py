@@ -333,19 +333,21 @@ class _Handler(BaseHTTPRequestHandler):
 class _PreviewServer(HTTPServer):
     allow_reuse_address = False
 
-    def __init__(self, wheelhouse, manifest, *, target_root=None):
+    def __init__(self, wheelhouse, manifest, *, target_root=None, bound_packages=None):
         self.wheelhouse = wheelhouse.absolute()
         self.manifest = manifest.absolute()
-        self.location = self.bound_packages = None
+        self.location = None
+        self.bound_packages = bound_packages
         if target_root is not None:
             try:
                 self.location = BoundLocation(target_root)
             except (InstallationError, OSError, ValueError) as error:
                 self.location = _location_problem(error)
-            try:
-                self.bound_packages = BoundPackages(self.wheelhouse, self.manifest)
-            except (InstallationError, OSError, RecursionError, ValueError):
-                self.bound_packages = _PACKAGE_INPUT
+            if self.bound_packages is None:
+                try:
+                    self.bound_packages = BoundPackages(self.wheelhouse, self.manifest)
+                except (InstallationError, OSError, RecursionError, ValueError):
+                    self.bound_packages = _PACKAGE_INPUT
         self.route = f"/{token_urlsafe(24)}/"
         super().__init__((_LOOPBACK, 0), _Handler)
         self.host = f"{_LOOPBACK}:{self.server_port}"

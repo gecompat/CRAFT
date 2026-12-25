@@ -96,6 +96,40 @@ Diagnosis is part of the current protected response only and is not logged
 or retained by the launcher. If diagnosis is unavailable, the result and
 next step remain visible. Repeating the checks creates a fresh preview.
 
+### Prepare a desktop starter for the preview
+
+From the approved CRAFT and Shared environment, a local package preparer can
+create a starter in a new directory under a private, local parent:
+
+```text
+python -B -m craft_app.preview_starter prepare --wheelhouse WHEELS --manifest approved.json --output PREVIEW_PACKAGE
+```
+
+Open **CRAFT Preview.lnk** on Windows or **CRAFT Preview.desktop** with the
+desktop's normal launcher on Linux. Keep `preview-launch.py` in the same
+package directory. Windows uses the matching `pythonw.exe`, Tk and the
+system folder picker. Linux uses GIO-compatible desktop launching and the
+existing GTK 3 library. Both require a working graphical session and a local
+graphical browser. On WSL, the GTK session and browser must be able to reach
+the same loopback listener. The starter needs no online package source.
+
+Choose an existing parent folder, then enter one new folder name.
+Cancel either dialog to return without opening the preview. The chosen name
+is used only for the existing read-only location check. Select **Run checks**
+to see the package, port and location results, and **Close preview** to end
+the listener.
+
+The generated files are tied to the absolute paths of the prepared Python,
+approved CRAFT and Shared modules, manifest, wheelhouse and launcher script.
+Keep those paths under trusted local control. The starter checks its Python
+executable and the approved manifest and wheels before opening the preview.
+The approved package manifest supplies the wheel checksums. The launcher
+uses the recorded module locations with an isolated Python import path.
+An approved checkout used as a source must stay protected by the operator.
+If the bundle, module locations or interpreter change, prepare a new starter
+in a fresh package directory. The supplied location is checked separately
+each time the starter is opened.
+
 ## Qualify wheels before installation or update
 
 Use the same Python interpreter and target platform that will run the
