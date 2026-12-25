@@ -9,19 +9,27 @@ from uuid import uuid4
 from cryptography.exceptions import InvalidKey
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from .authority import identifier, require_active_actor, resolve_session
+from .authority import identifier, require_active_actor, resolve_session, window
 from .os_identity import native_os_identity, native_recovery_host
 from .service import _authority, digest
 
 
 _LOGIN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
 _PASSWORD_WORK = Lock()
+_USER_CREATION_DENIED = "User creation was not authorized. Check the session and creation permission."
 
 
 def _login(value):
     if type(value) is not str or not _LOGIN.fullmatch(value):
         raise ValueError("Invalid local login name")
     return value.lower()
+
+
+def _creation_scope(value):
+    scope = identifier(value)
+    if len(scope) > 128 or not scope.isprintable() or scope == "*":
+        raise ValueError("An exact user creation scope is required")
+    return scope
 
 
 def _password(value):
@@ -96,6 +104,81 @@ class LocalAccounts:
                 continue
             return result
         raise RuntimeError("Could not confirm local account operation")
+
+    def set_user_creation(self, actor, scope, *, enabled, valid_from=None, valid_until=None):
+        """Set one users:create grant through a trusted authority writer.
+
+        Like Rights.change, this is a privileged, in-process configuration API.
+        The caller must already be authorized to change the authority store.
+        An application session or an administrator-mode confirmation does not
+        authorize calling it. It is not exposed through any client.
+        """
+        actor = identifier(actor)
+        scope = _creation_scope(scope)
+        bounds = window(valid_from, valid_until)
+        if type(enabled) is not bool or (not enabled and bounds != [None, None]):
+            raise ValueError("Use an explicit user creation grant or withdrawal")
+
+        def update(_version, state):
+            _authority(state)
+            account = state.get("local_accounts", {}).get(actor)
+            if account is None or actor not in state["grants"]:
+                raise PermissionError("A confirmed local account is required")
+            grants = state.get("user_creation_grants", {})
+            scopes = grants.get(actor, {})
+            if enabled:
+                require_active_actor(state, actor)
+                if account.get("admin_only"):
+                    raise PermissionError("A regular local account is required")
+                if scopes.get(scope) == bounds:
+                    return
+                scopes[scope] = bounds
+                grants[actor] = scopes
+                state["user_creation_grants"] = grants
+            elif scope in scopes:
+                del scopes[scope]
+                if not scopes:
+                    del grants[actor]
+                if not grants:
+                    del state["user_creation_grants"]
+            else:
+                return
+            state["revision"] += 1
+
+        self._commit(update)
+
+    def _commit_user_creation(self, token, scope, prepare):
+        """Guard a trusted user creation mutation on the same authority row.
+
+        The caller supplies an exact server-resolved scope after separately
+        verifying the required fresh authentication. The preparation callback
+        may only change the pending row and must tolerate retries. This guard
+        does not verify MFA or issue activation credentials.
+        """
+        def authorize(state):
+            try:
+                now = self._rights.store.now()
+                actor, _, issuer, _ = resolve_session(state, token, now)
+                account = state["local_accounts"][actor]
+                bounds = state["user_creation_grants"][actor][_creation_scope(scope)]
+                if account.get("admin_only"):
+                    raise PermissionError()
+                for interval in (bounds, state.get("validity", {}).get(actor, [None, None])):
+                    start, end = window(*interval)
+                    if (start is not None and now < start) or (end is not None and now >= end):
+                        raise PermissionError()
+                return issuer, actor
+            except (PermissionError, AttributeError, KeyError, TypeError, ValueError):
+                raise PermissionError(_USER_CREATION_DENIED) from None
+
+        def guarded(version, state):
+            issuer, actor = authorize(state)
+            result = prepare(version, state, issuer, actor)
+            if authorize(state) != (issuer, actor):
+                raise PermissionError(_USER_CREATION_DENIED)
+            return result
+
+        return self._commit(guarded)
 
     def provision(self, login, display_name, password, *, first=False, separate_admin=False,
                   enable_recovery=False, admin=None):
