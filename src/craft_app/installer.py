@@ -19,7 +19,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from ._installer_packages import InstallationError, inspect_config, interpreter, provision, read
+from ._installer_packages import InstallationError, _child_flags, inspect_config, interpreter, provision, read
 from ._installer_uninstall import (COMPONENTS, DATA, JOURNAL, MANAGED_DATA, digest as _digest,
                                    install_component, new_marker, run as _uninstall, seal_slot)
 
@@ -315,7 +315,7 @@ def _start(root, record, probe):
     if probe:
         command.append("--probe")
     worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL)
+                              stderr=subprocess.DEVNULL, creationflags=_child_flags())
     ready = queue.Queue()
 
     def listen():
@@ -438,7 +438,7 @@ class Supervisor:
         self.worker = _start(self.root, record, state["probe"])
         self.loaded = state
 
-    def switch(self, state, candidate):
+    def switch(self, state, candidate, *, before_commit=None):
         _unchanged(self.root, state)
         was_live = self.worker is not None
         if was_live:
@@ -450,6 +450,8 @@ class Supervisor:
         self.close()
         try:
             self.worker = _start(self.root, candidate["current"], candidate["probe"])
+            if before_commit is not None:
+                before_commit(candidate)
             _commit(self.root, state, candidate)
             self.loaded = candidate
         except Exception as exc:
@@ -584,7 +586,7 @@ def _summary(root, state, running):
     }
 
 
-def _control(root, args, supervisor, *, plan=None):
+def _control(root, args, supervisor, *, plan=None, before_commit=None):
     running = _running(root)
     pending = root / "request.json"
     if plan is not None and (not running or args.action != "update"):
@@ -622,7 +624,7 @@ def _control(root, args, supervisor, *, plan=None):
             elif running:
                 _send(root, args.action, state, candidate)
             else:
-                supervisor.switch(state, candidate)
+                supervisor.switch(state, candidate, before_commit=before_commit)
                 supervisor.close()
             state = _state(root)
             if state != candidate:

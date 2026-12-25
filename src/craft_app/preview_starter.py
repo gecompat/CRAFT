@@ -1,13 +1,15 @@
-"""Prepare and run an offline desktop launcher for the read-only preview."""
+"""Prepare and run offline desktop launchers for preview and local setup."""
 
 import argparse
 from hashlib import sha256
 from inspect import getsource
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from threading import Event, Thread
+from uuid import uuid4
 import webbrowser
 
 import craft_shared
@@ -16,12 +18,13 @@ from ._installer_packages import InstallationError
 from ._installer_preflight import _preflight_inventory
 from ._installer_uninstall import _file, _identity
 from ._preview_desktop import desktop_dialogs, show_preview_error
-from ._preview_inputs import BoundLocation, BoundPackages, _local_path
-from .install_preview import _PreviewServer
+from ._preview_inputs import BoundLocation, BoundPackages, InputChanged, _local_path
+from .install_preview import _DEFAULT_PORT, _Issue, _PreviewServer, _check_port
 
 
 _REBUILD = ("The approved preview files or Python could not be verified. "
             "Prepare a new starter with the approved local package bundle.")
+_SETUP_REBUILD = "Prepare a new setup starter with the approved local files and Python."
 _DESKTOP = ("The preview could not open a desktop dialog. Use a graphical session "
             "with the required dialog libraries and reopen the starter.")
 _BROWSER = ("The local browser could not be opened. Check the graphical browser "
@@ -43,9 +46,9 @@ def _approved_packages(wheelhouse, manifest, expected=None):
     actual = sha256(packages.manifest_bytes).hexdigest()
     if expected is not None and actual != expected:
         raise InstallationError(_REBUILD)
-    _preflight_inventory(wheelhouse, packages.inventory)
+    review = _preflight_inventory(wheelhouse, packages.inventory)
     packages.verify()
-    return packages, actual
+    return packages, actual, review
 
 
 def _desktop_arg(value):
@@ -56,7 +59,7 @@ def _desktop_arg(value):
     return '"' + quoted.replace("\\", "\\\\").replace("%", "%%") + '"'
 
 
-def _make_shortcut(artifact, executable, script):
+def _make_shortcut(artifact, executable, script, label):
     if os.name == "nt":
         command = (
             "$ErrorActionPreference='Stop'; "
@@ -80,12 +83,12 @@ def _make_shortcut(artifact, executable, script):
     else:
         exec_line = " ".join(_desktop_arg(value) for value in (str(executable), "-I", "-B", str(script)))
         with artifact.open("x", encoding="utf-8", newline="\n") as output:
-            output.write("[Desktop Entry]\nType=Application\nName=CRAFT Preview\n"
+            output.write(f"[Desktop Entry]\nType=Application\nName={label}\n"
                          f"Terminal=false\nExec={exec_line}\n")
         artifact.chmod(0o700)
 
 
-def prepare(wheelhouse, manifest, output):
+def prepare(wheelhouse, manifest, output, *, install=False):
     """Create only the two starter files under a new private package directory."""
     if os.name != "nt" and not sys.platform.startswith("linux"):
         raise InstallationError("Prepare the graphical starter on Windows or Linux.")
@@ -95,11 +98,12 @@ def prepare(wheelhouse, manifest, output):
         executable = executable.with_name("pythonw.exe")
     _local_path(executable)
     interpreter_digest = _interpreter_digest(executable)
-    _, manifest_digest = _approved_packages(wheelhouse, manifest)
+    _, manifest_digest, _ = _approved_packages(wheelhouse, manifest)
     BoundLocation(output)
-    script = output / "preview-launch.py"
+    label = "CRAFT Local Setup" if install else "CRAFT Preview"
+    script = output / ("local-setup-launch.py" if install else "preview-launch.py")
     suffix = "lnk" if os.name == "nt" else "desktop"
-    artifact = output / f"CRAFT Preview.{suffix}"
+    artifact = output / f"{label}.{suffix}"
     expected_modules = (
         ("craft_app", str(Path(__file__).resolve().with_name("__init__.py"))),
         ("craft_shared", str(Path(craft_shared.__file__).resolve())),
@@ -131,14 +135,14 @@ def prepare(wheelhouse, manifest, output):
               "            raise ImportError\n"
               "    from craft_app.preview_starter import run_bound\n"
               "except (ImportError, OSError, RuntimeError, ValueError):\n"
-              f"    show_preview_error({_REBUILD!r})\n"
+              f"    show_preview_error({(_SETUP_REBUILD if install else _REBUILD)!r})\n"
               "    raise SystemExit(1) from None\n"
-              f"raise SystemExit(run_bound(*{arguments!r}))\n")
+              f"raise SystemExit(run_bound(*{arguments!r}, install={install!r}))\n")
     output.mkdir(mode=0o700)
     try:
         with script.open("x", encoding="utf-8", newline="\n") as file:
             file.write(source)
-        _make_shortcut(artifact, executable, script)
+        _make_shortcut(artifact, executable, script, label)
     except Exception:
         for path in (artifact, script):
             path.unlink(missing_ok=True)
@@ -184,12 +188,96 @@ def _show_failure(dialogs, text):
     return 1
 
 
-def run_bound(executable, interpreter_digest, wheelhouse, manifest, manifest_digest):
+def _check_interpreter(executable, digest):
+    if Path(sys.executable).absolute() != executable or _interpreter_digest(executable) != digest:
+        raise InstallationError(_REBUILD)
+
+
+def _install_failure(dialogs, operation, cause, action):
+    message = f"Local setup stopped. {action}\n\nDiagnosis: {operation}. {cause}"
+    try:
+        reference = uuid4().hex
+    except Exception:
+        return _show_failure(dialogs, message)
+    return _show_failure(dialogs, f"{message}\nReference: {reference}")
+
+
+def _run_install(dialogs, target, packages, review, executable, digest):
+    from ._local_install import LocalInstallFailed, check_user_location, install
+
+    try:
+        location = BoundLocation(target)
+        check_user_location(location)
+    except (InstallationError, OSError, ValueError):
+        area = " under your private Local AppData area" if os.name == "nt" else " under a private folder you own"
+        return _install_failure(dialogs, "Check installation location", "The target is not an eligible unused folder.",
+                                f"Choose an unused local folder{area} and reopen setup.")
+    try:
+        choice = dialogs.choose_port(_DEFAULT_PORT)
+    except Exception:
+        return _install_failure(dialogs, "Open port dialog", "Cause undetermined.", _DESKTOP)
+    if choice is None:
+        return 0
+    if not re.fullmatch(r"[0-9]{1,5}", choice) or not 1 <= int(choice) <= 65535:
+        return _install_failure(dialogs, "Check portal port", "The port is outside the allowed format or range.",
+                                "Reopen setup and enter a port from 1 to 65535.")
+    port = int(choice)
+    port_check = _check_port(port)
+    if isinstance(port_check, _Issue):
+        return _install_failure(dialogs, "Check portal port", port_check.cause, port_check.message)
+    versions = ", ".join(f"{name} {version}" for name, version in sorted(review["versions"].items()))
+    confirmation = (f"Install release {review['release']} ({review['wheel_count']} offline wheels)?\n"
+                    f"{versions}\n\nNew folder: {location.path}\nLocal portal port: {port}\n\n"
+                    "Setup will start a temporary test portal and leave the verified installation stopped. "
+                    "It uses no operator data and adds no system service. Wait for the result after confirming.")
+    if os.name == "nt":
+        confirmation += " Continue only if you have verified that the folder will inherit private permissions."
+    try:
+        if not dialogs.confirm_install(confirmation):
+            return 0
+    except Exception:
+        return _install_failure(dialogs, "Open confirmation dialog", "Cause undetermined.", _DESKTOP)
+    def verify_inputs():
+        try:
+            _check_interpreter(executable, digest)
+            packages.verify()
+            if _preflight_inventory(packages.wheelhouse, packages.inventory) != review:
+                raise InstallationError(_REBUILD)
+            packages.verify()
+        except (InstallationError, OSError, RecursionError, ValueError):
+            raise InputChanged("The approved package or Python could not be verified.") from None
+
+    port_check = _check_port(port)
+    if isinstance(port_check, _Issue):
+        return _install_failure(dialogs, "Recheck portal port", port_check.cause, port_check.message)
+    try:
+        result = install(location, packages, port, verify_inputs)
+    except InputChanged:
+        return _install_failure(dialogs, "Recheck approved inputs", "A confirmed input could not be verified.",
+                                "Check the location or prepare a fresh starter with the approved local files.")
+    except LocalInstallFailed as exc:
+        action = ("The new installation attempt was removed. Check Python and the approved files, then reopen setup."
+                  if exc.clean else "Keep the selected folder and have its installer state inspected before retrying.")
+        cause = "A confirmed input could not be verified." if exc.changed else "Cause undetermined."
+        return _install_failure(dialogs, "Install or verify the local portal", cause, action)
+    except (InstallationError, OSError, ValueError):
+        return _install_failure(dialogs, "Claim the installation location", "The confirmed inputs could not be used.",
+                                "Check the approved files and choose an unused local folder before retrying.")
+    try:
+        dialogs.installed(f"Release {result['release']} installed and verified on local port {port}.\n"
+                          f"{versions}\n\nThe test portal has stopped. The installation is ready for a later local start.")
+    except Exception:
+        return _show_failure(dialogs, "The installation completed and the local portal stopped. "
+                             "Open the installer status for the selected folder to verify the result.")
+    return 0
+
+
+def run_bound(executable, interpreter_digest, wheelhouse, manifest, manifest_digest, *, install=False):
     """Use only the inputs captured by a trusted local package preparer."""
     dialogs = None
     try:
         dialogs = desktop_dialogs()
-        parent = dialogs.choose_parent()
+        parent = dialogs.choose_install_parent() if install and os.name == "nt" else dialogs.choose_parent()
         if parent is None:
             return 0
         name = dialogs.choose_name()
@@ -206,11 +294,15 @@ def run_bound(executable, interpreter_digest, wheelhouse, manifest, manifest_dig
         return _show_failure(dialogs, "Choose an unused location on a supported local drive and reopen the starter.")
     try:
         expected = Path(executable)
-        if Path(sys.executable).absolute() != expected or _interpreter_digest(expected) != interpreter_digest:
-            raise InstallationError(_REBUILD)
-        packages, _ = _approved_packages(Path(wheelhouse), Path(manifest), manifest_digest)
+        _check_interpreter(expected, interpreter_digest)
+        packages, _, review = _approved_packages(Path(wheelhouse), Path(manifest), manifest_digest)
     except (InstallationError, OSError, RecursionError, ValueError):
+        if install:
+            return _install_failure(dialogs, "Check prepared inputs", "The approved package or Python could not be verified.",
+                                    _SETUP_REBUILD)
         return _show_failure(dialogs, _REBUILD)
+    if install:
+        return _run_install(dialogs, target, packages, review, expected, interpreter_digest)
     try:
         browser = webbrowser.get()
     except webbrowser.Error:
@@ -226,14 +318,15 @@ def run_bound(executable, interpreter_digest, wheelhouse, manifest, manifest_dig
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
-    builder = commands.add_parser("prepare", allow_abbrev=False)
-    for argument in ("wheelhouse", "manifest", "output"):
-        builder.add_argument("--" + argument, required=True, type=Path)
+    for action in ("prepare", "prepare-install"):
+        builder = commands.add_parser(action, allow_abbrev=False)
+        for argument in ("wheelhouse", "manifest", "output"):
+            builder.add_argument("--" + argument, required=True, type=Path)
     args = parser.parse_args(argv)
     try:
-        prepare(args.wheelhouse, args.manifest, args.output)
+        prepare(args.wheelhouse, args.manifest, args.output, install=args.action == "prepare-install")
     except (InstallationError, OSError, RecursionError, ValueError, subprocess.SubprocessError):
-        print(_REBUILD, file=sys.stderr)
+        print(_SETUP_REBUILD if args.action == "prepare-install" else _REBUILD, file=sys.stderr)
         return 1
     return 0
 

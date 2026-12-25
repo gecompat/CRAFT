@@ -139,6 +139,39 @@ the desktop handles the failed launch before the starter can display a
 message. Restore the approved environment and prepare a new starter.
 The supplied location is checked separately each time the starter is opened.
 
+### Install a local verification copy from the desktop
+
+An operator preparing a package can use the same approved Python, manifest
+and wheelhouse to create a separate local setup starter:
+
+```text
+python -B -m craft_app.preview_starter prepare-install --wheelhouse WHEELS --manifest approved.json --output SETUP_PACKAGE
+```
+
+Open **CRAFT Local Setup.lnk** on Windows or **CRAFT Local Setup.desktop**
+on Linux. Keep `local-setup-launch.py` and the package inputs at their
+prepared locations. On Windows choose an unused folder inside your Local
+AppData area and verify its inherited permissions. On Linux choose a new
+folder under a private local directory you own, from your regular account.
+Keep the selected directory and prepared inputs under your control during
+setup. The starter verifies path identities and package contents. It does
+not set Windows access rules or grant exclusive access to shared storage.
+
+Choose a local portal port. Review the release, package versions, target
+and port in the confirmation dialog. Cancel to leave the target untouched.
+Confirm to install the approved wheels offline, start the real portal in
+probe mode and check its health over loopback. Wait for the result dialog.
+On success the installed generation is verified and stopped. No system
+service or automatic startup is configured. This is the same synthetic
+installation as `install --probe` below. It uses no operator data.
+
+Setup refuses an existing target. If a failed attempt can be fully verified
+and removed, you can reopen setup and try again. If setup is interrupted
+or reports that the folder needs review, keep its contents and use the
+[installer inventory and removal procedure](UNINSTALL.md#remove-the-installation)
+before retrying. To check or start a successful installation again, use the
+[status and serve commands below](#check-the-packages-without-operator-data).
+
 ## Qualify wheels before installation or update
 
 Use the same Python interpreter and target platform that will run the

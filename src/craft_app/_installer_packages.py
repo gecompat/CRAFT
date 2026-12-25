@@ -47,6 +47,12 @@ def interpreter(slot):
     return slot / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
+def _child_flags():
+    if os.name == "nt" and Path(sys.executable).name.lower() == "pythonw.exe":
+        return subprocess.CREATE_NO_WINDOW
+    return 0
+
+
 def _run(python, *args, data=None, timeout=300):
     env = {k: v for k, v in os.environ.items()
            if k.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "TMP", "TEMP", "TMPDIR",
@@ -54,7 +60,7 @@ def _run(python, *args, data=None, timeout=300):
     env["PIP_CONFIG_FILE"] = os.devnull
     result = subprocess.run([python, "-I", "-B", *args], env=env, timeout=timeout,
                             input=json.dumps(data).encode("ascii") if data else b"",
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=_child_flags())
     if result.returncode:
         raise InstallationError("Candidate failed. Check Python, wheel versions, dependencies "
                                 "and platform compatibility.")

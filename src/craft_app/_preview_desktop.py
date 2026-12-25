@@ -62,8 +62,52 @@ def show_preview_error(text):
         print(text, file=sys.stderr)
 
 
+def windows_local_appdata():
+    folder = ctypes.create_unicode_buffer(260)
+    # CSIDL_LOCAL_APPDATA, with no request to create the known folder.
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x001c, None, 0, folder) != 0:
+        raise DesktopUnavailable()
+    path = Path(folder.value)
+    if not path.is_absolute():
+        raise DesktopUnavailable()
+    return path
+
+
 class WindowsDialogs:
     error = staticmethod(show_preview_error)
+
+    def choose_install_parent(self):
+        from tkinter import filedialog
+
+        selected = self._ask(filedialog.askdirectory, "Choose a private parent folder",
+                             mustexist=True, initialdir=windows_local_appdata())
+        return Path(selected) if selected else None
+
+    def confirm_install(self, text):
+        from tkinter import messagebox
+
+        return self._ask(messagebox.askokcancel, "CRAFT local setup", message=text, default="cancel")
+
+    def installed(self, text):
+        from tkinter import messagebox
+
+        self._ask(messagebox.showinfo, "CRAFT local setup", message=text)
+
+    def choose_port(self, default):
+        from tkinter import simpledialog
+
+        return self._ask(simpledialog.askstring, "CRAFT local setup", prompt="Local portal port:",
+                         initialvalue=str(default))
+
+    def _ask(self, show, title, **options):
+        import tkinter
+
+        window = tkinter.Tk()
+        window.withdraw()
+        try:
+            return show(title=title, parent=window, **options)
+        finally:
+            window.destroy()
 
     def choose_parent(self):
         from ctypes import wintypes as w
@@ -162,21 +206,53 @@ class LinuxDialogs:
             self._destroy(dialog)
 
     def choose_name(self):
+        return self._entry(b"CRAFT preview", b"New folder name", b"Use name")
+
+    def choose_port(self, default):
+        return self._entry(b"CRAFT local setup", b"Local portal port", b"Check port", str(default).encode())
+
+    def _entry(self, title, prompt, accept, initial=None):
         pointer, integer, string = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
         dialog = self._call("gtk_dialog_new", [], pointer)
         try:
-            self._call("gtk_window_set_title", [pointer, string], None, dialog, b"CRAFT preview")
+            self._call("gtk_window_set_title", [pointer, string], None, dialog, title)
             add_button = _function(self._gtk, "gtk_dialog_add_button", [pointer, string, integer], pointer)
             add_button(dialog, b"Cancel", -6)
-            add_button(dialog, b"Use name", -3)
+            add_button(dialog, accept, -3)
             content = self._call("gtk_dialog_get_content_area", [pointer], pointer, dialog)
             entry = self._call("gtk_entry_new", [], pointer)
-            self._call("gtk_entry_set_placeholder_text", [pointer, string], None, entry, b"New folder name")
+            self._call("gtk_entry_set_placeholder_text", [pointer, string], None, entry, prompt)
+            if initial is not None:
+                self._call("gtk_entry_set_text", [pointer, string], None, entry, initial)
             self._call("gtk_box_pack_start", [pointer, pointer, integer, integer, ctypes.c_uint],
                        None, content, entry, 1, 1, 12)
             if self._run(dialog) != -3:
                 return None
             return self._call("gtk_entry_get_text", [pointer], string, entry).decode("utf-8")
+        finally:
+            self._destroy(dialog)
+
+    def confirm_install(self, text):
+        return self._install_message(text, confirm=True) == -3
+
+    def installed(self, text):
+        self._install_message(text, confirm=False)
+
+    def _install_message(self, text, *, confirm):
+        pointer, integer, string = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
+        message = _function(self._gtk, "gtk_message_dialog_new",
+                            [pointer, integer, integer, integer, string], pointer)
+        dialog = message(None, 0, 2 if confirm else 0, 0 if confirm else 1, b"%s", string(text.encode("utf-8")))
+        if not dialog:
+            raise DesktopUnavailable()
+        try:
+            self._call("gtk_window_set_title", [pointer, string], None, dialog, b"CRAFT local setup")
+            if confirm:
+                add_button = _function(self._gtk, "gtk_dialog_add_button", [pointer, string, integer], pointer)
+                add_button(dialog, b"Cancel", -6)
+                add_button(dialog, b"Install", -3)
+                self._call("gtk_dialog_set_default_response", [pointer, integer], None, dialog, -6)
+            return self._run(dialog)
         finally:
             self._destroy(dialog)
 
