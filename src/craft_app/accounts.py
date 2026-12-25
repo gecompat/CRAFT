@@ -189,6 +189,12 @@ class LocalAccounts:
                     del state["user_creation_grants"]
             else:
                 return
+            for invitation in state.get("first_activations", {}).values():
+                binding = invitation["binding"]
+                if (invitation["status"] == "invited" and binding["actor"] == actor
+                        and binding["scope"] == scope):
+                    invitation.clear()
+                    invitation.update(binding=binding, status="revoked")
             state["revision"] += 1
 
         self._commit(update)
@@ -366,7 +372,7 @@ class LocalAccounts:
             "The user creation confirmation change was not saved. Check the current session before starting again."
         ) from None
 
-    def _commit_user_creation(self, token, scope, prepare, *, confirmation=None):
+    def _commit_user_creation(self, token, scope, prepare, *, confirmation=None, deadline=None):
         """Consume a live confirmation and publish the trusted prepared write together."""
         expected = _confirmation_digest(confirmation)
 
@@ -392,6 +398,10 @@ class LocalAccounts:
 
         def bounded(version, state):
             (result, (confirmed, expires)), (start, end) = scoped(version, state)
+            if deadline is not None:
+                end = min(end, deadline)
+                if self._rights.store.now() >= end:
+                    raise PermissionError(_USER_CREATION_DENIED)
             return result, (max(confirmed, start), min(expires, end))
 
         return self._write_user_creation(bounded)
@@ -430,7 +440,8 @@ class LocalAccounts:
 
         def reserve(_version, proposed, issuer, actor):
             pending = _pending_user_creations(proposed)
-            if reference in pending or _local_login_taken(proposed, name):
+            if (reference in pending or reference in proposed.get("first_activations", {})
+                    or _local_login_taken(proposed, name)):
                 raise PermissionError(_USER_CREATION_DENIED)
             pending[reference] = binding(issuer, actor)
             proposed["pending_user_creations"] = pending
@@ -539,7 +550,7 @@ class LocalAccounts:
 
         def link(_version, state):
             actor, account = _authenticated(state, name, password)
-            if account.get("admin_only"):
+            if account.get("admin_only") or "activation_factor" in account:
                 raise PermissionError("Operating system sign-in unavailable")
             anchor = self._os_anchor()
             changed = account.get("os_anchor", anchor) != anchor

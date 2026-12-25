@@ -122,6 +122,16 @@ def _fingerprint(package):
                              separators=(",", ":"), ensure_ascii=False).encode())
 
 
+def _factor_required(state):
+    """Keep the restriction even when recovery deliberately omits credentials."""
+    actors = identifiers(state.get("factor_required", []))
+    actors.update(identifier(actor) for actor, account in state.get("local_accounts", {}).items()
+                  if "activation_factor" in account)
+    actors.update(identifier(record["actor"]) for record in state.get("first_activations", {}).values()
+                  if record["status"] == "activated")
+    return actors
+
+
 def _authority(state):
     """Only durable authorization decisions. Sessions are never restored."""
     if (not state.get("issuer") or not state.get("grants")
@@ -131,6 +141,9 @@ def _authority(state):
     for name in ("memberships", "groups", "denied", "validity", "blocked_actors"):
         if name in state:
             rights[name] = state[name]
+    required = _factor_required(state)
+    if required:
+        rights["factor_required"] = sorted(required)
     return rights
 
 
@@ -221,10 +234,22 @@ class Rights:
         self.store.commit(version, state)
         return token
 
-    def _issue_session(self, state, actor):
+    def _issue_session(self, state, actor, *, verified_factor=None):
         if identifier(actor) not in state.get("grants", {}):
             raise PermissionError()
         require_active_actor(state, actor)
+        # Only a trusted sign-in adapter may supply a freshly verified factor.
+        # Advance its event counter in the same CAS as the new session.
+        account = state.get("local_accounts", {}).get(actor, {})
+        if actor in _factor_required(state) or verified_factor is not None:
+            factor = account.get("activation_factor")
+            if (type(factor) is not dict or type(verified_factor) is not tuple
+                    or len(verified_factor) != 2 or type(verified_factor[0]) is not str
+                    or verified_factor[0] != factor.get("id")
+                    or type(verified_factor[1]) is not int or type(factor.get("last_event")) is not int
+                    or not 0 <= factor["last_event"] < verified_factor[1] < 2**63):
+                raise PermissionError("Local sign-in denied")
+            factor["last_event"] = verified_factor[1]
         token = secrets.token_urlsafe(32)
         now = self.store.now()
         state.setdefault("sessions", {})[digest(token.encode())] = {
