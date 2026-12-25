@@ -2,6 +2,7 @@
 
 import argparse
 from hashlib import sha256
+from inspect import getsource
 import os
 from pathlib import Path
 import subprocess
@@ -14,7 +15,7 @@ import craft_shared
 from ._installer_packages import InstallationError
 from ._installer_preflight import _preflight_inventory
 from ._installer_uninstall import _file, _identity
-from ._preview_desktop import DesktopUnavailable, desktop_dialogs
+from ._preview_desktop import desktop_dialogs, show_preview_error
 from ._preview_inputs import BoundLocation, BoundPackages, _local_path
 from .install_preview import _PreviewServer
 
@@ -107,16 +108,31 @@ def prepare(wheelhouse, manifest, output):
     for package_root in package_roots:
         _local_path(Path(package_root))
     arguments = (str(executable), interpreter_digest, str(wheelhouse), str(manifest), manifest_digest)
-    # A generated launcher has no runtime parameters and imports from the
-    # same approved environment used to prepare the package.
-    source = ("import sys\nfrom importlib.util import find_spec\nfrom pathlib import Path\n"
-              f"for root in {package_roots!r}:\n"
-              "    if root not in sys.path:\n        sys.path.append(root)\n"
-              f"for name, path in {expected_modules!r}:\n"
-              "    spec = find_spec(name)\n"
-              "    if spec is None or spec.origin is None or Path(spec.origin).resolve() != Path(path):\n"
-              "        raise SystemExit(1)\n"
-              "from craft_app.preview_starter import run_bound\n"
+    # Include the desktop diagnostic before any CRAFT imports. The launcher
+    # only imports CRAFT and Shared after checking their prepared locations.
+    source = ("import stat\nimport sys\nfrom importlib.util import find_spec\nfrom pathlib import Path\n"
+              f"\n{getsource(show_preview_error)}\n"
+              "try:\n"
+              "    script = Path(__file__).absolute()\n"
+              f"    if script != Path({str(script)!r}):\n"
+              "        raise ImportError\n"
+              "    for part in (*reversed(script.parents), script):\n"
+              "        info = part.lstat()\n"
+              "        if (stat.S_ISLNK(info.st_mode)\n"
+              "                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):\n"
+              "            raise ImportError\n"
+              "    if script.resolve(strict=True) != script:\n"
+              "        raise ImportError\n"
+              f"    for root in {package_roots!r}:\n"
+              "        if root not in sys.path:\n            sys.path.append(root)\n"
+              f"    for name, path in {expected_modules!r}:\n"
+              "        spec = find_spec(name)\n"
+              "        if spec is None or spec.origin is None or Path(spec.origin).resolve() != Path(path):\n"
+              "            raise ImportError\n"
+              "    from craft_app.preview_starter import run_bound\n"
+              "except (ImportError, OSError, RuntimeError, ValueError):\n"
+              f"    show_preview_error({_REBUILD!r})\n"
+              "    raise SystemExit(1) from None\n"
               f"raise SystemExit(run_bound(*{arguments!r}))\n")
     output.mkdir(mode=0o700)
     try:

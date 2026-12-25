@@ -17,7 +17,54 @@ def _function(library, name, parameters, result):
     return function
 
 
+def show_preview_error(text):
+    """Report a safe error even when the starter cannot import CRAFT."""
+    import ctypes as c
+    import os
+    import sys
+
+    def bind(library, name, parameters, result):
+        function = getattr(library, name)
+        function.argtypes = parameters
+        function.restype = result
+        return function
+
+    try:
+        if os.name == "nt":
+            from ctypes import wintypes as w
+
+            message = bind(c.WinDLL("user32"), "MessageBoxW",
+                           [w.HWND, w.LPCWSTR, w.LPCWSTR, w.UINT], c.c_int)
+            if message(None, text, "CRAFT preview", 0x10):
+                return
+        elif sys.platform.startswith("linux"):
+            from ctypes.util import find_library
+
+            library = find_library("gtk-3")
+            if library:
+                gtk = c.CDLL(library)
+                pointer, integer, string = c.c_void_p, c.c_int, c.c_char_p
+                if bind(gtk, "gtk_init_check", [pointer, pointer], integer)(None, None):
+                    message = bind(gtk, "gtk_message_dialog_new",
+                                   [pointer, integer, integer, integer, string], pointer)
+                    dialog = message(None, 0, 3, 1, b"%s", string(text.encode("utf-8")))
+                    if dialog:
+                        try:
+                            bind(gtk, "gtk_window_set_title", [pointer, string], None)(dialog, b"CRAFT preview")
+                            bind(gtk, "gtk_dialog_run", [pointer], integer)(dialog)
+                        finally:
+                            bind(gtk, "gtk_widget_destroy", [pointer], None)(dialog)
+                        return
+    except Exception:
+        # A missing or inaccessible desktop must not hide the safe stderr message.
+        pass
+    if sys.stderr is not None:
+        print(text, file=sys.stderr)
+
+
 class WindowsDialogs:
+    error = staticmethod(show_preview_error)
+
     def choose_parent(self):
         from ctypes import wintypes as w
 
@@ -66,15 +113,10 @@ class WindowsDialogs:
         finally:
             window.destroy()
 
-    def error(self, text):
-        from ctypes import wintypes as w
-
-        message = _function(ctypes.WinDLL("user32"), "MessageBoxW",
-                            [w.HWND, w.LPCWSTR, w.LPCWSTR, w.UINT], ctypes.c_int)
-        message(None, text, "CRAFT preview", 0x10)
-
 
 class LinuxDialogs:
+    error = staticmethod(show_preview_error)
+
     def __init__(self):
         from ctypes.util import find_library
 
@@ -135,16 +177,6 @@ class LinuxDialogs:
             if self._run(dialog) != -3:
                 return None
             return self._call("gtk_entry_get_text", [pointer], string, entry).decode("utf-8")
-        finally:
-            self._destroy(dialog)
-
-    def error(self, text):
-        pointer, integer, string = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
-        message = _function(self._gtk, "gtk_message_dialog_new",
-                            [pointer, integer, integer, integer, string], pointer)
-        dialog = message(None, 0, 3, 1, b"%s", string(text.encode("utf-8")))
-        try:
-            self._run(dialog)
         finally:
             self._destroy(dialog)
 

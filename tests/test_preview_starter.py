@@ -1,14 +1,23 @@
 """Verify the offline starter with synthetic packages and a loopback client."""
 
-from contextlib import closing
+import builtins
+from contextlib import ExitStack, closing, redirect_stderr
+import ctypes
+import ctypes.util
 from hashlib import sha256
 from http.client import HTTPConnection
+from importlib.machinery import ModuleSpec
+import importlib.util
+from io import StringIO
 import json
 import os
 from pathlib import Path
+import runpy
 import socket
+import stat
 import sys
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
@@ -53,6 +62,80 @@ class StarterTests(WheelFixture):
         with self.assertRaises(InstallationError):
             starter.prepare(self.wheelhouse, self.manifest, output)
         self.assertEqual(self.snapshot(), before)
+
+    def assert_early_failure(self, script, *, finder, desktop=True):
+        load = builtins.__import__
+
+        def import_without_craft(name, *args, **kwargs):
+            self.assertNotIn(name.split(".")[0], ("craft_app", "craft_shared"))
+            return load(name, *args, **kwargs)
+
+        native = Mock()
+        stderr = StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(importlib.util, "find_spec", side_effect=finder))
+            stack.enter_context(patch.object(sys, "path", sys.path.copy()))
+            stack.enter_context(redirect_stderr(stderr))
+            stack.enter_context(patch.object(socket.socket, "bind", side_effect=AssertionError))
+            if os.name == "nt":
+                native.MessageBoxW.return_value = int(desktop)
+                stack.enter_context(patch.object(ctypes, "WinDLL", return_value=native))
+            else:
+                native.gtk_init_check.return_value = int(desktop)
+                native.gtk_message_dialog_new.return_value = 1
+                stack.enter_context(patch.object(ctypes.util, "find_library", return_value="gtk"))
+                stack.enter_context(patch.object(ctypes, "CDLL", return_value=native))
+            stack.enter_context(patch.object(builtins, "__import__", side_effect=import_without_craft))
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_path(str(script), run_name="__main__")
+        self.assertEqual(result.exception.code, 1)
+        self.assertEqual(stderr.getvalue(), "" if desktop else starter._REBUILD + "\n")
+        if os.name == "nt":
+            native.MessageBoxW.assert_called_once_with(None, starter._REBUILD, "CRAFT preview", 0x10)
+        elif desktop:
+            self.assertEqual(native.gtk_message_dialog_new.call_args.args[-1].value, starter._REBUILD.encode())
+            native.gtk_window_set_title.assert_called_once_with(1, b"CRAFT preview")
+            native.gtk_dialog_run.assert_called_once_with(1)
+        else:
+            native.gtk_message_dialog_new.assert_not_called()
+
+    def test_prepared_starter_reports_missing_or_foreign_module_before_import(self):
+        output = self.area / "preview package"
+        starter.prepare(self.wheelhouse, self.manifest, output)
+        foreign = self.area / "private-unapproved-module.py"
+        foreign.write_text("raise AssertionError('foreign module imported')", encoding="ascii")
+        original = importlib.util.find_spec
+        for module, replacement, desktop in (
+            ("craft_app", None, True),
+            ("craft_shared", ModuleSpec("craft_shared", None, origin=str(foreign)), True),
+            ("craft_shared", None, False),
+        ):
+            with self.subTest(module=module, desktop=desktop, foreign=replacement is not None):
+                def find(name):
+                    return replacement if name == module else original(name)
+
+                self.assert_early_failure(output / "preview-launch.py", finder=find, desktop=desktop)
+
+    def test_prepared_script_rejects_copy_and_redirected_parent_before_module_lookup(self):
+        output = self.area / "preview package"
+        starter.prepare(self.wheelhouse, self.manifest, output)
+        script = output / "preview-launch.py"
+        copy = self.area / "copied-preview-launch.py"
+        copy.write_bytes(script.read_bytes())
+        finder = Mock(side_effect=AssertionError)
+        self.assert_early_failure(copy, finder=finder)
+
+        lstat = Path.lstat
+
+        def reparse(path, *args, **kwargs):
+            info = lstat(path, *args, **kwargs)
+            if path == output:
+                return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return info
+
+        with patch.object(Path, "lstat", reparse):
+            self.assert_early_failure(script, finder=finder)
+        finder.assert_not_called()
 
     def test_cancellation_and_invalid_name_stop_before_listener(self):
         before = self.snapshot()

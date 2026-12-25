@@ -121,14 +121,23 @@ the listener.
 
 The generated files are tied to the absolute paths of the prepared Python,
 approved CRAFT and Shared modules, manifest, wheelhouse and launcher script.
-Keep those paths under trusted local control. The starter checks its Python
+Keep the package at its prepared location and those paths under trusted
+local control. A copy of the desktop shortcut still points to the original
+launcher and keeps the original package binding. The launcher checks its own path
+before importing CRAFT and refuses to run from a copied, moved or redirected
+script path. If the original is gone, prepare a new package at the intended
+location. The starter checks its Python
 executable and the approved manifest and wheels before opening the preview.
 The approved package manifest supplies the wheel checksums. The launcher
 uses the recorded module locations with an isolated Python import path.
 An approved checkout used as a source must stay protected by the operator.
 If the bundle, module locations or interpreter change, prepare a new starter
-in a fresh package directory. The supplied location is checked separately
-each time the starter is opened.
+in a fresh package directory. An early script or module check failure shows
+that instruction in a local dialog when desktop access is available, or on
+standard error when attached. If the bound Python executable is missing,
+the desktop handles the failed launch before the starter can display a
+message. Restore the approved environment and prepare a new starter.
+The supplied location is checked separately each time the starter is opened.
 
 ## Qualify wheels before installation or update
 
