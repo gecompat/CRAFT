@@ -3,10 +3,11 @@
 from contextlib import closing
 from hashlib import sha256
 import json
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from craft_app.service import Rights
+from craft_app.service import Catalog, PROFILES, Rights
 from craft_app.sql_search import PROJECT, needle, phrase, project
 from craft_app.store import Store
 from craft_shared.documents import contains_phrase
@@ -18,8 +19,9 @@ _CONTROL_MATCHES = (("first", True), ("second", True), ("third", True), ("fourth
                     ("third fourth", False), ("fourth fifth", False))
 
 
-def _embedding(perfect=True):
-    return {"profile": "sample-space", "vector": [1., 0.] * 192 if perfect else [0., 1.] * 192}
+def _embedding(perfect=True, profile="A"):
+    vector = [1., 0.] * 192 if perfect else [0., 1.] * 192
+    return {"profile": PROFILES[profile], "vector": vector if profile == "A" else vector[::-1]}
 
 
 def _document(prefix, count, perfect, *, extra_blocks=()):
@@ -72,7 +74,8 @@ def _contract(case, catalog, authority, *, sql):
                 case.assertEqual(read.transaction_count(), 0)
             case.assertEqual(read.exact(), ["z-001"])
             case.assertEqual(read.fulltext(), ["z-001"])
-            case.assertEqual(read.semantic("A", _embedding()), ["z-001"])
+            case.assertEqual(read.semantic("A", _embedding()), [])
+            case.assertEqual(read.semantic("A", _embedding(False)), ["z-001"])
             with case.assertRaises(PermissionError):
                 read.details(["a-001"])
             with case.assertRaises(PermissionError):
@@ -96,7 +99,7 @@ def _contract(case, catalog, authority, *, sql):
         items["Visible"]["revision"] = "v2"
         catalog.commit(generation, {"items": items})
         case.assertEqual(first.fulltext(), ["z-001"])
-        case.assertEqual(first.semantic("A", _embedding()), ["z-001"])
+        case.assertEqual(first.semantic("A", _embedding(False)), ["z-001"])
         case.assertEqual(first.details(["z-001"])[0]["revision"], "v1")
     with catalog.request(authority, token, **query) as second:
         case.assertNotEqual(first.request_id, second.request_id)
@@ -125,9 +128,58 @@ def _contract(case, catalog, authority, *, sql):
         case.fail("Expired session accepted")
 
 
+def _search_relevance(case, catalog, authority):
+    class Model:
+        def encode(self, texts, profile, *, query=False):
+            return [_embedding(text != "unrelated subject", profile)["vector"] for text in texts]
+
+    def item(anchor, profile, score, text):
+        doc = _document(anchor, 1, True)
+        doc["profile"] = profile
+        doc["file"] = anchor + ".pdf"
+        vector = [score, (1 - score ** 2) ** 0.5] * 192
+        doc["pages"][0].update(text=text, evidence=text, blocks=[text], embedding={
+            "profile": PROFILES[profile], "vector": vector if profile == "A" else vector[::-1]})
+        return doc
+
+    rights = Rights(authority)
+    rights.change("searcher", ["strong", "near", "far", "same-space"])
+    token = rights.issue("searcher")
+    generation, previous = catalog.load()
+    items = {"strong": item("strong", "A", 0.95, "Traffic may pass over the viaduct."),
+             "near": item("near", "A", 0.82, "A bridge permits vehicles to cross the river."),
+             "far": item("far", "A", 0.80, "The road crossing is temporary."),
+             "same-space": item("same-space", "B", 0.95, "An overpass connects both roads."),
+             "private": item("private", "B", 1.0, "A private crossing."),
+             "unknown": item("unknown", "B", 0.95, "A different embedding space.")}
+    items["unknown"]["pages"][0]["embedding"]["profile"] = "uncalibrated"
+    generation = catalog.commit(generation, {"items": {**previous.get("items", {}), **items}})
+    with TemporaryDirectory(prefix="search-relevance-") as source:
+        search = Catalog(catalog, rights, source, Model())
+
+        def ids(text, mode):
+            return [hit["document"] for hit in search.search(token, text, mode)["hits"]]
+
+        case.assertEqual(ids("unrelated subject", "semantic"), [])
+        case.assertEqual(ids("unrelated subject", "hybrid"), [])
+        case.assertEqual(ids("road crossing", "exact"), ["far"])
+        hits = ids("road crossing", "semantic")
+        case.assertCountEqual(hits, ["strong", "near", "same-space"])
+        case.assertLess(hits.index("strong"), hits.index("near"))
+        case.assertCountEqual(ids("road crossing", "hybrid"), ["strong", "near", "far", "same-space"])
+        rights.change("searcher", ["unknown"])
+        case.assertEqual(ids("different embedding space", "exact"), ["unknown"])
+        with case.assertRaisesRegex(ValueError, "Incompatible embeddings"):
+            ids("road crossing", "semantic")
+    catalog.commit(generation, previous)
+
+
 class RequestTests(TestCase):
     def test_memory_contract(self):
         _contract(self, Store(), Store(), sql=False)
+
+    def test_search_relevance(self):
+        _search_relevance(self, Store(), Store())
 
     def test_phrase_markers_match_the_shared_boundaries(self):
         blocks = ["unit-17 example", "alpha", "", "end"]
@@ -185,6 +237,7 @@ def exercise_sql(connect_catalog, connect_authority):
             case.assertEqual(cursor.fetchone()[0], 0, "Expected empty databases")
     catalog, authority = Store(connect_catalog), Store(connect_authority)
     _contract(case, catalog, authority, sql=True)
+    _search_relevance(case, catalog, authority)
     rights = Rights(authority)
     rights.policy("reader")
     rights.change("second", [])

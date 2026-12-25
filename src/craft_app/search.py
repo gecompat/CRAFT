@@ -15,6 +15,12 @@ from .store import _decode, _encode
 _LIMIT = 100
 _current = ContextVar("search_request", default=None)
 
+PROFILES = {"A": "e5-small-fd1525a9:prefix-v1:mean:384:cos:v1",
+            "B": "e5-small-fd1525a9:prefix-v1:mean:384:cos:reverse-v1"}
+# B reverses the coordinates of the same E5 embeddings, preserving cosine.
+_MIN_SEMANTIC_COSINE = 0.81
+_CALIBRATED_COSINE = {PROFILES["A"]: _MIN_SEMANTIC_COSINE, PROFILES["B"]: _MIN_SEMANTIC_COSINE}
+
 
 def _vector(value):
     vector = value["vector"]
@@ -59,11 +65,13 @@ class Request:
         if not set(anchors) <= self._issued:
             raise PermissionError()
 
-    def _profile(self, profile, question):
+    def _semantic_query(self, profile, question):
         self._check("search")
-        if self._spaces.get(profile) != {question["profile"]}:
+        expected = PROFILES.get(profile)
+        minimum = _CALIBRATED_COSINE.get(expected)
+        if minimum is None or question["profile"] != expected or self._spaces.get(profile) != {expected}:
             raise ValueError("Incompatible embeddings")
-        return _vector(question)
+        return _vector(question), minimum
 
     def close(self):
         self._active = False
@@ -118,10 +126,11 @@ class MemoryRequest(Request):
                                      f" {term} " in f" {words(p['evidence']).casefold()} ")[:_LIMIT])
 
     def semantic(self, profile, question):
-        vector = self._profile(profile, question)
-        scores = [(_cosine(vector, _vector(p["embedding"])), a)
-                  for a, (_, item, p) in self.pages.items() if item["profile"] == profile]
-        return self._remember([a for _, a in sorted(scores, reverse=True)[:_LIMIT]])
+        vector, minimum = self._semantic_query(profile, question)
+        scores = ((_cosine(vector, _vector(p["embedding"])), a)
+                  for a, (_, item, p) in self.pages.items() if item["profile"] == profile)
+        relevant = sorted((entry for entry in scores if entry[0] >= minimum), reverse=True)
+        return self._remember([anchor for _, anchor in relevant[:_LIMIT]])
 
     def _page(self, anchor):
         if anchor not in self.pages:
@@ -151,8 +160,10 @@ class MemoryRequest(Request):
 
 SEMANTIC = """
     DECLARE @query vector(384)=CAST(%s AS vector(384));
-    SELECT TOP (100) anchor FROM #Pages WHERE profile=%s AND space=%s
-    ORDER BY VECTOR_DISTANCE('cosine',embedding,@query),anchor DESC;
+    SELECT TOP (100) anchor FROM #Pages
+    CROSS APPLY (VALUES (VECTOR_DISTANCE('cosine',embedding,@query))) d(distance)
+    WHERE profile=%s AND space=%s AND d.distance<=%s
+    ORDER BY d.distance,anchor DESC;
 """
 
 
@@ -195,8 +206,9 @@ class SqlRequest(Request):
         """)])
 
     def semantic(self, profile, question):
-        vector = self._profile(profile, question)
-        rows = self._rows(SEMANTIC, (json.dumps(vector, allow_nan=False), profile, question["profile"]))
+        vector, minimum = self._semantic_query(profile, question)
+        rows = self._rows(SEMANTIC, (json.dumps(vector, allow_nan=False), profile,
+                                    question["profile"], 1 - minimum))
         return self._remember([row[0] for row in rows])
 
     def _pages(self, anchors):

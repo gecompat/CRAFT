@@ -21,10 +21,8 @@ from craft_shared.governor import Governor
 from craft_shared.policy import Route, Limits, Policy, Step
 from craft_shared.request import RequestScope
 from .authority import identifier, identifiers, require_active_actor, resolve_session, window
+from .search import PROFILES
 from .store import dump_snapshot, read_snapshot
-
-PROFILES = {"A": "e5-small-fd1525a9:prefix-v1:mean:384:cos:v1",
-            "B": "e5-small-fd1525a9:prefix-v1:mean:384:cos:reverse-v1"}
 
 
 _request = ContextVar("request", default="")
