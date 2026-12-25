@@ -10,6 +10,7 @@ import os
 import stat
 import time
 from contextlib import contextmanager, nullcontext
+from math import nextafter
 from pathlib import Path
 from threading import Lock
 from typing import Callable
@@ -18,6 +19,7 @@ from uuid import UUID
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .authority import window
 from .sql_search import SCHEMA, SQL_NOW, _database, project, verify_store
 
 
@@ -45,6 +47,10 @@ def _decode(data: bytes) -> dict:
     if not isinstance(state, dict) or _encode(state) != data:
         raise ValueError("Invalid metadata format")
     return state
+
+
+class CommitWindowClosed(PermissionError):
+    """The store clock is outside the permitted window for this write."""
 
 
 class Store:
@@ -217,25 +223,49 @@ class Store:
                 verify_store(cursor, catalog=self._runtime == "catalog")
             yield row[0], _decode(row[1].encode("utf-8"))
 
-    def commit(self, version: int, state: dict) -> int:
+    def commit(self, version: int, state: dict, *, valid_during: tuple[float, float] | None = None) -> int:
+        """Compare and replace, optionally only within an exclusive-end time window."""
         if type(version) is not int or not 0 <= version < 2**63 - 1:
             raise ValueError("Invalid generation")
+        if valid_during is not None:
+            start, end = window(*valid_during)
+            if start is None or end is None:
+                raise ValueError("A timed commit requires both boundaries")
         data = _encode(state)
         if self._connect is None:
             with self._lock:
                 if self._row[0] != version:
                     raise RuntimeError("Stale generation")
+                if valid_during is not None and not start <= self.now() < end:
+                    raise CommitWindowClosed("The store clock is outside the permitted write window")
                 self._row = (version + 1, data)
                 return version + 1
         with self._traffic(), self._transaction() as cursor:
-            cursor.execute("""
+            update = """
                 UPDATE dbo.craft_metadata
                 SET generation = generation + 1, payload = %s
                 OUTPUT INSERTED.generation
                 WHERE singleton = 1 AND generation = %s
-            """, (data.decode("utf-8"), version))
+            """
+            parameters = (data.decode("utf-8"), version)
+            if valid_during is not None:
+                # Acquire the write lock before SQL Server evaluates the UPDATE's clock.
+                cursor.execute("""
+                    SELECT generation FROM dbo.craft_metadata WITH (XLOCK, HOLDLOCK)
+                    WHERE singleton = 1
+                """)
+                observed = cursor.fetchone()
+                if observed is None or observed[0] != version:
+                    raise RuntimeError("Stale generation")
+                # SQL_NOW is a float. Use the preceding representable value to
+                # express the exclusive end in one BETWEEN predicate.
+                update += f" AND {SQL_NOW} BETWEEN CONVERT(float, %s) AND CONVERT(float, %s)"
+                parameters += (repr(float(start)), repr(nextafter(float(end), float("-inf"))))
+            cursor.execute(update, parameters)
             row = cursor.fetchone()
             if row is None:
+                if valid_during is not None:
+                    raise CommitWindowClosed("The store clock is outside the permitted write window")
                 raise RuntimeError("Stale generation")
             if "items" in state or "grants" not in state:
                 project(cursor, row[0], state)
