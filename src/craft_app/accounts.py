@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from .authority import (
     SESSION_IDLE_SECONDS, SESSION_MAX_SECONDS, identifier, require_active_actor, resolve_session, window,
 )
+from .creation_confirmation import UserCreationBinding, UserCreationChallenge, VerifiedFactorEvent
 from .os_identity import native_os_identity, native_recovery_host
 from .service import _authority, digest
 from .store import CommitWindowClosed
@@ -20,6 +21,8 @@ from .store import CommitWindowClosed
 _LOGIN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
 _PASSWORD_WORK = Lock()
 _USER_CREATION_DENIED = "User creation was not authorized. Check the session and creation permission."
+_USER_CREATION_CONFIRMATION = "user_creation_confirmation"
+_USER_CREATION_FRESHNESS_SECONDS = 60
 
 
 def _login(value):
@@ -33,6 +36,12 @@ def _creation_scope(value):
     if len(scope) > 128 or not scope.isprintable() or scope == "*":
         raise ValueError("An exact user creation scope is required")
     return scope
+
+
+def _confirmation_digest(confirmation):
+    if type(confirmation) is not str or not confirmation.isascii() or not 1 <= len(confirmation) <= 64:
+        raise PermissionError(_USER_CREATION_DENIED)
+    return digest(confirmation.encode())
 
 
 def _password(value):
@@ -86,11 +95,14 @@ class LocalAccounts:
 
     A trusted platform adapter may return (authority instance, stable subject)
     for the current authenticated OS caller. A missing proof disables that path.
+    User creation factor verification is a separate trusted dependency bound
+    at construction. An unconfigured verifier cannot issue confirmations.
     """
 
-    def __init__(self, rights, *, verified_os_identity=None):
+    def __init__(self, rights, *, verified_os_identity=None, verify_user_creation_factor=None):
         self._rights = rights
         self._verified_os_identity = verified_os_identity
+        self._verify_user_creation_factor = verify_user_creation_factor
 
     @classmethod
     def for_launcher(cls, rights):
@@ -154,32 +166,146 @@ class LocalAccounts:
 
         self._commit(update)
 
-    def _commit_user_creation(self, token, scope, prepare):
-        """Guard a trusted user creation mutation on the same authority row.
+    def set_user_creation_factor(self, actor, factor_id, *, enabled):
+        """Bind or retire one opaque factor through a trusted authority writer.
 
-        The caller supplies an exact server-resolved scope after separately
-        verifying the required fresh authentication. The preparation callback
-        may only change the pending row and must tolerate retries. This guard
-        does not verify MFA or issue activation credentials.
+        Factor credentials stay with the verifier. A retired binding cannot be
+        reactivated. Replacement and enrollment are separate workflows.
         """
-        def authorize(state):
+        actor, factor_id = identifier(actor), identifier(factor_id)
+        if type(enabled) is not bool or len(factor_id) > 128 or not factor_id.isprintable():
+            raise ValueError("An explicit user creation factor binding is required")
+
+        def update(_version, state):
+            _authority(state)
+            if actor not in state.get("local_accounts", {}) or actor not in state["grants"]:
+                raise PermissionError("A confirmed local account is required")
+            factors = state.get("user_creation_factors", {})
+            previous = factors.get(actor)
+            if enabled:
+                require_active_actor(state, actor)
+                if previous is not None:
+                    if previous["id"] == factor_id and previous["active"] is True:
+                        return
+                    raise PermissionError("User creation factor enrollment requires a new binding workflow")
+                factors[actor] = {"id": factor_id, "active": True, "last_event": -1}
+                state["user_creation_factors"] = factors
+            else:
+                if previous is None or previous["id"] != factor_id or type(previous["active"]) is not bool:
+                    raise PermissionError("User creation factor binding could not be confirmed")
+                if not previous["active"]:
+                    return
+                previous["active"] = False
+            state["revision"] += 1
+
+        self._commit(update)
+
+    def _user_creation_authority(self, state, token, scope, now):
+        try:
+            actor, _, issuer, _ = resolve_session(state, token, now)
+            account = state["local_accounts"][actor]
+            grant_start, grant_end = window(*state["user_creation_grants"][actor][_creation_scope(scope)])
+            access_start, access_end = window(*state.get("validity", {}).get(actor, [None, None]))
+            ticket = state["sessions"][digest(token.encode())]
+            last, issued = ticket["last"], ticket["start"]
+            start = max(bound for bound in (last, issued, grant_start, access_start) if bound is not None)
+            end = min(bound for bound in (last + SESSION_IDLE_SECONDS, issued + SESSION_MAX_SECONDS,
+                                          grant_end, access_end) if bound is not None)
+            start, end = window(start, end)
+            if account.get("admin_only") or not start <= now < end:
+                raise PermissionError()
+            return issuer, actor, (start, end)
+        except (PermissionError, AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            raise PermissionError(_USER_CREATION_DENIED) from None
+
+    @staticmethod
+    def _user_creation_binding(state, token, scope, issuer, actor):
+        try:
+            factor = state["user_creation_factors"][actor]
+            last_event = factor["last_event"]
+            if factor["active"] is not True or type(last_event) is not int or not -1 <= last_event < 2**63:
+                raise PermissionError()
+            binding = UserCreationBinding(issuer, actor, digest(token.encode()), "users:create",
+                                          scope, identifier(factor["id"]))
+            return binding, factor
+        except (PermissionError, KeyError, TypeError, ValueError):
+            raise PermissionError(_USER_CREATION_DENIED) from None
+
+    def confirm_user_creation(self, token, scope, password, factor_response):
+        """Issue a one-use confirmation after fresh password and factor verification.
+
+        The configured verifier receives (challenge, factor_response) and must
+        return a VerifiedFactorEvent. Scope comes from the trusted caller.
+        """
+        verifier = self._verify_user_creation_factor
+        if not callable(verifier):
+            raise PermissionError(_USER_CREATION_DENIED)
+        store = self._rights.store
+        _, state = store.load()
+        started = store.now()
+        issuer, actor, _ = self._user_creation_authority(state, token, scope, started)
+        binding, _ = self._user_creation_binding(state, token, scope, issuer, actor)
+        account = state["local_accounts"][actor]
+        try:
+            authenticated, _ = _authenticated(state, account["login"], _password(password))
+            if authenticated != actor:
+                raise PermissionError()
+        except (PermissionError, ValueError):
+            raise PermissionError(_USER_CREATION_DENIED) from None
+        challenge = UserCreationChallenge(binding, uuid4().hex, started + _USER_CREATION_FRESHNESS_SECONDS)
+        try:
+            event = verifier(challenge, factor_response)
+        except Exception:
+            raise PermissionError(_USER_CREATION_DENIED) from None
+        try:
+            if (type(event) is not VerifiedFactorEvent or event.challenge != challenge
+                    or type(event.sequence) is not int or not 0 <= event.sequence < 2**63):
+                raise PermissionError()
+            _, event_end = window(started, event.expires_at)
+            deadline = min(challenge.expires_at, event_end)
+        except (PermissionError, TypeError, ValueError, OverflowError):
+            raise PermissionError(_USER_CREATION_DENIED) from None
+        confirmation = secrets.token_urlsafe(32)
+
+        def issue(_version, current):
+            now = store.now()
+            issuer, actor, (start, end) = self._user_creation_authority(current, token, scope, now)
+            active_binding, factor = self._user_creation_binding(current, token, scope, issuer, actor)
+            expires = min(end, deadline)
+            if (active_binding != binding or event.sequence <= factor["last_event"]
+                    or current["local_accounts"][actor].get("password") != account.get("password")
+                    or not max(start, started) <= now < expires):
+                raise PermissionError(_USER_CREATION_DENIED)
+            factor["last_event"] = event.sequence
+            ticket = current["sessions"][binding.session]
+            ticket[_USER_CREATION_CONFIRMATION] = {
+                "digest": digest(confirmation.encode()), "binding": list(binding),
+                "event": event.sequence, "window": [now, expires],
+            }
+            return confirmation, (now, expires)
+
+        return self._write_user_creation(issue)
+
+    def revoke_user_creation_confirmation(self, token, confirmation):
+        """Cancel the exact outstanding confirmation in the current session."""
+        expected = _confirmation_digest(confirmation)
+
+        def revoke(_version, state):
             try:
-                now = self._rights.store.now()
-                actor, _, issuer, _ = resolve_session(state, token, now)
-                account = state["local_accounts"][actor]
-                grant_start, grant_end = window(*state["user_creation_grants"][actor][_creation_scope(scope)])
-                access_start, access_end = window(*state.get("validity", {}).get(actor, [None, None]))
+                resolve_session(state, token, self._rights.store.now())
                 ticket = state["sessions"][digest(token.encode())]
-                last, issued = ticket["last"], ticket["start"]
-                start = max(bound for bound in (last, issued, grant_start, access_start) if bound is not None)
-                end = min(bound for bound in (last + SESSION_IDLE_SECONDS, issued + SESSION_MAX_SECONDS,
-                                              grant_end, access_end) if bound is not None)
-                start, end = window(start, end)
-                if account.get("admin_only") or not start <= now < end:
-                    raise PermissionError()
-                return issuer, actor, (start, end)
-            except (PermissionError, AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                proof = ticket.get(_USER_CREATION_CONFIRMATION)
+                if proof and secrets.compare_digest(proof["digest"], expected):
+                    del ticket[_USER_CREATION_CONFIRMATION]
+            except (PermissionError, KeyError, TypeError, ValueError):
                 raise PermissionError(_USER_CREATION_DENIED) from None
+
+        self._commit(revoke)
+
+    def _prepare_user_creation(self, token, scope, prepare):
+        """Compose a trusted prepared write with current scoped account authority."""
+        def authorize(state):
+            return self._user_creation_authority(state, token, scope, self._rights.store.now())
 
         def guarded(version, state):
             issuer, actor, bounds = authorize(state)
@@ -188,10 +314,43 @@ class LocalAccounts:
                 raise PermissionError(_USER_CREATION_DENIED)
             return result, bounds
 
+        return guarded
+
+    def _write_user_creation(self, prepare):
         try:
-            return self._commit(guarded, time_bound=True)
+            return self._commit(prepare, time_bound=True)
         except CommitWindowClosed:
             raise PermissionError(_USER_CREATION_DENIED) from None
+
+    def _commit_user_creation(self, token, scope, prepare, *, confirmation=None):
+        """Consume a live confirmation and publish the trusted prepared write together."""
+        expected = _confirmation_digest(confirmation)
+
+        def consume(version, state, issuer, actor):
+            binding, factor = self._user_creation_binding(state, token, scope, issuer, actor)
+            ticket = state["sessions"][binding.session]
+            try:
+                record = ticket[_USER_CREATION_CONFIRMATION]
+                sequence = record["event"]
+                if (record["binding"] != list(binding) or type(sequence) is not int
+                        or not 0 <= sequence <= factor["last_event"]
+                        or not secrets.compare_digest(record["digest"], expected)):
+                    raise PermissionError()
+                start, end = window(*record["window"])
+                if not start <= self._rights.store.now() < end:
+                    raise PermissionError()
+            except (PermissionError, KeyError, TypeError, ValueError, OverflowError):
+                raise PermissionError(_USER_CREATION_DENIED) from None
+            del ticket[_USER_CREATION_CONFIRMATION]
+            return prepare(version, state, issuer, actor), (start, end)
+
+        scoped = self._prepare_user_creation(token, scope, consume)
+
+        def bounded(version, state):
+            (result, (confirmed, expires)), (start, end) = scoped(version, state)
+            return result, (max(confirmed, start), min(expires, end))
+
+        return self._write_user_creation(bounded)
 
     def provision(self, login, display_name, password, *, first=False, separate_admin=False,
                   enable_recovery=False, admin=None):
