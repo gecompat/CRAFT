@@ -150,12 +150,17 @@ python -B -m craft_app.preview_starter prepare-install --wheelhouse WHEELS --man
 
 Open **CRAFT Local Setup.lnk** on Windows or **CRAFT Local Setup.desktop**
 on Linux. Keep `local-setup-launch.py` and the package inputs at their
-prepared locations. On Windows choose an unused folder inside your Local
-AppData area and verify its inherited permissions. On Linux choose a new
-folder under a private local directory you own, from your regular account.
-Keep the selected directory and prepared inputs under your control during
-setup. The starter verifies path identities and package contents. It does
-not set Windows access rules or grant exclusive access to shared storage.
+prepared locations. On Windows choose a short path for a new folder under
+an existing private folder inside your Local AppData area. Setup checks
+the owner and access rules of the parent and the new folder. It requires
+inheritable full control for your account as the owner and allows entries
+for SYSTEM and Administrators. If the check fails, choose another private
+parent folder.
+Setup leaves existing permissions unchanged. On Linux choose a new folder
+under a private local directory you own, from your regular account. Keep
+the selected directory and prepared inputs under your control during setup.
+The starter binds the confirmed loopback plan and manifest to the candidate
+before it starts the portal and rechecks them before it commits the result.
 
 Choose a local portal port. Review the release, package versions, target
 and port in the confirmation dialog. Cancel to leave the target untouched.

@@ -168,7 +168,7 @@ def _versions(document, identities):
 
 
 def provision(slot, wheelhouse, manifest):
-    document = _index(read(manifest))
+    document = _index(_decode_document(manifest) if isinstance(manifest, bytes) else read(manifest))
     with tempfile.TemporaryDirectory(dir=slot) as temp:
         cache = Path(temp)
         verified = {filename: _copy_verified(wheelhouse / filename, cache / filename, digest)

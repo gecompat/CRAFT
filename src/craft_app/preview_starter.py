@@ -203,11 +203,16 @@ def _install_failure(dialogs, operation, cause, action):
 
 
 def _run_install(dialogs, target, packages, review, executable, digest):
-    from ._local_install import LocalInstallFailed, check_user_location, install
+    from ._local_install import LocalInstallFailed, LocationProtectionError, check_user_location, install
+
+    private_folder = "Choose an existing private parent folder in Local AppData and reopen setup."
+    private_access = "Windows could not verify the owner and private access rules."
 
     try:
         location = BoundLocation(target)
         check_user_location(location)
+    except LocationProtectionError:
+        return _install_failure(dialogs, "Check Windows folder protection", private_access, private_folder)
     except (InstallationError, OSError, ValueError):
         area = " under your private Local AppData area" if os.name == "nt" else " under a private folder you own"
         return _install_failure(dialogs, "Check installation location", "The target is not an eligible unused folder.",
@@ -230,8 +235,6 @@ def _run_install(dialogs, target, packages, review, executable, digest):
                     f"{versions}\n\nNew folder: {location.path}\nLocal portal port: {port}\n\n"
                     "Setup will start a temporary test portal and leave the verified installation stopped. "
                     "It uses no operator data and adds no system service. Wait for the result after confirming.")
-    if os.name == "nt":
-        confirmation += " Continue only if you have verified that the folder will inherit private permissions."
     try:
         if not dialogs.confirm_install(confirmation):
             return 0
@@ -252,10 +255,16 @@ def _run_install(dialogs, target, packages, review, executable, digest):
         return _install_failure(dialogs, "Recheck portal port", port_check.cause, port_check.message)
     try:
         result = install(location, packages, port, verify_inputs)
+    except LocationProtectionError:
+        return _install_failure(dialogs, "Recheck Windows folder protection", private_access, private_folder)
     except InputChanged:
         return _install_failure(dialogs, "Recheck approved inputs", "A confirmed input could not be verified.",
                                 "Check the location or prepare a fresh starter with the approved local files.")
     except LocalInstallFailed as exc:
+        if exc.protection:
+            action = (private_folder if exc.clean else
+                      "Keep the selected folder and have its installer state inspected before retrying.")
+            return _install_failure(dialogs, "Recheck Windows folder protection", private_access, action)
         action = ("The new installation attempt was removed. Check Python and the approved files, then reopen setup."
                   if exc.clean else "Keep the selected folder and have its installer state inspected before retrying.")
         cause = "A confirmed input could not be verified." if exc.changed else "Cause undetermined."

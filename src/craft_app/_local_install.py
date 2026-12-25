@@ -2,21 +2,30 @@
 
 from argparse import Namespace
 import os
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from . import installer
-from ._installer_packages import InstallationError
+from ._installer_packages import InstallationError, _decode_document, _index
 from ._installer_uninstall import FINAL, _identity, _record
 from ._preview_desktop import DesktopUnavailable, windows_local_appdata
 from ._preview_inputs import InputChanged, _directory_chain
+from ._windows_setup_acl import private_directories
+
+
+class LocationProtectionError(InstallationError):
+    """The Windows owner or private access rules could not be established."""
 
 
 class LocalInstallFailed(InstallationError):
-    def __init__(self, *, clean, changed):
+    def __init__(self, *, clean, changed, protection):
         self.clean = clean
         self.changed = changed
+        self.protection = protection
+
+
+def _check_protection(*paths):
+    if os.name == "nt" and not private_directories(*paths):
+        raise LocationProtectionError("Windows could not verify private folder access.")
 
 
 def check_user_location(location):
@@ -28,6 +37,7 @@ def check_user_location(location):
             raise InstallationError("The Local AppData area could not be verified.") from None
         if base not in location.path.parents:
             raise InstallationError("Choose a new folder under your private Local AppData area.")
+        _check_protection(location.path.parent)
     elif os.geteuid() == 0:
         raise InstallationError("Run local setup from your regular user account.")
 
@@ -72,50 +82,60 @@ def _claim(location):
     return _identity(root.lstat())
 
 
+def _probe_plan(port):
+    return {"schema": 1, "services": [{"name": "portal", "bind": "127.0.0.1", "port": port}]}
+
+
 def install(location, packages, port, verify_inputs):
     """Use a fresh root and the installer's normal generation and health checks."""
-    plan = {"schema": 1, "services": [{"name": "portal", "bind": "127.0.0.1", "port": port}]}
     root = location.path
-    with TemporaryDirectory(prefix="craft-local-setup-") as temporary:
-        manifest = Path(temporary) / "manifest.json"
-        config = Path(temporary) / "network.json"
-        manifest.write_bytes(packages.manifest_bytes)
-        installer._write(config, plan)
-        args = Namespace(action="install", root=root, wheelhouse=packages.wheelhouse,
-                         manifest=manifest, config=config, probe=True, confirm_proxy=False)
-        verify_inputs()
-        check_user_location(location)
-        # Never route a pre-existing directory into the installer's normal
-        # recovery path. Only this call claims the new name.
-        identity = _claim(location)
-        owner = None
-        supervisor = installer.Supervisor(root)
-        try:
-            if _directory_chain(root) != [*location.parents, identity] or any(root.iterdir()):
+    manifest = packages.manifest_bytes
+    approved = _index(_decode_document(manifest))
+    args = Namespace(action="install", root=root, wheelhouse=packages.wheelhouse,
+                     manifest=manifest, config=_probe_plan(port), probe=True, confirm_proxy=False)
+    verify_inputs()
+    check_user_location(location)
+    # Never route a pre-existing directory into the installer's normal
+    # recovery path. Only this call claims the new name.
+    identity = _claim(location)
+    owner = None
+    supervisor = installer.Supervisor(root)
+    try:
+        if _directory_chain(root) != [*location.parents, identity] or any(root.iterdir()):
+            raise InputChanged("The selected installation directory changed.")
+        _check_protection(root.parent, root)
+        owner = installer.new_marker(root, uuid4().hex)
+        installer._write(root / "installation.json", owner)
+
+        def verify_root(expected):
+            if (_directory_chain(root) != [*location.parents, identity]
+                    or _record(root / "installation.json") != owner
+                    or {item.name for item in root.iterdir()} != expected):
                 raise InputChanged("The selected installation directory changed.")
-            owner = installer.new_marker(root, uuid4().hex)
-            installer._write(root / "installation.json", owner)
+            _check_protection(root.parent, root)
 
-            def verify_root(expected):
-                if (_directory_chain(root) != [*location.parents, identity]
-                        or _record(root / "installation.json") != owner
-                        or {item.name for item in root.iterdir()} != expected):
-                    raise InputChanged("The selected installation directory changed.")
+        def verify_candidate(candidate):
+            record = candidate["current"]
+            if candidate["probe"] is not True or record["config"] != _probe_plan(port):
+                raise InputChanged("The candidate does not match the confirmed loopback plan.")
+            slot = installer._slot(root, record["slot"])
+            verify_inputs()
+            verify_root({*FINAL, "staging.json", slot.name})
+            receipt = _record(slot / "receipt.json")
+            if receipt["manifest"] != approved or installer._digest(receipt) != record["receipt"]:
+                raise InputChanged("The package receipt does not match the approved manifest.")
 
-            def before_commit(candidate):
-                verify_inputs()
-                verify_root({*FINAL, "staging.json", "slot-" + candidate["current"]["slot"]})
-
-            with installer._lock(root / "control.lock", existing=True):
-                verify_root(set(FINAL))
-                return installer._control(root, args, supervisor, before_commit=before_commit)
-        except (Exception, KeyboardInterrupt) as exc:
-            supervisor.close()
-            try:
-                clean = (_directory_chain(root.parent) == location.parents
-                         and _remove_failed_root(root, owner, identity))
-            except Exception:
-                clean = False
-            raise LocalInstallFailed(clean=clean, changed=isinstance(exc, InputChanged)) from None
-        finally:
-            supervisor.close()
+        with installer._lock(root / "control.lock", existing=True):
+            verify_root(set(FINAL))
+            return installer._control(root, args, supervisor, verify_candidate=verify_candidate)
+    except (Exception, KeyboardInterrupt) as exc:
+        supervisor.close()
+        try:
+            clean = (_directory_chain(root.parent) == location.parents
+                     and _remove_failed_root(root, owner, identity))
+        except Exception:
+            clean = False
+        raise LocalInstallFailed(clean=clean, changed=isinstance(exc, InputChanged),
+                                 protection=isinstance(exc, LocationProtectionError)) from None
+    finally:
+        supervisor.close()

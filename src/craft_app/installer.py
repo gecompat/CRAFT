@@ -438,7 +438,7 @@ class Supervisor:
         self.worker = _start(self.root, record, state["probe"])
         self.loaded = state
 
-    def switch(self, state, candidate, *, before_commit=None):
+    def switch(self, state, candidate, *, verify_candidate=None):
         _unchanged(self.root, state)
         was_live = self.worker is not None
         if was_live:
@@ -449,9 +449,11 @@ class Supervisor:
                 inspect_config(_slot(self.root, proposed["slot"]), proposed["config"])
         self.close()
         try:
+            if verify_candidate is not None:
+                verify_candidate(candidate)
             self.worker = _start(self.root, candidate["current"], candidate["probe"])
-            if before_commit is not None:
-                before_commit(candidate)
+            if verify_candidate is not None:
+                verify_candidate(candidate)
             _commit(self.root, state, candidate)
             self.loaded = candidate
         except Exception as exc:
@@ -548,7 +550,8 @@ def _candidate(root, state, args):
         _write(slot / "receipt.json", receipt)
         record = dict(record or {}, slot=key, receipt=_digest(receipt))
     if getattr(args, "config", None):
-        record = dict(record, config=read(args.config))
+        config = args.config if isinstance(args.config, dict) else read(args.config)
+        record = dict(record, config=config)
     confirmed = args.action == "restart" or getattr(args, "confirm_proxy", False)
     if args.action == "update" and not args.config:
         confirmed = True
@@ -586,7 +589,7 @@ def _summary(root, state, running):
     }
 
 
-def _control(root, args, supervisor, *, plan=None, before_commit=None):
+def _control(root, args, supervisor, *, plan=None, verify_candidate=None):
     running = _running(root)
     pending = root / "request.json"
     if plan is not None and (not running or args.action != "update"):
@@ -624,7 +627,7 @@ def _control(root, args, supervisor, *, plan=None, before_commit=None):
             elif running:
                 _send(root, args.action, state, candidate)
             else:
-                supervisor.switch(state, candidate, before_commit=before_commit)
+                supervisor.switch(state, candidate, verify_candidate=verify_candidate)
                 supervisor.close()
             state = _state(root)
             if state != candidate:
