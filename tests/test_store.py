@@ -7,8 +7,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from unittest.mock import MagicMock, patch
 
-from craft_app.store import Store, dump_snapshot, read_snapshot
+from craft_app.sql_search import SQL_NOW
+from craft_app.store import CommitWindowClosed, Store, dump_snapshot, read_snapshot
 
 
 class StoreTests(unittest.TestCase):
@@ -58,6 +60,55 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             store.commit(0, {"oversize": "x" * (20 * 1024 * 1024)})
         self.assertEqual(store.load(), (0, {}))
+
+
+class TimedSqlCommitTests(unittest.TestCase):
+    """Verify the SQL statement and transaction path without a live server."""
+
+    def setUp(self):
+        self.connection = MagicMock()
+        self.cursor = self.connection.cursor.return_value.__enter__.return_value
+        self.cursor.fetchone.return_value = ("test-db", "test-store")
+        self.store = Store(lambda: self.connection)
+        self.connection.reset_mock()
+
+    def test_sql_uses_the_server_clock_in_the_update_after_locking_the_generation(self):
+        for returned_generation in ((8,), None):
+            with self.subTest(update_result=returned_generation):
+                self.connection.reset_mock()
+                self.cursor.fetchone.side_effect = [(7,), returned_generation]
+                with patch.object(self.store, "now", side_effect=AssertionError("Unexpected clock query")):
+                    if returned_generation is None:
+                        with self.assertRaises(CommitWindowClosed):
+                            self.store.commit(7, {"grants": {}}, valid_during=(110.0, 120.0))
+                        self.connection.rollback.assert_called_once_with()
+                        self.connection.commit.assert_not_called()
+                    else:
+                        self.assertEqual(self.store.commit(7, {"grants": {}}, valid_during=(110.0, 120.0)), 8)
+                        self.connection.commit.assert_called_once_with()
+                        self.connection.rollback.assert_not_called()
+
+                lock, update = self.cursor.execute.call_args_list
+                self.assertIn("SELECT generation FROM dbo.craft_metadata WITH (XLOCK, HOLDLOCK)", lock.args[0])
+                statement, parameters = update.args
+                self.assertIn("UPDATE dbo.craft_metadata", statement)
+                self.assertIn("WHERE singleton = 1 AND generation = %s AND " + SQL_NOW + " BETWEEN ",
+                              " ".join(statement.split()))
+                _, generation, lower, upper = parameters
+                self.assertEqual(generation, 7)
+                self.assertEqual(float(lower), 110.0)
+                self.assertLess(float(upper), 120.0)
+                self.assertGreater(float(upper), 119.9999999999999)
+                self.connection.close.assert_called_once_with()
+
+    def test_stale_generation_under_the_sql_lock_prevents_any_update(self):
+        self.cursor.fetchone.side_effect = [(8,)]
+        with self.assertRaisesRegex(RuntimeError, "Stale generation"):
+            self.store.commit(7, {"grants": {}}, valid_during=(110.0, 120.0))
+        self.cursor.execute.assert_called_once()
+        self.assertIn("SELECT generation", self.cursor.execute.call_args.args[0])
+        self.connection.commit.assert_not_called()
+        self.connection.rollback.assert_called_once_with()
 
 
 class SnapshotTests(unittest.TestCase):

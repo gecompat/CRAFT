@@ -4,6 +4,10 @@ from hashlib import sha256
 from math import isfinite
 
 
+SESSION_IDLE_SECONDS = 900
+SESSION_MAX_SECONDS = 28800
+
+
 def identifier(value):
     if not isinstance(value, str) or not value or value != value.strip() or "\0" in value:
         raise ValueError("Invalid identifier")
@@ -36,7 +40,8 @@ def resolve_session(state, token, now):
         ticket = state["sessions"][sha256(token.encode()).hexdigest()]
         actor = identifier(ticket["actor"])
         require_active_actor(state, actor)
-        if not (0 <= now - ticket["last"] < 900 and 0 <= now - ticket["start"] < 28800):
+        if not (0 <= now - ticket["last"] < SESSION_IDLE_SECONDS
+                and 0 <= now - ticket["start"] < SESSION_MAX_SECONDS):
             raise PermissionError()
         allowed = identifiers(state["grants"][actor])
         for group in identifiers(state.get("memberships", {}).get(actor, [])):

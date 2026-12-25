@@ -94,6 +94,36 @@ class UserCreationAuthorityTests(unittest.TestCase):
         self.assertEqual(self.store.load(), before)
         self.assert_denied(self.token, "east")
 
+    def test_expiry_after_final_authorization_rejects_the_write_under_the_store_lock(self):
+        commit = self.store.commit
+        for deadline in (120.0, 130.0, 1000.0):
+            with self.subTest(deadline=deadline):
+                self.now = deadline - 1
+                self.accounts.set_user_creation(self.creator, "east", enabled=True,
+                                                valid_until=deadline if deadline == 120.0 else None)
+                self.rights.policy(self.creator, valid_until=deadline if deadline == 130.0 else None)
+                before = self.store.load()
+
+                def clock_at_write():
+                    self.assertTrue(self.store._lock.locked())
+                    return deadline
+
+                def commit_at_deadline(version, proposed, *, valid_during):
+                    self.assertIn("test_only_prepared", proposed)
+                    self.assertEqual(valid_during, (100.0, deadline))
+                    with patch.object(self.store, "now", side_effect=clock_at_write) as clock:
+                        try:
+                            return commit(version, proposed, valid_during=valid_during)
+                        finally:
+                            clock.assert_called_once_with()
+
+                with patch.object(self.store, "commit", side_effect=commit_at_deadline) as write:
+                    with self.assertRaises(PermissionError) as raised:
+                        self.accounts._commit_user_creation(self.token, "east", self.prepare)
+                    write.assert_called_once()
+                self.assertEqual(str(raised.exception), _DENIED)
+                self.assertEqual(self.store.load(), before)
+
     def test_withdrawal_that_commits_first_rejects_the_in_flight_write(self):
         self.accounts.set_user_creation(self.creator, "east", enabled=True)
         pending, released = Event(), Event()

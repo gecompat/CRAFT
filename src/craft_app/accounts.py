@@ -9,9 +9,12 @@ from uuid import uuid4
 from cryptography.exceptions import InvalidKey
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from .authority import identifier, require_active_actor, resolve_session, window
+from .authority import (
+    SESSION_IDLE_SECONDS, SESSION_MAX_SECONDS, identifier, require_active_actor, resolve_session, window,
+)
 from .os_identity import native_os_identity, native_recovery_host
 from .service import _authority, digest
+from .store import CommitWindowClosed
 
 
 _LOGIN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
@@ -94,12 +97,16 @@ class LocalAccounts:
         """Enable native proof only in a local process launched by the user."""
         return cls(rights, verified_os_identity=native_os_identity)
 
-    def _commit(self, operation):
+    def _commit(self, operation, *, time_bound=False):
         for _ in range(5):
             version, state = self._rights.store.load()
             result = operation(version, state)
             try:
-                self._rights.store.commit(version, state)
+                if time_bound:
+                    result, valid_during = result
+                    self._rights.store.commit(version, state, valid_during=valid_during)
+                else:
+                    self._rights.store.commit(version, state)
             except RuntimeError:
                 continue
             return result
@@ -160,25 +167,31 @@ class LocalAccounts:
                 now = self._rights.store.now()
                 actor, _, issuer, _ = resolve_session(state, token, now)
                 account = state["local_accounts"][actor]
-                bounds = state["user_creation_grants"][actor][_creation_scope(scope)]
-                if account.get("admin_only"):
+                grant_start, grant_end = window(*state["user_creation_grants"][actor][_creation_scope(scope)])
+                access_start, access_end = window(*state.get("validity", {}).get(actor, [None, None]))
+                ticket = state["sessions"][digest(token.encode())]
+                last, issued = ticket["last"], ticket["start"]
+                start = max(bound for bound in (last, issued, grant_start, access_start) if bound is not None)
+                end = min(bound for bound in (last + SESSION_IDLE_SECONDS, issued + SESSION_MAX_SECONDS,
+                                              grant_end, access_end) if bound is not None)
+                start, end = window(start, end)
+                if account.get("admin_only") or not start <= now < end:
                     raise PermissionError()
-                for interval in (bounds, state.get("validity", {}).get(actor, [None, None])):
-                    start, end = window(*interval)
-                    if (start is not None and now < start) or (end is not None and now >= end):
-                        raise PermissionError()
-                return issuer, actor
-            except (PermissionError, AttributeError, KeyError, TypeError, ValueError):
+                return issuer, actor, (start, end)
+            except (PermissionError, AttributeError, KeyError, TypeError, ValueError, OverflowError):
                 raise PermissionError(_USER_CREATION_DENIED) from None
 
         def guarded(version, state):
-            issuer, actor = authorize(state)
+            issuer, actor, bounds = authorize(state)
             result = prepare(version, state, issuer, actor)
-            if authorize(state) != (issuer, actor):
+            if authorize(state) != (issuer, actor, bounds):
                 raise PermissionError(_USER_CREATION_DENIED)
-            return result
+            return result, bounds
 
-        return self._commit(guarded)
+        try:
+            return self._commit(guarded, time_bound=True)
+        except CommitWindowClosed:
+            raise PermissionError(_USER_CREATION_DENIED) from None
 
     def provision(self, login, display_name, password, *, first=False, separate_admin=False,
                   enable_recovery=False, admin=None):
