@@ -32,11 +32,17 @@ class UserCreationAuthorityTests(unittest.TestCase):
         proposed["test_only_prepared"] = [issuer, actor]
         return issuer, actor
 
+    def commit_scoped(self, token, scope, prepare=None, *, accounts=None):
+        # Isolate the preexisting role and session checks from the factor contract.
+        accounts = self.accounts if accounts is None else accounts
+        prepare = self.prepare if prepare is None else prepare
+        return accounts._write_user_creation(accounts._prepare_user_creation(token, scope, prepare))
+
     def assert_denied(self, token, scope, *, accounts=None):
         accounts = self.accounts if accounts is None else accounts
         before = accounts._rights.store.load()
         with self.assertRaises(PermissionError) as raised:
-            accounts._commit_user_creation(token, scope, self.prepare)
+            self.commit_scoped(token, scope, accounts=accounts)
         self.assertEqual(str(raised.exception), _DENIED)
         self.assertEqual(accounts._rights.store.load(), before)
 
@@ -59,14 +65,14 @@ class UserCreationAuthorityTests(unittest.TestCase):
         self.assert_denied(admin_token, "east")
         self.assert_denied("synthetic invalid token", "east")
         issuer = self.store.load()[1]["issuer"]
-        self.assertEqual(self.accounts._commit_user_creation(self.token, "east", self.prepare),
+        self.assertEqual(self.commit_scoped(self.token, "east"),
                          (issuer, self.creator))
         self.assertEqual(self.rights.check(self.token), set())
         self.assertEqual(self.rights.check(admin_token), {"east"})
 
         self.accounts.set_user_creation(self.creator, "east", enabled=False)
         self.assert_denied(self.token, "east")
-        self.assertEqual(self.accounts._commit_user_creation(admin_token, "west", self.prepare),
+        self.assertEqual(self.commit_scoped(admin_token, "west"),
                          (issuer, self.admin))
         self.rights.sign_out(admin_token)
         self.assert_denied(admin_token, "west")
@@ -76,7 +82,7 @@ class UserCreationAuthorityTests(unittest.TestCase):
                                         valid_from=110.0, valid_until=120.0)
         self.assert_denied(self.token, "east")
         self.now = 110.0
-        self.accounts._commit_user_creation(self.token, "east", self.prepare)
+        self.commit_scoped(self.token, "east")
         self.rights.policy(self.creator, valid_until=115.0)
         self.now = 115.0
         self.assert_denied(self.token, "east")
@@ -89,7 +95,7 @@ class UserCreationAuthorityTests(unittest.TestCase):
 
         before = self.store.load()
         with self.assertRaises(PermissionError) as raised:
-            self.accounts._commit_user_creation(self.token, "east", finish_after_expiry)
+            self.commit_scoped(self.token, "east", finish_after_expiry)
         self.assertEqual(str(raised.exception), _DENIED)
         self.assertEqual(self.store.load(), before)
         self.assert_denied(self.token, "east")
@@ -119,7 +125,7 @@ class UserCreationAuthorityTests(unittest.TestCase):
 
                 with patch.object(self.store, "commit", side_effect=commit_at_deadline) as write:
                     with self.assertRaises(PermissionError) as raised:
-                        self.accounts._commit_user_creation(self.token, "east", self.prepare)
+                        self.commit_scoped(self.token, "east")
                     write.assert_called_once()
                 self.assertEqual(str(raised.exception), _DENIED)
                 self.assertEqual(self.store.load(), before)
@@ -135,7 +141,7 @@ class UserCreationAuthorityTests(unittest.TestCase):
                 raise AssertionError("Synthetic update was not released")
 
         with ThreadPoolExecutor(max_workers=1) as executor:
-            result = executor.submit(self.accounts._commit_user_creation, self.token, "east", prepare)
+            result = executor.submit(self.commit_scoped, self.token, "east", prepare)
             try:
                 self.assertTrue(pending.wait(10))
                 self.accounts.set_user_creation(self.creator, "east", enabled=False)
@@ -155,7 +161,7 @@ class UserCreationAuthorityTests(unittest.TestCase):
         with patch.object(reopened, "now", return_value=self.now):
             accounts = LocalAccounts(Rights(reopened))
             token = accounts.sign_in("test-creator", _PASSWORD)
-            self.assertEqual(accounts._commit_user_creation(token, "east", self.prepare)[1], self.creator)
+            self.assertEqual(self.commit_scoped(token, "east", accounts=accounts)[1], self.creator)
             accounts.block("test-creator", admin=("test-admin", _PASSWORD))
             self.assert_denied(token, "east", accounts=accounts)
             accounts.set_user_creation(self.creator, "east", enabled=False)

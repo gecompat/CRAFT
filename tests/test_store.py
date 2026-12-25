@@ -10,7 +10,10 @@ from threading import Barrier
 from unittest.mock import MagicMock, patch
 
 from craft_app.sql_search import SQL_NOW
-from craft_app.store import CommitWindowClosed, Store, dump_snapshot, read_snapshot
+from craft_app.store import (
+    CommitNotApplied, CommitOutcomeUnknown, CommitWindowClosed, StaleGeneration, Store,
+    dump_snapshot, read_snapshot,
+)
 
 
 class StoreTests(unittest.TestCase):
@@ -22,7 +25,7 @@ class StoreTests(unittest.TestCase):
         first["items"].clear()
         version, copy = store.load()
         copy["items"].append({})
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(StaleGeneration):
             store.commit(0, copy)
         self.assertEqual(store.load(), (1, {"items": [{"label": "sample"}]}))
         self.assertEqual(store.commit(version, copy), 2)
@@ -103,12 +106,30 @@ class TimedSqlCommitTests(unittest.TestCase):
 
     def test_stale_generation_under_the_sql_lock_prevents_any_update(self):
         self.cursor.fetchone.side_effect = [(8,)]
-        with self.assertRaisesRegex(RuntimeError, "Stale generation"):
+        with self.assertRaisesRegex(StaleGeneration, "Stale generation"):
             self.store.commit(7, {"grants": {}}, valid_during=(110.0, 120.0))
         self.cursor.execute.assert_called_once()
         self.assertIn("SELECT generation", self.cursor.execute.call_args.args[0])
         self.connection.commit.assert_not_called()
         self.connection.rollback.assert_called_once_with()
+
+    def test_failed_sql_update_rolls_back_without_attempting_commit(self):
+        self.cursor.fetchone.side_effect = [(7,)]
+        self.cursor.execute.side_effect = [None, RuntimeError("Synthetic update failure")]
+        with self.assertRaises(CommitNotApplied):
+            self.store.commit(7, {"grants": {}}, valid_during=(110.0, 120.0))
+        self.connection.commit.assert_not_called()
+        self.connection.rollback.assert_called_once_with()
+        self.connection.close.assert_called_once_with()
+
+    def test_commit_reply_failure_remains_unknown_after_rollback(self):
+        self.cursor.fetchone.side_effect = [(7,), (8,)]
+        self.connection.commit.side_effect = RuntimeError("Synthetic lost reply")
+        with self.assertRaises(CommitOutcomeUnknown):
+            self.store.commit(7, {"grants": {}}, valid_during=(110.0, 120.0))
+        self.connection.commit.assert_called_once_with()
+        self.connection.rollback.assert_called_once_with()
+        self.connection.close.assert_called_once_with()
 
 
 class SnapshotTests(unittest.TestCase):
