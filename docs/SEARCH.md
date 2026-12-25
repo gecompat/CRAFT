@@ -99,10 +99,10 @@ indexes and never substitutes another search mode.
   test uses no global hit limit and discards the global full-text rank. Both
   literal branches order matches by anchor. Publication converts the JSON
   embedding once into a native `vector(384)` column, preserved in the local
-  page table. Native `VECTOR_DISTANCE` orders
-  only the permitted pages in a compatible 384-dimensional profile by cosine
-  distance. Each branch returns up to 100 anchors. Details can be requested
-  only for anchors selected in this read.
+  page table. Semantic search ranks permitted pages within their compatible
+  384-dimensional profile. Native `VECTOR_DISTANCE` filters by relevance
+  before ranking. Each branch returns up to 100 anchors. Details can be
+  requested only for anchors selected in this read.
 - The transaction commits before embedding a question or waiting on a
   model. The same dedicated connection remains leased while its temporary
   tables are needed. A request marker prevents reuse in another context.
@@ -119,10 +119,29 @@ This implementation uses the pilot's document grants and page boundaries.
 It does not authorize partial disclosure of a shared original. Physical
 source validation and permitted processing routes remain separate controls.
 
+## Semantic relevance
+
+Profiles A and B use the same [pinned E5 model](PILOT.md#reproduce-the-pilot),
+prefixes and pooling. B reverses the coordinates, preserving cosine
+similarity. Both require a similarity of at least 0.81 before a passage
+enters semantic ranking. Unknown embedding spaces are rejected. The same
+rule applies to the semantic branch of hybrid search. Its literal branches
+still contribute independently. A completed search can return zero hits.
+
+At this threshold the synthetic calibration retained 10 of 12 paraphrases
+and admitted 8 of 288 mismatched pairs. The independent German and English
+check retained 6 of 8 paraphrases, rejected every pair from the 12 unrelated
+queries, and admitted 3 of 56 crossed pairs. The scores overlap. Relevance
+can still be missed or overstated. These small sets justify the pilot's
+threshold for this specific model and input preparation. Assess relevance
+again if either changes.
+
 ## Repeat the checks
 
 With the [pilot packages](PILOT.md#install-the-two-packages) installed, run
 `python -B -m unittest discover -s tests -p test_search_request.py`.
+With the already verified local artifacts, reproduce the relevance check
+with `python -B tests/search_relevance_calibration.py <model-directory>`.
 The memory adapter is an explicit test backend. Its literal token matching
 is deterministic and does not emulate SQL Server language processing.
 Mixing a memory catalog and a SQL authority is rejected.
