@@ -122,6 +122,16 @@ def _fingerprint(package):
                              separators=(",", ":"), ensure_ascii=False).encode())
 
 
+def _factor_required(state):
+    """Keep the restriction even when recovery deliberately omits credentials."""
+    actors = identifiers(state.get("factor_required", []))
+    actors.update(identifier(actor) for actor, account in state.get("local_accounts", {}).items()
+                  if "activation_factor" in account)
+    actors.update(identifier(record["actor"]) for record in state.get("first_activations", {}).values()
+                  if record["status"] == "activated")
+    return actors
+
+
 def _authority(state):
     """Only durable authorization decisions. Sessions are never restored."""
     if (not state.get("issuer") or not state.get("grants")
@@ -131,6 +141,9 @@ def _authority(state):
     for name in ("memberships", "groups", "denied", "validity", "blocked_actors"):
         if name in state:
             rights[name] = state[name]
+    required = _factor_required(state)
+    if required:
+        rights["factor_required"] = sorted(required)
     return rights
 
 
@@ -228,7 +241,7 @@ class Rights:
         # Only a trusted sign-in adapter may supply a freshly verified factor.
         # Advance its event counter in the same CAS as the new session.
         account = state.get("local_accounts", {}).get(actor, {})
-        if "activation_factor" in account or verified_factor is not None:
+        if actor in _factor_required(state) or verified_factor is not None:
             factor = account.get("activation_factor")
             if (type(factor) is not dict or type(verified_factor) is not tuple
                     or len(verified_factor) != 2 or type(verified_factor[0]) is not str

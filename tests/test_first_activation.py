@@ -238,3 +238,106 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(winner, [{"reference": REFERENCE, "status": "activated"}])
         self.assertEqual(self.status(), "activated")
         self.assertEqual(len(self.store.load()[1]["local_accounts"]), 2)
+
+    def test_portable_rights_retain_factor_requirement_without_credentials(self):
+        from pathlib import Path
+        from secrets import token_bytes
+        from tempfile import TemporaryDirectory
+        from craft_app.service import RecoveryControl, _fingerprint
+        from craft_app.store import dump_snapshot
+
+        legacy = _authority(self.store.load()[1])
+        self.assertNotIn("factor_required", legacy)
+        invite = self.issue()
+        _, actor = self.flow.inspect(REFERENCE, invite)
+        self.activate(invite)
+        self.rights.change(actor, ["test-document"])
+        portable = _authority(self.store.load()[1])
+        self.assertEqual(portable["factor_required"], [actor])
+        self.assertFalse({"sessions", "local_accounts", "first_activations"} & portable.keys())
+        self.assertNotIn(FACTOR, str(portable))
+        for rights in (legacy, portable):
+            with TemporaryDirectory() as root:
+                record = {"format": "recovery-1", "rights": rights}
+                key = token_bytes(32)
+                dump_snapshot(Path(root), record, key)
+                control = RecoveryControl(Path(root), key, _fingerprint(record))
+                target = Rights(Store())
+                target.recover(control)
+                self.assertEqual(target.store.load()[1], rights)
+                self.assertTrue(target.issue(self.creator))
+                if actor in rights["grants"]:
+                    self.denied(target.issue, actor)
+                    with self.assertRaises(PermissionError):
+                        target._issue_session(target.store.load()[1], actor, verified_factor=(FACTOR, 6))
+                    self.assertEqual(_authority(target.store.load()[1]), rights)
+
+    def test_exit_failure_after_replacement_and_activation_preserves_unknown_outcome(self):
+        @contextmanager
+        def broken(pin):
+            try:
+                with pin as value:
+                    yield value
+            finally:
+                raise RuntimeError("private cleanup details")
+
+        old = self.issue()
+        prior = self.flow.status(*self.params, reference=REFERENCE)["revision"]
+        replacement = "a" * 32
+        flow = FirstActivation(self.accounts, pin_admin=lambda token: broken(self.pin_admin(token)),
+                               pin_factor=lambda *args: broken(self.pin_factor(*args)))
+        with self.assertRaises(UserCreationWriteUnconfirmed):
+            flow.issue(*self.params, reference=REFERENCE, confirmation=self.confirm(),
+                       expires_at=150, revision=replacement, previous_revision=prior)
+        self.assertEqual(self.flow.status(*self.params, reference=REFERENCE)["revision"], replacement)
+        self.denied(self.activate, old)
+        self.denied(self.flow.revoke, *self.params, reference=REFERENCE,
+                    confirmation=self.confirm(), previous_revision=prior)
+        self.denied(self.flow.issue, *self.params, reference=REFERENCE, confirmation=self.confirm(),
+                    expires_at=150, revision="b" * 32, previous_revision=None)
+        self.denied(flow.status, *self.params, reference=REFERENCE)
+        invite = self.flow.issue(*self.params, reference=REFERENCE, confirmation=self.confirm(),
+                                 expires_at=150, previous_revision=replacement)
+        commit = self.store.commit
+
+        def lose(*args, **kwargs):
+            commit(*args, **kwargs)
+            raise RuntimeError("test acknowledgement lost")
+
+        with patch.object(self.store, "commit", side_effect=lose) as writes:
+            with self.assertRaises(UserCreationWriteUnconfirmed):
+                flow.activate(REFERENCE, invite, PERSONAL, "test-verified")
+            self.assertEqual(writes.call_count, 1)
+        self.assertEqual(self.status(), "activated")
+
+    def test_factor_pin_cleanup_after_confirmed_write_and_explicit_scope(self):
+        invite = self.issue()
+        info = self.flow.inspect(REFERENCE, invite, scope=SCOPE, include_login=True)
+        self.assertEqual(info, (*self.flow.inspect(REFERENCE, invite), LOGIN))
+        self.denied(self.flow.inspect, REFERENCE, invite, scope="other", include_login=True)
+        self.denied(self.flow.activate, REFERENCE, invite, PERSONAL, "test-verified", scope="other")
+
+        @contextmanager
+        def broken(*args):
+            with self.pin_factor(*args) as proof:
+                yield proof
+            raise RuntimeError("private cleanup details")
+
+        flow = FirstActivation(self.accounts, pin_factor=broken)
+        with self.assertRaises(UserCreationWriteUnconfirmed):
+            flow.activate(REFERENCE, invite, PERSONAL, "test-verified", scope=SCOPE)
+        self.assertEqual(self.status(), "activated")
+        self.denied(self.activate, invite)
+
+    def test_legacy_invitation_has_stable_private_revision_for_replacement(self):
+        old = self.issue()
+        version, state = self.store.load()
+        record = state["first_activations"][REFERENCE]
+        del record["revision"]
+        self.store.commit(version, state)
+        result = self.flow.status(*self.params, reference=REFERENCE)
+        self.assertNotEqual(result["revision"], record["actor"])
+        self.assertEqual(self.flow.status(*self.params, reference=REFERENCE), result)
+        self.flow.issue(*self.params, reference=REFERENCE, confirmation=self.confirm(),
+                        expires_at=150, previous_revision=result["revision"])
+        self.denied(self.activate, old)
