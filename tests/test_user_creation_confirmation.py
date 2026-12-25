@@ -8,10 +8,10 @@ from unittest.mock import patch
 from cryptography.hazmat.primitives.hashes import SHA1
 from cryptography.hazmat.primitives.twofactor.totp import TOTP
 
-from craft_app.accounts import LocalAccounts
+from craft_app.accounts import LocalAccounts, UserCreationWriteNotApplied, UserCreationWriteUnconfirmed
 from craft_app.creation_confirmation import VerifiedFactorEvent
 from craft_app.service import Rights, _authority, digest
-from craft_app.store import Store
+from craft_app.store import CommitNotApplied, CommitOutcomeUnknown, Store
 
 
 PASSWORD = "Synthetic example passphrase"
@@ -136,6 +136,93 @@ class UserCreationConfirmationTests(unittest.TestCase):
         with patch.object(self.store, "commit", side_effect=expire) as write:
             self.deny(lambda: self.accounts._commit_user_creation(self.token, SCOPE, prepare, confirmation=proof))
             write.assert_called_once()
+
+    def test_unacknowledged_issuance_reports_uncertainty_without_replaying_factor_event(self):
+        commit = self.store.commit
+        version_before, _ = self.store.load()
+
+        def lose_reply(version, proposed, *, valid_during):
+            commit(version, proposed, valid_during=valid_during)
+            raise RuntimeError("Stale generation")
+
+        with patch.object(self.store, "commit", side_effect=lose_reply) as write:
+            with self.assertRaisesRegex(UserCreationWriteUnconfirmed, "may have been saved") as raised:
+                self.confirm()
+            write.assert_called_once()
+        self.assertNotIn("Stale generation", str(raised.exception))
+        version, state = self.store.load()
+        self.assertEqual(version, version_before + 1)
+        ticket = state["sessions"][digest(self.token.encode())]
+        self.assertEqual(ticket["user_creation_confirmation"]["event"], 4)
+        self.assertEqual(state["user_creation_factors"][self.actor]["last_event"], 4)
+        self.deny(self.confirm)
+
+    def test_unacknowledged_consumption_does_not_repeat_the_prepared_write(self):
+        proof = self.confirm()
+        commit = self.store.commit
+        version_before, state_before = self.store.load()
+        prepared = []
+
+        def prepare_once(version, proposed, issuer, actor):
+            prepared.append(version)
+            return prepare(version, proposed, issuer, actor)
+
+        def lose_reply(version, proposed, *, valid_during):
+            commit(version, proposed, valid_during=valid_during)
+            raise CommitOutcomeUnknown("Synthetic private failure")
+
+        def publish():
+            return self.accounts._commit_user_creation(self.token, SCOPE, prepare_once, confirmation=proof)
+
+        with patch.object(self.store, "commit", side_effect=lose_reply) as write:
+            with self.assertRaisesRegex(UserCreationWriteUnconfirmed, "may have been saved") as raised:
+                publish()
+            write.assert_called_once()
+        self.assertNotIn("Synthetic private failure", str(raised.exception))
+        version, state = self.store.load()
+        self.assertEqual(version, version_before + 1)
+        self.assertEqual(state["synthetic_creation_marker"], [state_before["issuer"], self.actor])
+        self.assertNotIn("user_creation_confirmation", state["sessions"][digest(self.token.encode())])
+        self.deny(publish)
+        self.assertEqual(prepared, [version_before])
+
+    def test_confirmed_rollback_leaves_the_proof_available_for_an_explicit_new_attempt(self):
+        proof = self.confirm()
+        before = self.store.load()
+
+        def publish():
+            return self.accounts._commit_user_creation(self.token, SCOPE, prepare, confirmation=proof)
+
+        with patch.object(self.store, "commit", side_effect=CommitNotApplied("Synthetic rolled-back write")) as write:
+            with self.assertRaisesRegex(UserCreationWriteNotApplied, "was not saved"):
+                publish()
+            write.assert_called_once()
+        self.assertEqual(self.store.load(), before)
+        self.assertEqual(publish(), (before[1]["issuer"], self.actor))
+        self.assertEqual(self.store.load()[0], before[0] + 1)
+
+    def test_actual_generation_conflict_reprepares_without_losing_the_independent_write(self):
+        proof = self.confirm()
+        commit = self.store.commit
+        before_version, before_state = self.store.load()
+
+        def compete_once(version, proposed, *, valid_during):
+            if version == before_version:
+                current_version, current = self.store.load()
+                current["synthetic_independent_marker"] = True
+                commit(current_version, current)
+            return commit(version, proposed, valid_during=valid_during)
+
+        with patch.object(self.store, "commit", side_effect=compete_once) as write:
+            result = self.accounts._commit_user_creation(self.token, SCOPE, prepare, confirmation=proof)
+            self.assertEqual([attempt.args[0] for attempt in write.call_args_list],
+                             [before_version, before_version + 1])
+        self.assertEqual(result, (before_state["issuer"], self.actor))
+        version, state = self.store.load()
+        self.assertEqual(version, before_version + 2)
+        self.assertTrue(state["synthetic_independent_marker"])
+        self.assertEqual(state["synthetic_creation_marker"], list(result))
+        self.assertNotIn("user_creation_confirmation", state["sessions"][digest(self.token.encode())])
 
     def test_factor_retired_during_verification_prevents_issuance(self):
         def retire(challenge, response):

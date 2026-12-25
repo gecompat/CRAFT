@@ -15,7 +15,7 @@ from .authority import (
 from .creation_confirmation import UserCreationBinding, UserCreationChallenge, VerifiedFactorEvent
 from .os_identity import native_os_identity, native_recovery_host
 from .service import _authority, digest
-from .store import CommitWindowClosed
+from .store import CommitNotApplied, CommitWindowClosed, StaleGeneration
 
 
 _LOGIN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
@@ -23,6 +23,14 @@ _PASSWORD_WORK = Lock()
 _USER_CREATION_DENIED = "User creation was not authorized. Check the session and creation permission."
 _USER_CREATION_CONFIRMATION = "user_creation_confirmation"
 _USER_CREATION_FRESHNESS_SECONDS = 60
+
+
+class UserCreationWriteNotApplied(RuntimeError):
+    """The confirmation write did not take effect."""
+
+
+class UserCreationWriteUnconfirmed(RuntimeError):
+    """The confirmation write may have taken effect and must not be replayed."""
 
 
 def _login(value):
@@ -109,16 +117,12 @@ class LocalAccounts:
         """Enable native proof only in a local process launched by the user."""
         return cls(rights, verified_os_identity=native_os_identity)
 
-    def _commit(self, operation, *, time_bound=False):
+    def _commit(self, operation):
         for _ in range(5):
             version, state = self._rights.store.load()
             result = operation(version, state)
             try:
-                if time_bound:
-                    result, valid_during = result
-                    self._rights.store.commit(version, state, valid_during=valid_during)
-                else:
-                    self._rights.store.commit(version, state)
+                self._rights.store.commit(version, state)
             except RuntimeError:
                 continue
             return result
@@ -317,10 +321,27 @@ class LocalAccounts:
         return guarded
 
     def _write_user_creation(self, prepare):
-        try:
-            return self._commit(prepare, time_bound=True)
-        except CommitWindowClosed:
-            raise PermissionError(_USER_CREATION_DENIED) from None
+        store = self._rights.store
+        for _ in range(5):
+            version, state = store.load()
+            result, valid_during = prepare(version, state)
+            try:
+                store.commit(version, state, valid_during=valid_during)
+            except StaleGeneration:
+                continue
+            except CommitWindowClosed:
+                raise PermissionError(_USER_CREATION_DENIED) from None
+            except CommitNotApplied:
+                break
+            except Exception:
+                raise UserCreationWriteUnconfirmed(
+                    "The user creation confirmation change could not be verified and may have been saved. "
+                    "Check the outcome with a trusted operator before trying again."
+                ) from None
+            return result
+        raise UserCreationWriteNotApplied(
+            "The user creation confirmation change was not saved. Check the current session before starting again."
+        ) from None
 
     def _commit_user_creation(self, token, scope, prepare, *, confirmation=None):
         """Consume a live confirmation and publish the trusted prepared write together."""
