@@ -19,6 +19,7 @@ from .store import CommitWindowClosed
 
 
 _LOGIN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
+_CREATION_REFERENCE = re.compile(r"[0-9a-f]{32}")
 _PASSWORD_WORK = Lock()
 _USER_CREATION_DENIED = "User creation was not authorized. Check the session and creation permission."
 _USER_CREATION_CONFIRMATION = "user_creation_confirmation"
@@ -29,6 +30,28 @@ def _login(value):
     if type(value) is not str or not _LOGIN.fullmatch(value):
         raise ValueError("Invalid local login name")
     return value.lower()
+
+
+def _display_name(value):
+    if (type(value) is not str or not 1 <= len(value) <= 128
+            or not value.isprintable() or value != value.strip()):
+        raise ValueError("Invalid display name")
+    return value
+
+
+def _pending_user_creations(state):
+    pending = state.get("pending_user_creations", {})
+    if type(pending) is not dict:
+        raise PermissionError(_USER_CREATION_DENIED)
+    return pending
+
+
+def _local_login_taken(state, name):
+    try:
+        return (any(entry["login"] == name for entry in state.get("local_accounts", {}).values())
+                or any(entry["login"] == name for entry in _pending_user_creations(state).values()))
+    except (KeyError, TypeError, AttributeError):
+        raise PermissionError(_USER_CREATION_DENIED) from None
 
 
 def _creation_scope(value):
@@ -352,6 +375,69 @@ class LocalAccounts:
 
         return self._write_user_creation(bounded)
 
+    def prepare_user_account(self, token, scope, login, display_name, *, reference, confirmation=None):
+        """Reserve a local login with one confirmation, without creating an account.
+
+        The trusted caller supplies the exact scope and a stable, opaque operation
+        reference (32 lowercase hex characters). With no confirmation this call
+        only checks the status of the exact request under current scoped authority.
+        This API requires an authority whose login writers honor pending reservations.
+        """
+        try:
+            scope = _creation_scope(scope)
+            name, display_name = _login(login), _display_name(display_name)
+            if type(reference) is not str or not _CREATION_REFERENCE.fullmatch(reference):
+                raise ValueError()
+        except ValueError:
+            raise PermissionError(_USER_CREATION_DENIED) from None
+
+        store = self._rights.store
+
+        def binding(issuer, actor):
+            return {"issuer": issuer, "actor": actor, "scope": scope,
+                    "login": name, "display_name": display_name}
+
+        def receipt():
+            with store.pinned() as (_, state):
+                issuer, actor, _ = self._user_creation_authority(state, token, scope, store.now())
+                pending = _pending_user_creations(state)
+                if reference not in pending:
+                    return None
+                if pending[reference] != binding(issuer, actor):
+                    raise PermissionError(_USER_CREATION_DENIED)
+                return {"reference": reference, "status": "pending"}
+
+        def reserve(_version, proposed, issuer, actor):
+            pending = _pending_user_creations(proposed)
+            if reference in pending or _local_login_taken(proposed, name):
+                raise PermissionError(_USER_CREATION_DENIED)
+            pending[reference] = binding(issuer, actor)
+            proposed["pending_user_creations"] = pending
+
+        existing = receipt()
+        if existing is not None:
+            return existing
+        if confirmation is None:
+            raise PermissionError(_USER_CREATION_DENIED)
+        try:
+            self._commit_user_creation(token, scope, reserve, confirmation=confirmation)
+        except (PermissionError, RuntimeError) as write_error:
+            # Only an exact current receipt can resolve a concurrent completion
+            # or a lost acknowledgement. Preserve the write outcome otherwise.
+            try:
+                existing = receipt()
+            except PermissionError:
+                raise
+            except Exception:
+                raise write_error from None
+            if existing is None:
+                raise
+            return existing
+        existing = receipt()
+        if existing is None:
+            raise RuntimeError("Could not confirm account preparation. Check the operation status with the same reference.")
+        return existing
+
     def provision(self, login, display_name, password, *, first=False, separate_admin=False,
                   enable_recovery=False, admin=None):
         """Trusted operator setup. Create a stable actor with no document grants."""
@@ -362,9 +448,7 @@ class LocalAccounts:
         recovery_host = self._recovery_host() if enable_recovery else None
         admin_credentials = self._credentials(*admin) if admin is not None else None
         name = _login(login)
-        if (type(display_name) is not str or not 1 <= len(display_name) <= 128
-                or not display_name.isprintable() or display_name != display_name.strip()):
-            raise ValueError("Invalid display name")
+        display_name = _display_name(display_name)
         credential = _credential(_password(password))
         actor = uuid4().hex
 
@@ -372,7 +456,7 @@ class LocalAccounts:
             if admin_credentials is not None:
                 self._administrator(state, *admin_credentials)
             accounts = state.setdefault("local_accounts", {})
-            if (first and accounts) or any(entry["login"] == name for entry in accounts.values()):
+            if (first and accounts) or _local_login_taken(state, name):
                 raise ValueError("Local account already exists")
             if actor in accounts or actor in state.get("grants", {}):
                 raise RuntimeError("Could not allocate a local account identity")
