@@ -53,6 +53,18 @@ class CommitWindowClosed(PermissionError):
     """The store clock is outside the permitted window for this write."""
 
 
+class StaleGeneration(RuntimeError):
+    """The compared generation was already different and no write was attempted."""
+
+
+class CommitNotApplied(RuntimeError):
+    """A timed SQL write ended before the transaction attempted to commit."""
+
+
+class CommitOutcomeUnknown(RuntimeError):
+    """A timed SQL write reached the commit boundary without a reliable result."""
+
+
 class Store:
     """One generation per complete state, in memory or a dedicated SQL Server DB.
 
@@ -143,19 +155,30 @@ class Store:
         return nullcontext() if self._gate is None else self._gate.admit(self._identity)
 
     @contextmanager
-    def _transaction(self):
-        connection = self._connect()
+    def _transaction(self, *, timed_write=False):
+        commit_attempted = False
         try:
-            connection.autocommit(False)
-            with connection.cursor() as cursor:
-                self._verify_connection(cursor)
-                yield cursor
-            connection.commit()
-        except BaseException:
-            connection.rollback()
+            connection = self._connect()
+            try:
+                connection.autocommit(False)
+                with connection.cursor() as cursor:
+                    self._verify_connection(cursor)
+                    yield cursor
+                commit_attempted = True
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
+        except Exception as exc:
+            if timed_write:
+                # Even a successful rollback cannot clarify a lost commit reply.
+                if commit_attempted:
+                    raise CommitOutcomeUnknown("The SQL commit could not be confirmed") from exc
+                if not isinstance(exc, (StaleGeneration, CommitWindowClosed)):
+                    raise CommitNotApplied("The SQL transaction did not reach commit") from exc
             raise
-        finally:
-            connection.close()
 
     def candidate(self, label: str) -> tuple[int, str | None]:
         """Return just the generation and exact file binding before a write decision."""
@@ -224,7 +247,11 @@ class Store:
             yield row[0], _decode(row[1].encode("utf-8"))
 
     def commit(self, version: int, state: dict, *, valid_during: tuple[float, float] | None = None) -> int:
-        """Compare and replace, optionally only within an exclusive-end time window."""
+        """Compare and replace, optionally only within an exclusive-end time window.
+
+        For timed SQL writes, distinguish a failure before COMMIT from an
+        unconfirmed result once COMMIT was attempted.
+        """
         if type(version) is not int or not 0 <= version < 2**63 - 1:
             raise ValueError("Invalid generation")
         if valid_during is not None:
@@ -235,12 +262,12 @@ class Store:
         if self._connect is None:
             with self._lock:
                 if self._row[0] != version:
-                    raise RuntimeError("Stale generation")
+                    raise StaleGeneration("Stale generation")
                 if valid_during is not None and not start <= self.now() < end:
                     raise CommitWindowClosed("The store clock is outside the permitted write window")
                 self._row = (version + 1, data)
                 return version + 1
-        with self._traffic(), self._transaction() as cursor:
+        with self._traffic(), self._transaction(timed_write=valid_during is not None) as cursor:
             update = """
                 UPDATE dbo.craft_metadata
                 SET generation = generation + 1, payload = %s
@@ -255,8 +282,10 @@ class Store:
                     WHERE singleton = 1
                 """)
                 observed = cursor.fetchone()
-                if observed is None or observed[0] != version:
-                    raise RuntimeError("Stale generation")
+                if observed is None:
+                    raise RuntimeError("Missing metadata row")
+                if observed[0] != version:
+                    raise StaleGeneration("Stale generation")
                 # SQL_NOW is a float. Use the preceding representable value to
                 # express the exclusive end in one BETWEEN predicate.
                 update += f" AND {SQL_NOW} BETWEEN CONVERT(float, %s) AND CONVERT(float, %s)"
