@@ -221,10 +221,22 @@ class Rights:
         self.store.commit(version, state)
         return token
 
-    def _issue_session(self, state, actor):
+    def _issue_session(self, state, actor, *, verified_factor=None):
         if identifier(actor) not in state.get("grants", {}):
             raise PermissionError()
         require_active_actor(state, actor)
+        # Only a trusted sign-in adapter may supply a freshly verified factor.
+        # Advance its event counter in the same CAS as the new session.
+        account = state.get("local_accounts", {}).get(actor, {})
+        if "activation_factor" in account or verified_factor is not None:
+            factor = account.get("activation_factor")
+            if (type(factor) is not dict or type(verified_factor) is not tuple
+                    or len(verified_factor) != 2 or type(verified_factor[0]) is not str
+                    or verified_factor[0] != factor.get("id")
+                    or type(verified_factor[1]) is not int or type(factor.get("last_event")) is not int
+                    or not 0 <= factor["last_event"] < verified_factor[1] < 2**63):
+                raise PermissionError("Local sign-in denied")
+            factor["last_event"] = verified_factor[1]
         token = secrets.token_urlsafe(32)
         now = self.store.now()
         state.setdefault("sessions", {})[digest(token.encode())] = {
