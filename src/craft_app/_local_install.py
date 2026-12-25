@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from . import installer
 from ._installer_packages import InstallationError, _decode_document, _index
-from ._installer_uninstall import FINAL, _identity, _record
+from ._installer_uninstall import FINAL, LOCKS, _identity, _record
 from ._preview_desktop import DesktopUnavailable, windows_local_appdata
 from ._preview_inputs import InputChanged, _directory_chain
 from ._windows_setup_acl import private_directories
@@ -14,6 +14,10 @@ from ._windows_setup_acl import private_directories
 
 class LocationProtectionError(InstallationError):
     """The Windows owner or private access rules could not be established."""
+
+
+class LocationBindingLost(InputChanged):
+    """The fresh root or its exclusive ownership could not be confirmed."""
 
 
 class LocalInstallFailed(InstallationError):
@@ -42,18 +46,11 @@ def check_user_location(location):
         raise InstallationError("Run local setup from your regular user account.")
 
 
-def _remove_failed_root(root, owner, identity):
-    if _identity(root.lstat()) != identity:
-        return False
-    entries = {item.name for item in root.iterdir()}
-    if not entries:
-        root.rmdir()
-        return True
+def _remove_failed_root(root, verify_binding):
+    verify_binding()
     # A handled pre-commit failure has already collected its candidate slot.
     # Preserve the root if anything besides our initial metadata remains.
-    if not owner or entries != set(FINAL):
-        return False
-    if _record(root / "installation.json") != owner:
+    if {item.name for item in root.iterdir()} != set(FINAL):
         return False
     removal = Namespace(action="uninstall", root=root, all=True, component=[], data=[],
                         resume=False, confirm=None, confirm_exclusive_use=False)
@@ -63,7 +60,9 @@ def _remove_failed_root(root, owner, identity):
         return False
     removal.confirm = review["confirmation"]
     removal.confirm_exclusive_use = True
-    installer.execute(removal)
+    # The uninstaller reacquires both locks and rechecks the approved removal
+    # plan. Keep the original setup binding as a separate removal prerequisite.
+    installer._uninstall(removal, installer._lock, installer._write, verify_removal=verify_binding)
     return not root.exists() and not root.is_symlink()
 
 
@@ -100,42 +99,102 @@ def install(location, packages, port, verify_inputs):
     identity = _claim(location)
     owner = None
     supervisor = installer.Supervisor(root)
+    binding_failure = None
+    held_exclusively = False
+
+    def preserve_root(message):
+        nonlocal binding_failure
+        binding_failure = LocationBindingLost(message)
+        raise binding_failure
+
+    def verify_binding():
+        nonlocal binding_failure
+        if binding_failure is not None:
+            raise binding_failure
+        try:
+            if _directory_chain(root) != [*location.parents, identity]:
+                preserve_root("The selected installation directory changed.")
+            _check_protection(root.parent, root)
+            if owner is not None and (_record(root / "installation.json") != owner or any(
+                    _identity((root / name).lstat()) != owner["locks"][name] for name in LOCKS)):
+                preserve_root("The local installation ownership or locks changed.")
+        except (LocationBindingLost, LocationProtectionError) as exc:
+            binding_failure = exc
+            raise
+        except Exception:
+            preserve_root("The selected installation directory could not be verified.")
+
+    def verify_root(expected):
+        verify_binding()
+        try:
+            entries = {item.name for item in root.iterdir()}
+        except OSError:
+            preserve_root("The selected installation directory could not be inspected.")
+        if entries != expected:
+            preserve_root("The selected installation directory contents changed.")
+
+    def verify_cleanup():
+        verify_binding()
+        try:
+            entries = {item.name for item in root.iterdir()}
+            expected = {*FINAL, "staging.json", "worker.json", "state.json", "confirmed.json"}
+            if "worker.json" in entries and _record(root / "worker.json") != _probe_plan(port):
+                preserve_root("The temporary worker configuration changed.")
+            if "staging.json" in entries:
+                staging = _record(root / "staging.json")
+                if staging["building"]:
+                    key = installer._id(staging["building"])
+                    if "slot-" + key in entries:
+                        expected.add(installer._slot(root, key).name)
+            if {"state.json", "confirmed.json"} & entries:
+                state = installer._state(root)
+                expected.add(installer._slot(root, state["current"]["slot"]).name)
+            if entries - expected:
+                preserve_root("The selected installation directory has unverified entries.")
+        except LocationBindingLost:
+            raise
+        except Exception:
+            preserve_root("The installation rollback state could not be verified.")
+
     try:
-        if _directory_chain(root) != [*location.parents, identity] or any(root.iterdir()):
-            raise InputChanged("The selected installation directory changed.")
-        _check_protection(root.parent, root)
+        verify_root(set())
         owner = installer.new_marker(root, uuid4().hex)
         installer._write(root / "installation.json", owner)
 
-        def verify_root(expected):
-            if (_directory_chain(root) != [*location.parents, identity]
-                    or _record(root / "installation.json") != owner
-                    or {item.name for item in root.iterdir()} != expected):
-                raise InputChanged("The selected installation directory changed.")
-            _check_protection(root.parent, root)
-
-        def verify_candidate(candidate):
+        def verify_candidate(candidate, *, started):
             record = candidate["current"]
+            expected = {*FINAL, "staging.json", "slot-" + installer._id(record["slot"])}
+            if started:
+                expected.add("worker.json")
             if candidate["probe"] is not True or record["config"] != _probe_plan(port):
                 raise InputChanged("The candidate does not match the confirmed loopback plan.")
-            slot = installer._slot(root, record["slot"])
             verify_inputs()
-            verify_root({*FINAL, "staging.json", slot.name})
+            verify_root(expected)
+            try:
+                slot = installer._slot(root, record["slot"])
+                if started and _record(root / "worker.json") != _probe_plan(port):
+                    preserve_root("The temporary worker configuration changed.")
+            except LocationBindingLost:
+                raise
+            except Exception:
+                preserve_root("The candidate slot or worker configuration could not be verified.")
             receipt = _record(slot / "receipt.json")
             if receipt["manifest"] != approved or installer._digest(receipt) != record["receipt"]:
                 raise InputChanged("The package receipt does not match the approved manifest.")
 
-        with installer._lock(root / "control.lock", existing=True):
+        with (installer._lock(root / LOCKS[0], existing=True),
+              installer._lock(root / LOCKS[1], existing=True)):
+            held_exclusively = True
             verify_root(set(FINAL))
-            return installer._control(root, args, supervisor, verify_candidate=verify_candidate)
+            return installer._control(root, args, supervisor, verify_candidate=verify_candidate,
+                                      verify_cleanup=verify_cleanup)
     except (Exception, KeyboardInterrupt) as exc:
-        supervisor.close()
         try:
-            clean = (_directory_chain(root.parent) == location.parents
-                     and _remove_failed_root(root, owner, identity))
+            supervisor.close()
+            clean = (held_exclusively and binding_failure is None
+                     and _remove_failed_root(root, verify_binding))
         except Exception:
             clean = False
-        raise LocalInstallFailed(clean=clean, changed=isinstance(exc, InputChanged),
-                                 protection=isinstance(exc, LocationProtectionError)) from None
-    finally:
-        supervisor.close()
+        cause = binding_failure if binding_failure is not None else exc
+        raise LocalInstallFailed(clean=clean, changed=isinstance(cause, InputChanged),
+                                 protection=isinstance(cause, LocationProtectionError)) from None

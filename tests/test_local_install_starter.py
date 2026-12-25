@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
@@ -145,6 +146,36 @@ class LocalSetupTests(WheelFixture):
         self.assertFalse(result.exception.clean)
         self.assertEqual((self.target / "unrelated").read_bytes(), b"preserve")
 
+    def test_removal_rechecks_protection_under_lock_before_journaling(self):
+        packages = BoundPackages(self.wheelhouse, self.manifest)
+        location = BoundLocation(self.target)
+        original_execute = installer.execute
+        original_protection = _local_install._check_protection
+        reviewed = False
+
+        def finish_review(args):
+            nonlocal reviewed
+            preview = original_execute(args)
+            self.assertEqual(preview["status"], "preview")
+            reviewed = True
+            return preview
+
+        def verify(*paths):
+            if reviewed:
+                raise _local_install.LocationProtectionError("synthetic protection loss")
+            original_protection(*paths)
+
+        with (patch.object(installer, "execute", side_effect=finish_review),
+              patch.object(_local_install, "_check_protection", side_effect=verify),
+              patch.object(installer, "provision", side_effect=InstallationError("synthetic failure"))):
+            with self.assertRaises(_local_install.LocalInstallFailed) as result:
+                _local_install.install(location, packages, 8181, packages.verify)
+        self.assertTrue(reviewed)
+        self.assertFalse(result.exception.clean)
+        self.assertTrue(result.exception.protection)
+        self.assertEqual({entry.name for entry in self.target.iterdir()},
+                         {"control.lock", "server.lock", "installation.json"})
+
     def test_changed_commit_inputs_reject_the_candidate(self):
         packages = BoundPackages(self.wheelhouse, self.manifest)
         location = BoundLocation(self.target)
@@ -153,7 +184,7 @@ class LocalSetupTests(WheelFixture):
 
         with (patch.object(installer, "provision", side_effect=self.provision_fixture),
               patch.object(installer, "_validate", side_effect=lambda root, record, *_: record),
-              patch.object(installer, "_start", return_value=Mock()) as start,
+              patch.object(installer, "_start", side_effect=self.start_fixture) as start,
               patch.object(installer, "_commit") as commit):
             with self.assertRaises(_local_install.LocalInstallFailed) as result:
                 _local_install.install(location, packages, 8181, verification)
@@ -168,6 +199,11 @@ class LocalSetupTests(WheelFixture):
         self.assertEqual(manifest_bytes, self.manifest.read_bytes())
         (slot / "env").mkdir()
         return {"manifest": json.loads(manifest_bytes), "versions": {}}
+
+    def start_fixture(self, root, record, probe, *, keep_config):
+        self.assertTrue(probe and keep_config)
+        installer._write(root / "worker.json", record["config"])
+        return Mock()
 
     def test_candidate_with_another_port_or_manifest_never_starts(self):
         for mismatch in ("port", "manifest"):
@@ -238,20 +274,98 @@ class LocalSetupTests(WheelFixture):
         def verify(*paths):
             probes.append(paths)
             # Reject the final inspection after the candidate's worker is ready.
-            return len(probes) < 5 and private_directories(*paths)
+            return len(probes) != 5 and private_directories(*paths)
+
+        late_unlink = Mock(side_effect=AssertionError("unlink after the ACL check failed"))
+        unlink_path = Path.unlink
+
+        def watch_unlink(path, *args, **kwargs):
+            if len(probes) >= 5:
+                late_unlink(path)
+            return unlink_path(path, *args, **kwargs)
 
         with (patch.object(_local_install, "private_directories", side_effect=verify),
               patch.object(installer, "provision", side_effect=self.provision_fixture),
               patch.object(installer, "_validate", side_effect=lambda root, record, *_: record),
-              patch.object(installer, "_start", return_value=Mock()) as start,
+              patch.object(installer, "_start", side_effect=self.start_fixture) as start,
+              patch.object(installer, "_collect") as collect,
+              patch.object(installer, "_uninstall") as uninstall,
+              patch.object(installer.shutil, "rmtree") as remove_tree,
+              patch.object(Path, "unlink", watch_unlink),
               patch.object(installer, "_commit") as commit):
             with self.assertRaises(_local_install.LocalInstallFailed) as result:
                 _local_install.install(location, packages, 8181, packages.verify)
         self.assertEqual(probes, [(self.parent,)] + [(self.parent, self.target)] * 4)
         start.assert_called_once()
-        commit.assert_not_called()
+        for operation in (commit, collect, uninstall, remove_tree, late_unlink):
+            operation.assert_not_called()
         self.assertTrue(result.exception.protection)
-        self.assertTrue(result.exception.clean)
+        self.assertFalse(result.exception.clean)
+        self.assertTrue((self.target / "staging.json").is_file())
+        self.assertTrue((self.target / "worker.json").is_file())
+
+    def test_lost_ownership_stops_worker_and_preserves_every_entry(self):
+        self.assert_preserved_on_binding_loss(displace_root=False)
+
+    @skipUnless(os.name == "posix", "Replacing an open installation directory requires POSIX")
+    def test_displaced_root_stops_worker_and_preserves_both_directories(self):
+        self.assert_preserved_on_binding_loss(displace_root=True)
+
+    def assert_preserved_on_binding_loss(self, *, displace_root):
+        packages = BoundPackages(self.wheelhouse, self.manifest)
+        location = BoundLocation(self.target)
+        snapshots = []
+        late_unlink = Mock(side_effect=AssertionError("unlink after the ownership check failed"))
+        unlink_path = Path.unlink
+        worker = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.buffer.read()"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+        def inspect_root():
+            return {path.relative_to(self.area): path.read_bytes() if path.is_file() and
+                    path.name not in {"control.lock", "server.lock"} else None for path in self.area.rglob("*")}
+
+        def watch_unlink(path, *args, **kwargs):
+            if snapshots:
+                late_unlink(path)
+            return unlink_path(path, *args, **kwargs)
+
+        def lose_ownership(root, record, probe, *, keep_config):
+            self.start_fixture(root, record, probe, keep_config=keep_config)
+            if displace_root:
+                root.rename(self.area / "displaced-installation")
+                root.mkdir(mode=0o700)
+                (root / "unrelated").write_bytes(b"preserve replacement directory")
+            else:
+                marker = root / "installation.json"
+                changed = json.loads(marker.read_bytes())
+                changed["craft"] = "f" * 32
+                marker.write_text(json.dumps(changed), encoding="ascii")
+            snapshots.append(inspect_root())
+            return worker
+
+        try:
+            with (patch.object(installer, "provision", side_effect=self.provision_fixture),
+                  patch.object(installer, "_validate", side_effect=lambda root, record, *_: record),
+                  patch.object(installer, "_start", side_effect=lose_ownership),
+                  patch.object(installer, "_collect") as collect,
+                  patch.object(installer, "_uninstall") as uninstall,
+                  patch.object(installer.shutil, "rmtree") as remove_tree,
+                  patch.object(Path, "unlink", watch_unlink),
+                  patch.object(installer, "_commit") as commit):
+                with self.assertRaises(_local_install.LocalInstallFailed) as result:
+                    _local_install.install(location, packages, 8181, packages.verify)
+            for operation in (commit, collect, uninstall, remove_tree, late_unlink):
+                operation.assert_not_called()
+            self.assertTrue(result.exception.changed)
+            self.assertFalse(result.exception.clean)
+            self.assertEqual(worker.poll(), 0)
+            self.assertEqual(inspect_root(), snapshots[0])
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=10)
+            worker.stdin.close()
+            worker.stdout.close()
 
 
 class WindowsAclPolicyTests(TestCase):

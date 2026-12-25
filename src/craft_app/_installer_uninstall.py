@@ -709,7 +709,7 @@ def _result(status, resources=(), **details):
     return {"status": status, "resources": list(resources), **details}
 
 
-def run(args, lock, write):
+def run(args, lock, write, *, verify_removal=None):
     root = _root_path(args.root)
     mounts = _mounts()
     try:
@@ -771,14 +771,20 @@ def run(args, lock, write):
             if not plan["entries"] and not plan["full"]:
                 _check_remainder(root, plan)
                 return _removal_result(root, plan, "already-absent")
+            if verify_removal is not None:
+                verify_removal()
             write(root / JOURNAL, {"plan": plan, "confirmation": args.confirm})
             plan, journal = _journal(root, root_id, mounts)
         if os.name == "posix":
             with _posix_directory(root, None) as (_, descriptor):
                 os.fsync(descriptor)
+        if verify_removal is not None:
+            verify_removal()
         _remove_payload(root, plan, mounts, pending)
         if not plan["full"]:
             return _completion(root, plan, journal, mounts, write)
+    if verify_removal is not None:
+        verify_removal()
     return _completion(root, plan, journal, mounts, write)
 
 

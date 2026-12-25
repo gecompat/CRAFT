@@ -187,7 +187,7 @@ def _transaction(root, state, building=None, candidate=None):
     })
 
 
-def _collect(root):
+def _collect(root, *, verify_removal=None):
     # Delete only the failed candidate or the explicitly superseded predecessor.
     staging = root / "staging.json"
     state = _state(root) if (root / "state.json").exists() else None
@@ -206,7 +206,12 @@ def _collect(root):
         raise InstallationError("Unresolved installation. Preserve both generations.")
     keep = {r["slot"] for r in (state["current"], state["previous"]) if r} if state else set()
     if key and key not in keep and (root / ("slot-" + _id(key))).exists():
-        shutil.rmtree(_slot(root, key))
+        slot = _slot(root, key)
+        if verify_removal is not None:
+            verify_removal()
+        shutil.rmtree(slot)
+    if verify_removal is not None:
+        verify_removal()
     staging.unlink(missing_ok=True)
 
 
@@ -303,7 +308,7 @@ def _close(worker):
         worker.stdout.close()
 
 
-def _start(root, record, probe):
+def _start(root, record, probe, *, keep_config=False):
     config = record["config"]
     endpoint = _portal(config)
     slot = _slot(root, record["slot"])
@@ -327,7 +332,8 @@ def _start(root, record, probe):
         if json.loads(ready.get(timeout=60)) != {"ready": True}:
             raise InstallationError(_diagnosis(endpoint))
         _health(worker, endpoint, config)
-        _retry_access(path.unlink)
+        if not keep_config:
+            _retry_access(path.unlink)
         return worker
     except BaseException as exc:
         _close(worker)
@@ -449,11 +455,12 @@ class Supervisor:
                 inspect_config(_slot(self.root, proposed["slot"]), proposed["config"])
         self.close()
         try:
-            if verify_candidate is not None:
-                verify_candidate(candidate)
-            self.worker = _start(self.root, candidate["current"], candidate["probe"])
-            if verify_candidate is not None:
-                verify_candidate(candidate)
+            if verify_candidate is None:
+                self.worker = _start(self.root, candidate["current"], candidate["probe"])
+            else:
+                verify_candidate(candidate, started=False)
+                self.worker = _start(self.root, candidate["current"], candidate["probe"], keep_config=True)
+                verify_candidate(candidate, started=True)
             _commit(self.root, state, candidate)
             self.loaded = candidate
         except Exception as exc:
@@ -589,12 +596,13 @@ def _summary(root, state, running):
     }
 
 
-def _control(root, args, supervisor, *, plan=None, verify_candidate=None):
-    running = _running(root)
+def _control(root, args, supervisor, *, plan=None, verify_candidate=None, verify_cleanup=None):
+    # Local setup starts from an empty root with both installer locks held.
+    running = _running(root) if verify_cleanup is None else False
     pending = root / "request.json"
     if plan is not None and (not running or args.action != "update"):
         raise InstallationError("The SQL update requires its running supervisor.")
-    if not running:
+    if not running and verify_cleanup is None:
         pending.unlink(missing_ok=True)
         (root / "worker.json").unlink(missing_ok=True)
     if pending.exists():
@@ -603,7 +611,8 @@ def _control(root, args, supervisor, *, plan=None, verify_candidate=None):
     if installed == (args.action == "install"):
         raise InstallationError("Use install for a new root and update for an existing installation.")
     state = _state(root) if installed else None
-    _collect(root)
+    if verify_cleanup is None:
+        _collect(root)
     try:
         if args.action == "export":
             _write(args.config, state["current"]["config"])
@@ -634,9 +643,17 @@ def _control(root, args, supervisor, *, plan=None, verify_candidate=None):
                 raise InstallationError("Unexpected generation. Inspect current status.")
         return _summary(root, state, running)
     finally:
+        if verify_cleanup is not None:
+            supervisor.close()
+            verify_cleanup()
         if not pending.exists():
-            (root / "worker.json").unlink(missing_ok=True)
-            _collect(root)
+            if verify_cleanup is None:
+                (root / "worker.json").unlink(missing_ok=True)
+                _collect(root)
+            else:
+                _collect(root, verify_removal=verify_cleanup)
+                verify_cleanup()
+                (root / "worker.json").unlink(missing_ok=True)
 
 
 def execute(args):

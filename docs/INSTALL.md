@@ -171,8 +171,10 @@ service or automatic startup is configured. This is the same synthetic
 installation as `install --probe` below. It uses no operator data.
 
 Setup refuses an existing target. If a failed attempt can be fully verified
-and removed, you can reopen setup and try again. If setup is interrupted
-or reports that the folder needs review, keep its contents and use the
+and removed, you can reopen setup and try again. If the target's identity,
+protection or exclusive installer ownership can no longer be verified,
+setup stops its test portal and preserves the candidate and transaction
+record for review. Keep the folder and use the
 [installer inventory and removal procedure](UNINSTALL.md#remove-the-installation)
 before retrying. To check or start a successful installation again, use the
 [status and serve commands below](#check-the-packages-without-operator-data).
