@@ -398,8 +398,8 @@ def _bind(cursor, auth, catalog, ticket, proof):
     return cursor.fetchone()
 
 
-def admit(cursor, catalog, authority, token, clock, query, fulltext, action):
-    """Lock both generations, touch the session and copy matching revisions once."""
+def admit(cursor, catalog, authority, token, clock, query, fulltext, action, *, touch_activity=True):
+    """Lock both generations and copy matching revisions for the admitted session."""
     if catalog._identity == authority._identity:
         raise PermissionError("Separate stores required")
     if fulltext and catalog._runtime is None:
@@ -441,7 +441,7 @@ def admit(cursor, catalog, authority, token, clock, query, fulltext, action):
     issuer, revision = cursor.fetchone()
     if not issuer or type(revision) is not int or revision < 1:
         raise PermissionError()
-    if now - session["last"] > 1:
+    if touch_activity and now - session["last"] > 1:
         session["last"] = now
         cursor.execute(f"""
             UPDATE {auth}.dbo.craft_metadata

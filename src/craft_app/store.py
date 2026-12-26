@@ -145,10 +145,11 @@ class Store:
             return cursor.fetchone()[0]
 
     @contextmanager
-    def request(self, authority, token, *, action, query=None, fulltext=False, clock=None):
-        """Bind one bounded read to an independently authenticated request."""
+    def request(self, authority, token, *, action, query=None, fulltext=False, clock=None, touch_activity=True):
+        """Bind one bounded read, optionally leaving activity recording to the adapter."""
         from .search import request
-        with self._traffic(), request(self, authority, token, action, query, fulltext, clock) as active:
+        with self._traffic(), request(
+                self, authority, token, action, query, fulltext, clock, touch_activity=touch_activity) as active:
             yield active
 
     def _traffic(self):
