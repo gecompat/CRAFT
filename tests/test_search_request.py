@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from craft_app.search import definition_topic
 from craft_app.service import Catalog, PROFILES, Rights
 from craft_app.sql_search import PROJECT, needle, phrase, project
 from craft_app.store import Store
@@ -174,7 +175,7 @@ def _search_relevance(case, catalog, authority):
     catalog.commit(generation, previous)
 
 
-def _definition_relevance(case, catalog, authority, *, hybrid=False):
+def _definition_relevance(case, catalog, authority, *, term="rockfall", hybrid=False):
     class Model:
         def encode(self, texts, profile, *, query=False):
             return [_embedding(profile=profile)["vector"] for _ in texts]
@@ -189,19 +190,28 @@ def _definition_relevance(case, catalog, authority, *, hybrid=False):
         return doc
 
     items = {
-        "cliff": item("cliff", "A", 0.89, ["Rockfall", "modelling estimates where fragments will land."]),
-        "quarry": item("quarry", "B", 0.88, ["Rockfall modeling guides placement of catch fences."]),
+        "cliff": item("cliff", "A", 0.89, [term, "modelling estimates where fragments will land."]),
+        "quarry": item("quarry", "B", 0.88, [f"{term} modeling guides placement of catch fences."]),
+        "spaced": item("spaced", "B", 0.85, [
+            f"{term} remains difficult to predict when rain changes the stability of steep ground and loose "
+            "fragments strike the slopes below the old quarry. Numerical modelling estimates the runout."
+        ]),
         "paraphrase": item("paraphrase", "B", 0.94, ["Simulate the paths of boulders that break from cliffs."]),
         "slope": item("slope", "A", 0.95, ["Assess drainage and groundwater in unstable slopes."]),
         "fence": item("fence", "B", 0.96, ["Inspect hardware on installed protective fences."]),
-        "block": item("block", "A", 0.93, ["Rockfall", "", "Modeling soil saturation"]),
-        "word": item("word", "B", 0.91, ["The rockfall modeling_tool logs daily inspections."]),
+        "block": item("block", "A", 0.93, [term, "", "Modeling soil saturation"]),
+        "word": item("word", "B", 0.91, [f"The {term} modeling_tool logs daily inspections."]),
+        "prefixed": item("prefixed", "A", 0.96, [f"Bed{term} is a test label for modeling worker shifts."]),
+        "homonym": item("homonym", "B", 0.97, ["Modeling worker shifts can improve warehouse staffing."]),
+        "cross-page": item("cross-page", "A", 0.98, [f"Warning: {term} closes the road."]),
         "context": item("context", "A", 0.92, ["Quarry activity is restricted during nesting season."],
-                        context="Rockfall modeling\n"),
-        "private": item("private", "B", 0.99, ["Rockfall modeling"]),
-        "below": item("below", "A", 0.80, ["Rockfall modelling"]),
+                        context=f"{term} modeling\n"),
+        "private": item("private", "B", 0.99, [f"{term} modeling"]),
+        "below": item("below", "A", 0.80, [f"{term} modelling"]),
     }
-    items["context"]["file"] = "Rockfall modeling.pdf"
+    [next_page] = item("cross-page-next", "A", 0.97, ["Modeling catch fence performance takes time."])["pages"]
+    items["cross-page"]["pages"].append(dict(next_page, page=2))
+    items["context"]["file"] = f"{term} modeling.pdf"
     labels = set(items) - {"private"}
     rights = Rights(authority)
     rights.change("definition-reader", sorted(labels))
@@ -214,26 +224,29 @@ def _definition_relevance(case, catalog, authority, *, hybrid=False):
         def hits(query, mode="semantic"):
             return search.search(token, query, mode)["hits"]
 
-        baseline = hits("rockfall modeling")
+        literal = f"{term} modeling"
+        definition = f"Was ist {term.title()} Modelling?"
+        baseline = hits(literal)
         baseline_ids = [hit["document"] for hit in baseline]
-        case.assertCountEqual(baseline_ids, labels - {"below"})
+        case.assertCountEqual(baseline_ids, [*(labels - {"below"}), "cross-page"])
         topic_ids = {"cliff", "quarry"}
+        word_ids = {"spaced", "block"}
         expected = [hit for hit in baseline if hit["document"] in topic_ids]
-        expected.extend(hit for hit in baseline if hit["document"] not in topic_ids)
+        expected.extend(hit for hit in baseline if hit["document"] in word_ids)
+        expected.extend(hit for hit in baseline if hit["document"] not in topic_ids | word_ids)
         case.assertNotEqual(baseline, expected)
-        for query in ("Was ist Rockfall Modelling?", "What is \"rockfall modeling\"?",
-                      "What does rockfall modelling mean?"):
+        for query in (definition, f'What is "{literal}"?', f"What does {term} modelling mean?"):
             with case.subTest(query=query):
                 # The same public fields, scores, and pages remain available.
                 case.assertEqual(hits(query), expected)
-        for query in ("Where is rockfall modeling?", "What is rockfall?", "What is a fence or a net?"):
+        for query in (f"Where is {literal}?", f"What is {term}?", "What is a fence or a net?"):
             case.assertEqual(hits(query), baseline)
-        case.assertEqual(hits("Was ist Rockfall Modelling?", "exact"), [])
+        case.assertEqual(hits(definition, "exact"), [])
         if hybrid:
-            case.assertEqual(hits("Was ist Rockfall Modelling?", "hybrid"), baseline)
+            case.assertEqual(hits(definition, "hybrid"), baseline)
         rights.change("definition-reader", sorted(labels - {"quarry"}))
-        case.assertEqual(hits("Was ist Rockfall Modelling?"), hits("rockfall modeling"))
-        case.assertIn("cliff", {hit["document"] for hit in hits("Was ist Rockfall Modelling?")})
+        case.assertEqual(hits(definition), hits(literal))
+        case.assertIn("cliff", {hit["document"] for hit in hits(definition)})
     catalog.commit(generation, previous)
 
 
@@ -244,8 +257,14 @@ class RequestTests(TestCase):
     def test_search_relevance(self):
         _search_relevance(self, Store(), Store())
 
-    def test_definitions_prioritize_authorized_page_phrases(self):
+    def test_definitions_prioritize_authorized_page_phrases_and_words(self):
         _definition_relevance(self, Store(), Store(), hybrid=True)
+        _definition_relevance(self, Store(), Store(), term="rock-fall")
+
+    def test_definition_word_groups_deduplicate_spelling_variants(self):
+        self.assertEqual(definition_topic("What is modeling modelling?").word_groups, ())
+        topic = definition_topic("What is rock-fall modelling modeling?")
+        self.assertEqual(topic.word_groups, ((needle("rock-fall"),), (needle("modeling"), needle("modelling"))))
 
     def test_phrase_markers_match_the_shared_boundaries(self):
         blocks = ["unit-17 example", "alpha", "", "end"]
@@ -305,6 +324,7 @@ def exercise_sql(connect_catalog, connect_authority):
     _contract(case, catalog, authority, sql=True)
     _search_relevance(case, catalog, authority)
     _definition_relevance(case, catalog, authority, hybrid=True)
+    _definition_relevance(case, catalog, authority, term="rock-fall")
     rights = Rights(authority)
     rights.policy("reader")
     rights.change("second", [])

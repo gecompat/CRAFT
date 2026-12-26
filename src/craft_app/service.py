@@ -21,7 +21,7 @@ from craft_shared.governor import Governor
 from craft_shared.policy import Route, Limits, Policy, Step
 from craft_shared.request import RequestScope
 from .authority import identifier, identifiers, require_active_actor, resolve_session, window
-from .search import PROFILES, definition_topic
+from .search import PROFILES, TopicPriority, definition_topic
 from .store import dump_snapshot, read_snapshot
 
 
@@ -472,14 +472,14 @@ class Catalog:
     def _search(self, token, query, mode, *, kind, budget=None):
         if mode not in ("exact", "semantic", "hybrid") or not query.strip() or len(query) > 1024:
             raise ValueError("Invalid search")
-        topic = definition_topic(query) if mode == "semantic" else ()
+        topic = definition_topic(query) if mode == "semantic" else None
         with self.db.request(self.rights.store, token, action="search", query=query,
                              fulltext=mode == "hybrid") as request:
             self.checkpoint("after_scope")
             profiles = set(request.profiles)
             selected = profiles & self.available & self.allowed_profiles
             rankings = []
-            topic_anchors = set()
+            topic_priority = {}
             if mode != "semantic":
                 rankings.append(request.exact())
             if mode == "hybrid":
@@ -491,7 +491,7 @@ class Catalog:
                     question = self._encode(query, profile, True, kind=kind, budget=budget)
                     if topic:
                         ranking, matched = request.semantic_topic(profile, question, topic)
-                        topic_anchors.update(matched)
+                        topic_priority.update(matched)
                     else:
                         ranking = request.semantic(profile, question)
                     rankings.append(ranking)
@@ -526,11 +526,11 @@ class Catalog:
             hit.update(score=scores[page["anchor"]], summary=page["text"].splitlines()[-1][:160],
                        summary_origin="machine-extracted")
             hits.append(hit)
-        # A single occurrence can be incidental. Corroborated phrases take
-        # priority without discarding paraphrases or changing their scores.
-        if len(topic_anchors) < 2:
-            topic_anchors.clear()
-        hits.sort(key=lambda hit: (hit["anchor"] not in topic_anchors,
+        # Two phrase matches must corroborate the topic before either
+        # priority group can change the order of the semantic hits.
+        if sum(priority == TopicPriority.PHRASE for priority in topic_priority.values()) < 2:
+            topic_priority.clear()
+        hits.sort(key=lambda hit: (-topic_priority.get(hit["anchor"], 0),
                                   -hit["score"], -tie_scores.get(hit["anchor"], 0), hit["anchor"]))
         self.checkpoint("before_output")
         if budget:

@@ -2,12 +2,14 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from enum import IntEnum
 from hashlib import sha256
 from itertools import product
 import json
 import math
 import re
 import time
+from typing import NamedTuple
 from uuid import uuid4
 
 from .authority import resolve_session
@@ -32,13 +34,23 @@ _COORDINATORS = {"and", "or", "und", "oder", "vs", "versus"}
 _SPELLINGS = {"modeling": ("modeling", "modelling"), "modelling": ("modeling", "modelling")}
 
 
-def definition_topic(query):
-    """Return exact phrase keys for a short, explicit definition question."""
+class TopicPriority(IntEnum):
+    WORDS = 1
+    PHRASE = 2
+
+
+class DefinitionTopic(NamedTuple):
+    phrases: tuple[str, ...]
+    word_groups: tuple[tuple[str, ...], ...]
+
+
+def definition_topic(query: str) -> DefinitionTopic | None:
+    """Return whole-phrase and whole-word keys for an explicit definition."""
     if len(query) > 160:
-        return ()
+        return None
     match = _DEFINITION.fullmatch(_normalized(query).removesuffix("?").rstrip())
     if not match:
-        return ()
+        return None
     term = match["term"] or match["meaning"]
     first, separator, rest = term.partition(" ")
     if separator and first in _ARTICLES:
@@ -49,9 +61,15 @@ def definition_topic(query):
     tokens = term.split()
     if (not 2 <= len(tokens) <= 5 or _COORDINATORS.intersection(tokens)
             or not all(_TERM_WORD.fullmatch(token) for token in tokens)):
-        return ()
-    return tuple(needle(" ".join(variant))
-                 for variant in product(*(_SPELLINGS.get(token, (token,)) for token in tokens)))
+        return None
+    spellings = tuple(_SPELLINGS.get(token, (token,)) for token in tokens)
+    phrases = tuple(needle(" ".join(variant)) for variant in product(*spellings))
+    groups = tuple(dict.fromkeys(spellings))
+    # Repeating the same word or alternating spellings does not make a
+    # single word sufficient for the second priority group.
+    word_groups = (tuple(tuple(needle(word) for word in group) for group in groups)
+                   if len(groups) > 1 else ())
+    return DefinitionTopic(phrases, word_groups)
 
 
 def _vector(value):
@@ -166,11 +184,14 @@ class MemoryRequest(Request):
 
     def semantic_topic(self, profile, question, topic):
         ranking = self.semantic(profile, question)
-        matched = set()
+        matched = {}
         for anchor in ranking:
             key = phrase_key(self.pages[anchor][2]["blocks"])
-            if any(term in key for term in topic):
-                matched.add(anchor)
+            if any(phrase in key for phrase in topic.phrases):
+                matched[anchor] = TopicPriority.PHRASE
+            elif topic.word_groups and all(any(word in key for word in group)
+                                           for group in topic.word_groups):
+                matched[anchor] = TopicPriority.WORDS
         return ranking, matched
 
     def _page(self, anchor):
@@ -212,11 +233,19 @@ _SEMANTIC_TOPIC = f"""
     DECLARE @query vector(384)=CAST(%s AS vector(384));
     WITH ranked AS (
         SELECT TOP (100) anchor,d.distance,phrase {_SEMANTIC_FROM}
+    ), word_groups AS (
+        SELECT value FROM OPENJSON(%s)
     )
     SELECT anchor,CASE WHEN EXISTS (
         SELECT 1 FROM OPENJSON(%s) t
         WHERE CHARINDEX(t.value,ranked.phrase COLLATE Latin1_General_100_BIN2)>0
-    ) THEN 1 ELSE 0 END
+    ) THEN {TopicPriority.PHRASE.value}
+    WHEN EXISTS (SELECT 1 FROM word_groups) AND NOT EXISTS (
+        SELECT 1 FROM word_groups g WHERE NOT EXISTS (
+            SELECT 1 FROM OPENJSON(g.value) w
+            WHERE CHARINDEX(w.value,ranked.phrase COLLATE Latin1_General_100_BIN2)>0
+        )
+    ) THEN {TopicPriority.WORDS.value} ELSE 0 END
     FROM ranked ORDER BY distance,anchor DESC;
 """
 
@@ -269,8 +298,10 @@ class SqlRequest(Request):
 
     def semantic_topic(self, profile, question, topic):
         params = self._semantic_params(profile, question)
-        rows = self._rows(_SEMANTIC_TOPIC, (*params, json.dumps(topic)))
-        return self._remember([anchor for anchor, _ in rows]), {anchor for anchor, matched in rows if matched}
+        rows = self._rows(_SEMANTIC_TOPIC, (*params, json.dumps(topic.word_groups), json.dumps(topic.phrases)))
+        return self._remember([anchor for anchor, _ in rows]), {
+            anchor: TopicPriority(priority) for anchor, priority in rows if priority
+        }
 
     def _pages(self, anchors):
         rows = self._rows("""
