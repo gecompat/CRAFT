@@ -40,8 +40,10 @@ def resolve_session(state, token, now):
         ticket = state["sessions"][sha256(token.encode()).hexdigest()]
         actor = identifier(ticket["actor"])
         require_active_actor(state, actor)
+        _, end = window(None, ticket.get("expires"))
         if not (0 <= now - ticket["last"] < SESSION_IDLE_SECONDS
-                and 0 <= now - ticket["start"] < SESSION_MAX_SECONDS):
+                and 0 <= now - ticket["start"] < SESSION_MAX_SECONDS
+                and (end is None or now < end)):
             raise PermissionError()
         allowed = identifiers(state["grants"][actor])
         for group in identifiers(state.get("memberships", {}).get(actor, [])):
