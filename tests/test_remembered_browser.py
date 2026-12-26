@@ -183,6 +183,16 @@ class RememberedBrowserTests(unittest.TestCase):
         self.assertNotIn("remembered_browsers", self.store.load()[1])
         self.assertEqual(self.store.load()[1]["sessions"], {})
 
+    def test_explicit_signout_preserves_local_launcher_signout_rule(self):
+        launcher = LocalAccounts(self.rights, verified_os_identity=lambda: ("synthetic", "subject"))
+        launcher.link_os("test-reader", _PASSWORD)
+        self.enroll()
+        self.assertTrue(self.browser.sign_out(self.token, scope=_SCOPE))
+        with self.assertRaises(PermissionError):
+            launcher.sign_in_from_os()
+        with self.assertRaises(PermissionError):
+            self.sequence()
+
     def test_confirmed_signout_revokes_a_concurrently_resumed_session(self):
         self.enroll()
         new = []

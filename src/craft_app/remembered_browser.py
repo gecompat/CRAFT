@@ -297,7 +297,8 @@ class RememberedBrowsers:
             issuer, actor, ticket, target = confirmed
             if state.get("issuer") != issuer:
                 raise PermissionError(_DENIED)
+            ended = self._rights._end_session(state, ticket)
             revoked = self._revoke_owned(state, issuer, actor, target, scope)
-            return self._rights._end_session(state, ticket) or revoked, None
+            return ended or revoked, None
 
         return self._change(end)
