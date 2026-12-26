@@ -142,6 +142,12 @@ def needle(query):
     return key
 
 
+def phrase_key(blocks):
+    # Keep empty blocks and reserved markers as hard boundaries.
+    text = " ".join(_normalized(block) for block in blocks)
+    return "\x03".join(phrase(part) for part in re.split(r"  |[\x00-\x03]", text))
+
+
 def words(query):
     # Quote a literal word sequence. No caller-supplied full-text expression.
     return " ".join(re.findall(r"[^\W_]+", query, flags=re.UNICODE))
@@ -162,16 +168,12 @@ def project(cursor, generation, state):
             if item.get("online") is not True or label in state.get("deleted", ()):
                 continue
             for page in item.get("pages", ()):
-                blocks = " ".join(_normalized(x) for x in page["blocks"])
-                # Imported evidence can contain reserved markers. Keep them as
-                # hard phrase boundaries in the key and preserve the source text.
-                key = "\x03".join(phrase(x) for x in re.split(r"  |[\x00-\x03]", blocks))
                 row = dict(document=_bounded(label, 400), filename=item["file"],
                            revision=_bounded(item["revision"], 128), page=page["page"],
                            anchor=_bounded(page["anchor"], 256), profile=_bounded(item["profile"], 128),
                            space=_bounded(page["embedding"]["profile"], 256),
                            embedding=page["embedding"]["vector"], evidence=page["evidence"],
-                           passage=page["text"], phrase=key)
+                           passage=page["text"], phrase=phrase_key(page["blocks"]))
                 row["fingerprint"] = sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
                 rows.append(row)
     cursor.execute(PROJECT, (json.dumps(rows, ensure_ascii=False, allow_nan=False,

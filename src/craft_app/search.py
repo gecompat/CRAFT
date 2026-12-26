@@ -3,13 +3,15 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
+from itertools import product
 import json
 import math
+import re
 import time
 from uuid import uuid4
 
 from .authority import resolve_session
-from .sql_search import _database, admit, needle, words
+from .sql_search import _database, _normalized, admit, needle, phrase_key, words
 from .store import _decode, _encode
 
 _LIMIT = 100
@@ -20,6 +22,36 @@ PROFILES = {"A": "e5-small-fd1525a9:prefix-v1:mean:384:cos:v1",
 # B reverses the coordinates of the same E5 embeddings, preserving cosine.
 _MIN_SEMANTIC_COSINE = 0.81
 _CALIBRATED_COSINE = {PROFILES["A"]: _MIN_SEMANTIC_COSINE, PROFILES["B"]: _MIN_SEMANTIC_COSINE}
+_DEFINITION = re.compile(
+    r"(?:was (?:ist|sind|bedeutet|bedeuten|versteht man unter)|what (?:is|are)) (?P<term>.+)"
+    r"|what does (?P<meaning>.+) mean"
+)
+_TERM_WORD = re.compile(r"[^\W\d_][^\W_]*(?:-[^\W_]+)*")
+_ARTICLES = {"a", "an", "the", "der", "die", "das", "ein", "eine", "einen"}
+_COORDINATORS = {"and", "or", "und", "oder", "vs", "versus"}
+_SPELLINGS = {"modeling": ("modeling", "modelling"), "modelling": ("modeling", "modelling")}
+
+
+def definition_topic(query):
+    """Return exact phrase keys for a short, explicit definition question."""
+    if len(query) > 160:
+        return ()
+    match = _DEFINITION.fullmatch(_normalized(query).removesuffix("?").rstrip())
+    if not match:
+        return ()
+    term = match["term"] or match["meaning"]
+    first, separator, rest = term.partition(" ")
+    if separator and first in _ARTICLES:
+        term = rest
+    quotes = {'"': '"', "'": "'", "“": "”", "„": "“"}
+    if len(term) > 1 and quotes.get(term[0]) == term[-1]:
+        term = term[1:-1]
+    tokens = term.split()
+    if (not 2 <= len(tokens) <= 5 or _COORDINATORS.intersection(tokens)
+            or not all(_TERM_WORD.fullmatch(token) for token in tokens)):
+        return ()
+    return tuple(needle(" ".join(variant))
+                 for variant in product(*(_SPELLINGS.get(token, (token,)) for token in tokens)))
 
 
 def _vector(value):
@@ -129,8 +161,17 @@ class MemoryRequest(Request):
         vector, minimum = self._semantic_query(profile, question)
         scores = ((_cosine(vector, _vector(p["embedding"])), a)
                   for a, (_, item, p) in self.pages.items() if item["profile"] == profile)
-        relevant = sorted((entry for entry in scores if entry[0] >= minimum), reverse=True)
-        return self._remember([anchor for _, anchor in relevant[:_LIMIT]])
+        relevant = sorted((entry for entry in scores if entry[0] >= minimum), reverse=True)[:_LIMIT]
+        return self._remember([anchor for _, anchor in relevant])
+
+    def semantic_topic(self, profile, question, topic):
+        ranking = self.semantic(profile, question)
+        matched = set()
+        for anchor in ranking:
+            key = phrase_key(self.pages[anchor][2]["blocks"])
+            if any(term in key for term in topic):
+                matched.add(anchor)
+        return ranking, matched
 
     def _page(self, anchor):
         if anchor not in self.pages:
@@ -158,12 +199,25 @@ class MemoryRequest(Request):
         self.origins = {}
 
 
-SEMANTIC = """
-    DECLARE @query vector(384)=CAST(%s AS vector(384));
-    SELECT TOP (100) anchor FROM #Pages
+_SEMANTIC_FROM = """FROM #Pages
     CROSS APPLY (VALUES (VECTOR_DISTANCE('cosine',embedding,@query))) d(distance)
     WHERE profile=%s AND space=%s AND d.distance<=%s
-    ORDER BY d.distance,anchor DESC;
+    ORDER BY d.distance,anchor DESC
+"""
+SEMANTIC = f"""
+    DECLARE @query vector(384)=CAST(%s AS vector(384));
+    SELECT TOP (100) anchor {_SEMANTIC_FROM};
+"""
+_SEMANTIC_TOPIC = f"""
+    DECLARE @query vector(384)=CAST(%s AS vector(384));
+    WITH ranked AS (
+        SELECT TOP (100) anchor,d.distance,phrase {_SEMANTIC_FROM}
+    )
+    SELECT anchor,CASE WHEN EXISTS (
+        SELECT 1 FROM OPENJSON(%s) t
+        WHERE CHARINDEX(t.value,ranked.phrase COLLATE Latin1_General_100_BIN2)>0
+    ) THEN 1 ELSE 0 END
+    FROM ranked ORDER BY distance,anchor DESC;
 """
 
 
@@ -205,11 +259,18 @@ class SqlRequest(Request):
             SELECT TOP (100) anchor FROM #Pages WHERE lexical=1 ORDER BY anchor;
         """)])
 
-    def semantic(self, profile, question):
+    def _semantic_params(self, profile, question):
         vector, minimum = self._semantic_query(profile, question)
-        rows = self._rows(SEMANTIC, (json.dumps(vector, allow_nan=False), profile,
-                                    question["profile"], 1 - minimum))
-        return self._remember([row[0] for row in rows])
+        return json.dumps(vector, allow_nan=False), profile, question["profile"], 1 - minimum
+
+    def semantic(self, profile, question):
+        params = self._semantic_params(profile, question)
+        return self._remember([row[0] for row in self._rows(SEMANTIC, params)])
+
+    def semantic_topic(self, profile, question, topic):
+        params = self._semantic_params(profile, question)
+        rows = self._rows(_SEMANTIC_TOPIC, (*params, json.dumps(topic)))
+        return self._remember([anchor for anchor, _ in rows]), {anchor for anchor, matched in rows if matched}
 
     def _pages(self, anchors):
         rows = self._rows("""

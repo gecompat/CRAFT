@@ -128,6 +128,14 @@ enters semantic ranking. Unknown embedding spaces are rejected. The same
 rule applies to the semantic branch of hybrid search. Its literal branches
 still contribute independently. A completed search can return zero hits.
 
+For short English and German definition questions about a multiword term,
+semantic mode can prioritize pages that contain the contiguous term in their
+evidence. At least two accessible matches must already qualify for semantic
+retrieval. Matching honors page, word and block boundaries and recognizes
+`modeling` and `modelling` as spelling variants. Other semantic hits remain
+available in their usual relative order. Without corroborating pages, the
+order follows the regular semantic ranking.
+
 At this threshold the synthetic calibration retained 10 of 12 paraphrases
 and admitted 8 of 288 mismatched pairs. The independent German and English
 check retained 6 of 8 paraphrases, rejected every pair from the 12 unrelated
@@ -155,5 +163,5 @@ temporary login in the calling harness even on failure. Never run this
 against a shared database. The check covers a grant after login, overlapping
 memberships, denial, hidden high-scoring pages, profile isolation, validity
 boundaries, revision replacement, session expiry, a mismatched authority,
-and reuse of the same SQL connection after cancellation. Record results
-separately for Windows and Linux.
+phrase priority for definitions across profiles, and reuse of the same SQL
+connection after cancellation. Record results separately for Windows and Linux.

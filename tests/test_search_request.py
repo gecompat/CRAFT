@@ -174,12 +174,78 @@ def _search_relevance(case, catalog, authority):
     catalog.commit(generation, previous)
 
 
+def _definition_relevance(case, catalog, authority, *, hybrid=False):
+    class Model:
+        def encode(self, texts, profile, *, query=False):
+            return [_embedding(profile=profile)["vector"] for _ in texts]
+
+    def item(name, profile, score, blocks, *, context=""):
+        doc = _document(name, 1, True)
+        doc["profile"] = profile
+        vector = [score, (1 - score ** 2) ** 0.5] * 192
+        evidence = "\n".join(blocks)
+        doc["pages"][0].update(text=context + evidence, evidence=evidence, blocks=blocks, embedding={
+            "profile": PROFILES[profile], "vector": vector if profile == "A" else vector[::-1]})
+        return doc
+
+    items = {
+        "cliff": item("cliff", "A", 0.89, ["Rockfall", "modelling estimates where fragments will land."]),
+        "quarry": item("quarry", "B", 0.88, ["Rockfall modeling guides placement of catch fences."]),
+        "paraphrase": item("paraphrase", "B", 0.94, ["Simulate the paths of boulders that break from cliffs."]),
+        "slope": item("slope", "A", 0.95, ["Assess drainage and groundwater in unstable slopes."]),
+        "fence": item("fence", "B", 0.96, ["Inspect hardware on installed protective fences."]),
+        "block": item("block", "A", 0.93, ["Rockfall", "", "Modeling soil saturation"]),
+        "word": item("word", "B", 0.91, ["The rockfall modeling_tool logs daily inspections."]),
+        "context": item("context", "A", 0.92, ["Quarry activity is restricted during nesting season."],
+                        context="Rockfall modeling\n"),
+        "private": item("private", "B", 0.99, ["Rockfall modeling"]),
+        "below": item("below", "A", 0.80, ["Rockfall modelling"]),
+    }
+    items["context"]["file"] = "Rockfall modeling.pdf"
+    labels = set(items) - {"private"}
+    rights = Rights(authority)
+    rights.change("definition-reader", sorted(labels))
+    token = rights.issue("definition-reader")
+    generation, previous = catalog.load()
+    generation = catalog.commit(generation, {"items": {**previous.get("items", {}), **items}})
+    with TemporaryDirectory(prefix="search-definition-") as source:
+        search = Catalog(catalog, rights, source, Model())
+
+        def hits(query, mode="semantic"):
+            return search.search(token, query, mode)["hits"]
+
+        baseline = hits("rockfall modeling")
+        baseline_ids = [hit["document"] for hit in baseline]
+        case.assertCountEqual(baseline_ids, labels - {"below"})
+        topic_ids = {"cliff", "quarry"}
+        expected = [hit for hit in baseline if hit["document"] in topic_ids]
+        expected.extend(hit for hit in baseline if hit["document"] not in topic_ids)
+        case.assertNotEqual(baseline, expected)
+        for query in ("Was ist Rockfall Modelling?", "What is \"rockfall modeling\"?",
+                      "What does rockfall modelling mean?"):
+            with case.subTest(query=query):
+                # The same public fields, scores, and pages remain available.
+                case.assertEqual(hits(query), expected)
+        for query in ("Where is rockfall modeling?", "What is rockfall?", "What is a fence or a net?"):
+            case.assertEqual(hits(query), baseline)
+        case.assertEqual(hits("Was ist Rockfall Modelling?", "exact"), [])
+        if hybrid:
+            case.assertEqual(hits("Was ist Rockfall Modelling?", "hybrid"), baseline)
+        rights.change("definition-reader", sorted(labels - {"quarry"}))
+        case.assertEqual(hits("Was ist Rockfall Modelling?"), hits("rockfall modeling"))
+        case.assertIn("cliff", {hit["document"] for hit in hits("Was ist Rockfall Modelling?")})
+    catalog.commit(generation, previous)
+
+
 class RequestTests(TestCase):
     def test_memory_contract(self):
         _contract(self, Store(), Store(), sql=False)
 
     def test_search_relevance(self):
         _search_relevance(self, Store(), Store())
+
+    def test_definitions_prioritize_authorized_page_phrases(self):
+        _definition_relevance(self, Store(), Store(), hybrid=True)
 
     def test_phrase_markers_match_the_shared_boundaries(self):
         blocks = ["unit-17 example", "alpha", "", "end"]
@@ -238,6 +304,7 @@ def exercise_sql(connect_catalog, connect_authority):
     catalog, authority = Store(connect_catalog), Store(connect_authority)
     _contract(case, catalog, authority, sql=True)
     _search_relevance(case, catalog, authority)
+    _definition_relevance(case, catalog, authority, hybrid=True)
     rights = Rights(authority)
     rights.policy("reader")
     rights.change("second", [])
