@@ -8,7 +8,7 @@ from unittest.mock import patch
 from craft_app.accounts import LocalAccounts
 from craft_app.remembered_browser import RememberedBrowsers, invalidate_remembered_browsers
 from craft_app.service import Rights, _authority, digest
-from craft_app.store import CommitOutcomeUnknown, Store
+from craft_app.store import CommitOutcomeUnknown, StaleGeneration, Store
 
 
 _DEVICE = "a" * 32
@@ -215,6 +215,62 @@ class RememberedBrowserTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.rights.session(resumed)
         self.assertEqual(self.rights.session(independent)[0], self.actor)
+
+    def test_end_other_session_removes_grant_before_first_restart(self):
+        self.enroll()
+        current = self.accounts.sign_in("test-reader", _PASSWORD)
+        self.assertTrue(self.browser.revoke_session(current, self.token))
+        with self.assertRaises(PermissionError):
+            self.rights.session(self.token)
+        with self.assertRaises(PermissionError):
+            self.sequence()
+        self.assertEqual(self.rights.session(current)[0], self.actor)
+
+    def test_end_other_session_removes_concurrently_resumed_grant(self):
+        self.enroll()
+        current = self.accounts.sign_in("test-reader", _PASSWORD)
+        sequence = self.sequence()
+        commit = self.store.commit
+        resumed = []
+
+        def resume_then_commit(*args, **kwargs):
+            if not resumed:
+                with patch.object(self.store, "commit", commit):
+                    resumed.append(self.resume(sequence)[0])
+            return commit(*args, **kwargs)
+
+        with patch.object(self.store, "commit", side_effect=resume_then_commit):
+            self.assertTrue(self.browser.revoke_session(current, self.token))
+        with self.assertRaises(PermissionError):
+            self.rights.session(resumed[0])
+        self.assertNotIn("remembered_browsers", self.store.load()[1])
+        self.assertEqual(self.rights.session(current)[0], self.actor)
+
+    def test_end_all_other_sessions_preserves_only_current_grant(self):
+        self.enroll()
+        dormant = self.accounts.sign_in("test-reader", _PASSWORD)
+        self.browser.enroll(dormant, reference="1" * 32, scope="2" * 64, factor=_FACTOR,
+                            key_fingerprint="3" * 64, expires_at=40_800.0, verified_until=12_120.0)
+        self.rights.sign_out(dormant)  # An idle portal instance evicted this device's session.
+        other = self.accounts.sign_in("test-reader", _PASSWORD)
+        self.browser.enroll(other, reference="4" * 32, scope="5" * 64, factor=_FACTOR,
+                            key_fingerprint="6" * 64, expires_at=40_800.0, verified_until=12_120.0)
+        sequence = self.browser.sequence("4" * 32, scope="5" * 64, key_fingerprint="6" * 64)
+        generation, state = self.store.load()
+        invalidate_remembered_browsers(state, self.actor, keep_token=self.token)
+        resumed, _, _ = self.browser.resume("4" * 32, scope="5" * 64, key_fingerprint="6" * 64,
+                                            sequence=sequence, verified_until=self.now + 30,
+                                            check=lambda *_: _FACTOR)
+        with self.assertRaises(StaleGeneration):
+            self.store.commit(generation, state)
+        generation, state = self.store.load()
+        invalidate_remembered_browsers(state, self.actor, keep_token=self.token)
+        self.store.commit(generation, state)
+        self.assertEqual(set(self.store.load()[1]["remembered_browsers"]), {_DEVICE})
+        with self.assertRaises(PermissionError):
+            self.rights.session(resumed)
+        self.assertEqual(self.rights.session(self.token)[0], self.actor)
+        self.assertEqual(self.resume(self.sequence())[1], self.now)
 
     def test_credential_change_and_block_cannot_revive_remembered_browser(self):
         self.enroll()

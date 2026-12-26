@@ -58,11 +58,21 @@ def _revoke(state, records, reference):
     _drop_sessions(state, reference)
 
 
-def invalidate_remembered_browsers(state, actor):
-    """Use in the same authority write as a credential or factor change."""
+def invalidate_remembered_browsers(state, actor, *, keep_token=None):
+    """Revoke the actor's grants in an authority write.
+
+    When ending all other sessions, the trusted adapter may pass the current
+    session only after authenticating it against this same state.
+    """
+    keep = None
+    if keep_token is not None:
+        session = state.get("sessions", {}).get(digest(keep_token.encode()))
+        if not session or session["actor"] != actor:
+            raise PermissionError(_DENIED)
+        keep = session.get(_REFERENCE)
     records = _grants(state)
     for reference, record in list(records.items()):
-        if record["actor"] == actor:
+        if record["actor"] == actor and reference != keep:
             _revoke(state, records, reference)
 
 
@@ -230,6 +240,29 @@ class RememberedBrowsers:
         def revoke(state, now):
             issuer, actor, _, _ = self._session(state, token, now)
             return self._revoke_owned(state, issuer, actor, reference, scope), None
+
+        return self._change(revoke)
+
+    def revoke_session(self, token, target):
+        """End another own session and its grant in the same authority write."""
+        confirmed = None
+
+        def revoke(state, now):
+            nonlocal confirmed
+            issuer, actor, current, _ = self._session(state, token, now)
+            if confirmed is None:
+                other_issuer, other_actor, ticket, session = self._session(state, target, now)
+                if (other_issuer, other_actor) != (issuer, actor) or ticket == current:
+                    raise PermissionError(_DENIED)
+                reference = session.get(_REFERENCE)
+                record = _grants(state).get(reference)
+                confirmed = issuer, actor, ticket, reference, record["scope"] if record else None
+            owner_issuer, owner_actor, ticket, reference, scope = confirmed
+            if (owner_issuer, owner_actor) != (issuer, actor):
+                raise PermissionError(_DENIED)
+            revoked = self._revoke_owned(state, issuer, actor, reference, scope)
+            removed = state["sessions"].pop(ticket, None) is not None
+            return revoked or removed, None
 
         return self._change(revoke)
 
