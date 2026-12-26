@@ -14,6 +14,7 @@ from .authority import (
 )
 from .creation_confirmation import UserCreationBinding, UserCreationChallenge, VerifiedFactorEvent
 from .os_identity import native_os_identity, native_recovery_host
+from .remembered_browser import invalidate_remembered_browsers
 from .service import _authority, digest
 from .store import CommitNotApplied, CommitWindowClosed, StaleGeneration
 
@@ -540,6 +541,7 @@ class LocalAccounts:
 
     @staticmethod
     def _revoke_account_sessions(state, actor):
+        invalidate_remembered_browsers(state, actor)
         sessions = state.get("sessions", {})
         for ticket in [ticket for ticket, session in sessions.items() if session["actor"] == actor]:
             del sessions[ticket]
@@ -656,6 +658,7 @@ class LocalAccounts:
                 if not adopt_legacy_admin or any(
                         entry.get("administrator") is True for entry in accounts.values()):
                     raise PermissionError("Confirmed local administrator required")
+                invalidate_remembered_browsers(state, actor)
                 account["administrator"] = True
             if state.get("local_recovery_host", host) != host:
                 raise PermissionError("Recovery is bound to another installation host")
