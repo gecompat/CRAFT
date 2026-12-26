@@ -132,9 +132,12 @@ For short English and German definition questions about a multiword term,
 semantic mode can prioritize pages that contain the contiguous term in their
 evidence. At least two accessible matches must already qualify for semantic
 retrieval. Matching honors page, word and block boundaries and recognizes
-`modeling` and `modelling` as spelling variants. Other semantic hits remain
-available in their usual relative order. Without corroborating pages, the
-order follows the regular semantic ranking.
+`modeling` and `modelling` as spelling variants. With that corroboration,
+pages containing every distinct word of the term also receive priority,
+after the contiguous phrase matches. The words must appear on the same
+page. All semantic hits remain available, with their usual relative order
+within each group. Without corroborating pages, the order follows the
+regular semantic ranking.
 
 At this threshold the synthetic calibration retained 10 of 12 paraphrases
 and admitted 8 of 288 mismatched pairs. The independent German and English
