@@ -88,12 +88,13 @@ def _cosine(left, right):
 class Request:
     """A private, single-context read. A new action needs a new request."""
 
-    def __init__(self, action, query, fulltext):
+    def __init__(self, action, query, fulltext, *, touch_activity):
         self.request_id = uuid4().hex
         self._active = True
         self._action = action
         self._query = query
         self._fulltext = fulltext
+        self._touch_activity = touch_activity
         self._issued = set()
         self._spaces = {}
 
@@ -139,7 +140,7 @@ class MemoryRequest(Request):
             self.actor, labels, self.issuer, self.revision = resolve_session(state, token, now)
             self.cutoff = now
             session = state["sessions"][sha256(token.encode()).hexdigest()]
-            if now - session["last"] > 1:
+            if self._touch_activity and now - session["last"] > 1:
                 session["last"] = now
                 authority._row = (version + 1, _encode(state))
             snapshot = _decode(catalog._row[1])
@@ -254,7 +255,8 @@ class SqlRequest(Request):
     def bind(self, cursor, catalog, authority, token, clock):
         self.cursor = cursor
         self.actor, self.issuer, self.revision, self.cutoff = admit(
-            cursor, catalog, authority, token, clock, self._query, self._fulltext, self._action)
+            cursor, catalog, authority, token, clock, self._query, self._fulltext, self._action,
+            touch_activity=self._touch_activity)
         cursor.execute("CREATE TABLE #Binding(id char(32) PRIMARY KEY); "
                        "INSERT #Binding VALUES (%s);", (self.request_id,))
         if self._action == "search":
@@ -347,7 +349,9 @@ SET LOCK_TIMEOUT -1;
 
 
 @contextmanager
-def request(catalog, authority, token, action, query, fulltext, clock):
+def request(catalog, authority, token, action, query, fulltext, clock, *, touch_activity=True):
+    if type(touch_activity) is not bool:
+        raise TypeError("touch_activity must be a boolean")
     if (catalog is authority or action not in ("search", "open", "knowledge")
             or bool(catalog._connect) != bool(authority._connect)
             or (catalog._runtime, authority._runtime) not in ((None, None), ("catalog", "authority"))
@@ -358,7 +362,7 @@ def request(catalog, authority, token, action, query, fulltext, clock):
     if action != "search" and (query is not None or fulltext):
         raise ValueError("Unexpected search parameters")
     adapter = SqlRequest if catalog._connect else MemoryRequest
-    current = adapter(action, query, fulltext)
+    current = adapter(action, query, fulltext, touch_activity=touch_activity)
     marker = _current.set(current)
     try:
         if not catalog._connect:

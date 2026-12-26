@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from craft_app.mcp import InvalidArguments, invoke
 from craft_app.search import definition_topic
 from craft_app.service import Catalog, PROFILES, Rights
 from craft_app.sql_search import PROJECT, needle, phrase, project
@@ -127,6 +128,60 @@ def _contract(case, catalog, authority, *, sql):
     with case.assertRaises(PermissionError), catalog.request(
             authority, token, **query, clock=lambda: last + 900):
         case.fail("Expired session accepted")
+
+
+def _activity_contract(case, catalog, authority):
+    rights = Rights(authority)
+    rights.change("activity-reader", ["Activity"])
+    token = rights.issue("activity-reader")
+    ticket = sha256(token.encode()).hexdigest()
+    prior = authority.load()
+    issued = prior[1]["sessions"][ticket]["start"]
+    generation, snapshot = catalog.load()
+    catalog.commit(generation, {"items": {**snapshot.get("items", {}),
+                                        "Activity": _document("activity", 1, False)}})
+    search = {"action": "search", "query": "alpha"}
+    anchor = "activity-001"
+
+    with catalog.request(authority, token, **search, clock=lambda: issued + 10, touch_activity=False) as read:
+        case.assertIn(anchor, read.exact())
+    with catalog.request(authority, token, action="open", clock=lambda: issued + 11, touch_activity=False) as read:
+        case.assertEqual(read.open(anchor)["revision"], "v1")
+        with case.assertRaises(PermissionError):
+            read.open("missing-anchor")
+    with case.assertRaises(PermissionError), catalog.request(
+            authority, token, **search, clock=lambda: issued + 900, touch_activity=False):
+        case.fail("Read without activity accepted an idle session")
+    case.assertEqual(authority.load(), prior)
+
+    with catalog.request(authority, token, **search, clock=lambda: issued + 12) as read:
+        case.assertIn(anchor, read.exact())
+    with catalog.request(authority, token, action="open", clock=lambda: issued + 14) as read:
+        case.assertEqual(read.open(anchor)["revision"], "v1")
+    expected = dict(prior[1]["sessions"][ticket], last=issued + 14)
+    case.assertEqual(authority.load()[1]["sessions"][ticket], expected)
+
+    rights.change("activity-reader", [])
+    revoked = authority.load()
+    with catalog.request(authority, token, **search, clock=lambda: issued + 16, touch_activity=False) as read:
+        case.assertNotIn(anchor, read.exact())
+    with catalog.request(authority, token, action="open", clock=lambda: issued + 17, touch_activity=False) as read:
+        with case.assertRaises(PermissionError):
+            read.open(anchor)
+    case.assertEqual(authority.load(), revoked)
+    version, state = authority.load()
+    state["sessions"][ticket]["last"] = issued + 28_790
+    authority.commit(version, state)
+    near_end = authority.load()
+    with case.assertRaises(PermissionError), catalog.request(
+            authority, token, **search, clock=lambda: issued + 28_800, touch_activity=False):
+        case.fail("Read without activity accepted a session past its absolute limit")
+    case.assertEqual(authority.load(), near_end)
+    case.assertTrue(rights.sign_out(token))
+    with case.assertRaises(PermissionError), catalog.request(authority, token, **search, touch_activity=False):
+        case.fail("Read without activity accepted a signed-out session")
+    current, _ = catalog.load()
+    catalog.commit(current, snapshot)
 
 
 def _search_relevance(case, catalog, authority):
@@ -254,6 +309,25 @@ class RequestTests(TestCase):
     def test_memory_contract(self):
         _contract(self, Store(), Store(), sql=False)
 
+    def test_reads_can_preserve_idle_activity_without_changing_protection(self):
+        _activity_contract(self, Store(), Store())
+
+    def test_activity_policy_is_not_an_evidence_argument(self):
+        service = Mock()
+        with self.assertRaises(InvalidArguments):
+            invoke(service, "synthetic-ticket", "search", {"query": "alpha", "touch_activity": False})
+        with self.assertRaises(InvalidArguments):
+            invoke(service, "synthetic-ticket", "open", {"anchor": "activity-001", "touch_activity": False})
+        self.assertEqual(service.mock_calls, [])
+
+        invoke(service, "synthetic-ticket", "search", {"query": "alpha"})
+        service.search.assert_called_once_with("synthetic-ticket", "alpha", "hybrid")
+        service.reset_mock()
+        invoke(service, "synthetic-ticket", "search", {"query": "alpha"}, touch_activity=False)
+        service.search.assert_called_once_with("synthetic-ticket", "alpha", "hybrid", touch_activity=False)
+        invoke(service, "synthetic-ticket", "open", {"anchor": "activity-001"}, touch_activity=False)
+        service.open.assert_called_once_with("synthetic-ticket", "activity-001", touch_activity=False)
+
     def test_search_relevance(self):
         _search_relevance(self, Store(), Store())
 
@@ -322,6 +396,7 @@ def exercise_sql(connect_catalog, connect_authority):
             case.assertEqual(cursor.fetchone()[0], 0, "Expected empty databases")
     catalog, authority = Store(connect_catalog), Store(connect_authority)
     _contract(case, catalog, authority, sql=True)
+    _activity_contract(case, catalog, authority)
     _search_relevance(case, catalog, authority)
     _definition_relevance(case, catalog, authority, hybrid=True)
     _definition_relevance(case, catalog, authority, term="rock-fall")

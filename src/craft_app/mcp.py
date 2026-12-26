@@ -65,11 +65,15 @@ class InvalidArguments(ValueError):
     """The request did not match a public tool schema."""
 
 
-def invoke(service, token, name, args, *, checks=None):
-    """Both transports accept only evidence arguments, never a delegated identity."""
+def invoke(service, token, name, args, *, checks=None, touch_activity=True):
+    """Dispatch evidence arguments. Activity policy comes from the trusted caller."""
+    if type(touch_activity) is not bool:
+        raise TypeError("touch_activity must be a boolean")
     if not isinstance(args, dict) or not isinstance(name, str):
         raise InvalidArguments
     if name in KNOWLEDGE and callable(getattr(service, "knowledge_request", None)):
+        if not touch_activity:
+            raise InvalidArguments
         field = KNOWLEDGE[name][0]
         if args.keys() != ({field} if field else set()):
             raise InvalidArguments
@@ -92,6 +96,7 @@ def invoke(service, token, name, args, *, checks=None):
             raise PermissionError from None
     if name not in ("search", "open"):
         raise InvalidArguments
+    activity = {} if touch_activity else {"touch_activity": False}
     key = "query" if name == "search" else "anchor"
     value = args.get(key)
     if not isinstance(value, str) or not value.strip():
@@ -104,11 +109,11 @@ def invoke(service, token, name, args, *, checks=None):
         mode = args.get("mode", "hybrid")
         if args.keys() - {"query", "mode"} or mode not in MODES:
             raise InvalidArguments
-        return service.search(token, value, mode)
+        return service.search(token, value, mode, **activity)
     if args.keys() != {"anchor"}:
         raise InvalidArguments
     try:
-        return service.open(token, value)
+        return service.open(token, value, **activity)
     except (LookupError, ValueError, FileNotFoundError):
         raise PermissionError from None
 

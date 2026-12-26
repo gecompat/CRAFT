@@ -461,20 +461,20 @@ class Catalog:
 
     @measured
     @admitted
-    def search(self, token, query, mode="hybrid"):
-        return self._search(token, query, mode, kind="interactive")
+    def search(self, token, query, mode="hybrid", *, touch_activity=True):
+        return self._search(token, query, mode, kind="interactive", touch_activity=touch_activity)
 
     def _followup_search(self, token, query, budget):
         with _measure(self, "search_followup", budget.scope), self.db._traffic():
             budget.remaining()
             return self._search(token, query, "hybrid", kind="background", budget=budget)
 
-    def _search(self, token, query, mode, *, kind, budget=None):
+    def _search(self, token, query, mode, *, kind, budget=None, touch_activity=True):
         if mode not in ("exact", "semantic", "hybrid") or not query.strip() or len(query) > 1024:
             raise ValueError("Invalid search")
         topic = definition_topic(query) if mode == "semantic" else None
         with self.db.request(self.rights.store, token, action="search", query=query,
-                             fulltext=mode == "hybrid") as request:
+                             fulltext=mode == "hybrid", touch_activity=touch_activity) as request:
             self.checkpoint("after_scope")
             profiles = set(request.profiles)
             selected = profiles & self.available & self.allowed_profiles
@@ -541,10 +541,10 @@ class Catalog:
 
     @measured
     @admitted
-    def open(self, token, anchor):
+    def open(self, token, anchor, *, touch_activity=True):
         import pypdfium2 as pdfium
         from craft_shared.documents import _PDF_LOCK
-        with self.db.request(self.rights.store, token, action="open") as request:
+        with self.db.request(self.rights.store, token, action="open", touch_activity=touch_activity) as request:
             self.checkpoint("after_scope")
             page = request.open(anchor)
         try:
