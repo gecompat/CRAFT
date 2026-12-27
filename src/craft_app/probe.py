@@ -85,8 +85,9 @@ def run(command, query, mode="hybrid", *, env=None, anchor=None):
         if operation is None:
             return ("The local MCP session could not be established. The server response was incompatible. "
                     "Check the local server version and configuration before retrying.")
+        progress = "A search response was received. " if operation == "page opening" else ""
         return (f"The local MCP server returned an unusable response during {operation}. "
-                "Check the local server before submitting a new request.")
+                f"{progress}Check the local server before submitting a new request.")
 
     def request(number, method, params):
         nonlocal pending
@@ -132,7 +133,9 @@ def run(command, query, mode="hybrid", *, env=None, anchor=None):
                 or reply.get("id") != number or not isinstance(reply.get("result"), dict)):
             raise RuntimeError(invalid_reply())
         result = reply["result"]
-        if result.get("isError"):
+        if "isError" in result and type(result["isError"]) is not bool:
+            raise RuntimeError(invalid_reply())
+        if result.get("isError") is True:
             raise PermissionError("Unavailable.")
         return result
 
@@ -158,20 +161,32 @@ def run(command, query, mode="hybrid", *, env=None, anchor=None):
         operation = "search"
         search = request(3, "tools/call", {
             "name": "search", "arguments": {"query": query, "mode": mode},
-        })["structuredContent"]
-        if anchor is None and search["hits"]:
-            anchor = search["hits"][0]["anchor"]
+        }).get("structuredContent")
+        hits = search.get("hits") if isinstance(search, dict) else None
+        if not isinstance(hits, list) or not all(isinstance(hit, dict) for hit in hits):
+            raise RuntimeError(invalid_reply())
+        if anchor is None and hits:
+            anchor = hits[0].get("anchor")
+            if not isinstance(anchor, str) or not anchor.strip():
+                raise RuntimeError(invalid_reply())
+            try:
+                anchor.encode("utf-8")
+            except UnicodeError:
+                raise RuntimeError(invalid_reply()) from None
         opened = None
         if anchor is not None:
             operation = "page opening"
             result = request(4, "tools/call", {
                 "name": "open", "arguments": {"anchor": anchor},
             })
-            opened = result["structuredContent"]
-            images = [item["data"] for item in result["content"]
-                      if item["type"] == "image" and item["mimeType"] == "image/png"]
-            if len(images) != 1:
-                raise RuntimeError("Expected one page image.")
+            opened, content = result.get("structuredContent"), result.get("content")
+            if (not isinstance(opened, dict) or not isinstance(content, list)
+                    or not all(isinstance(item, dict) and isinstance(item.get("type"), str) for item in content)):
+                raise RuntimeError(invalid_reply())
+            images = [item.get("data") for item in content
+                      if item["type"] == "image" and item.get("mimeType") == "image/png"]
+            if len(images) != 1 or not isinstance(images[0], str) or not images[0].strip():
+                raise RuntimeError(invalid_reply())
             opened["image"] = images[0]
     finally:
         stopped = _stop(process)

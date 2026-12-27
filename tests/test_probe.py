@@ -1,5 +1,6 @@
 """Verify reference-client failure handling with isolated local process pipes."""
 
+import json
 import os
 import subprocess
 import sys
@@ -21,7 +22,8 @@ import time
 
 from craft_app import mcp
 
-scenario, audit = sys.argv[1:]
+scenario, audit = sys.argv[1:3]
+tool_results = json.loads(sys.argv[3]) if scenario == "tool-results" else {}
 print("synthetic private detail", file=sys.stderr, flush=True)
 
 def record(event):
@@ -37,6 +39,10 @@ for line in sys.stdin.buffer:
     method = request["method"]
     record(method)
     if method == "tools/call":
+        if scenario == "tool-results":
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                              "result": tool_results[request["params"]["name"]]}), flush=True)
+            continue
         if scenario == "drop":
             sys.exit(7)
         if scenario == "timeout":
@@ -80,19 +86,22 @@ class ProbeProcessTests(unittest.TestCase):
         self.processes.append(process)
         return process
 
-    def run_child(self, scenario):
+    def run_child(self, scenario, *, results=None):
         interpreter = Path(sys.executable)
         if os.name == "nt" and sys.prefix != sys.base_prefix:
             # Use the real child process so a Windows venv launcher holds no pipe handles.
             interpreter = Path(sys.base_prefix) / interpreter.name
         command = [interpreter, "-B", "-c", _CHILD, scenario, str(self.audit)]
+        if results is not None:
+            command.append(json.dumps(results))
         source = str(Path(probe.__file__).resolve().parents[1])
         env = dict(os.environ, PYTHONPATH=source)
         with patch.object(probe.subprocess, "Popen", side_effect=self.start):
-            probe.run(command, "synthetic query", env=env)
+            return probe.run(command, "synthetic query", env=env)
 
-    def assert_reaped(self, expected_exit=None):
-        process, = self.processes
+    def assert_reaped(self, expected_exit=None, *, process=None):
+        if process is None:
+            process, = self.processes
         self.assertIsNotNone(process.poll())
         if expected_exit is not None:
             self.assertEqual(process.returncode, expected_exit)
@@ -101,6 +110,68 @@ class ProbeProcessTests(unittest.TestCase):
 
     def events(self):
         return self.audit.read_text(encoding="ascii").splitlines()
+
+    def test_unusable_search_success_reply_never_opens_or_leaks_fields(self):
+        private = "synthetic private response detail"
+        cases = {
+            "missing_result": {},
+            "wrong_result_type": {"structuredContent": private},
+            "wrong_hits_type": {"structuredContent": {"hits": {"anchor": private}}},
+            "wrong_hit_type": {"structuredContent": {"hits": [private]}},
+            "missing_anchor": {"structuredContent": {"hits": [{"text": private}]}},
+            "wrong_anchor_type": {"structuredContent": {"hits": [{"anchor": {"text": private}}]}},
+            "empty_anchor": {"structuredContent": {"hits": [{"anchor": " "}]}},
+            "unencodable_anchor": {"structuredContent": {"hits": [{"anchor": "\ud800"}]}},
+            "wrong_error_flag": {"isError": private, "structuredContent": {"hits": []}},
+        }
+        for label, reply in cases.items():
+            with self.subTest(label=label):
+                self.audit = self.audit.with_name(label + ".txt")
+                started = len(self.processes)
+                guidance = "unusable response during search.*Check the local server"
+                with self.assertRaisesRegex(RuntimeError, guidance) as failure:
+                    self.run_child("tool-results", results={"search": reply})
+                self.assertNotIn(private, str(failure.exception))
+                self.assertEqual(self.events(), _SETUP + ["tools/call"])
+                process, = self.processes[started:]
+                self.assert_reaped(0, process=process)
+
+    def test_unusable_open_success_reply_preserves_safe_search_progress(self):
+        private = "synthetic private response detail"
+        search = {"structuredContent": {"hits": [{"anchor": "reference", "text": private}], "partial": True}}
+        png = {"type": "image", "mimeType": "image/png", "data": "synthetic-encoded-image"}
+        cases = {
+            "missing_open_result": {"content": [png]},
+            "wrong_open_result_type": {"structuredContent": private, "content": [png]},
+            "missing_content": {"structuredContent": {}},
+            "wrong_content_type": {"structuredContent": {}, "content": private},
+            "wrong_content_item": {"structuredContent": {}, "content": [private, png]},
+            "missing_image": {"structuredContent": {}, "content": [{"type": "text", "text": private}]},
+            "missing_image_data": {"structuredContent": {}, "content": [{"type": "image", "mimeType": "image/png"}]},
+            "wrong_image_data_type": {"structuredContent": {}, "content": [png | {"data": {"text": private}}]},
+            "empty_image_data": {"structuredContent": {}, "content": [png | {"data": " "}]},
+            "duplicate_png": {"structuredContent": {}, "content": [png, png]},
+        }
+        for label, reply in cases.items():
+            with self.subTest(label=label):
+                self.audit = self.audit.with_name(label + ".txt")
+                started = len(self.processes)
+                guidance = "unusable response during page opening.*search response was received"
+                with self.assertRaisesRegex(RuntimeError, guidance) as failure:
+                    self.run_child("tool-results", results={"search": search, "open": reply})
+                self.assertNotIn(private, str(failure.exception))
+                self.assertEqual(self.events(), _SETUP + ["tools/call", "tools/call"])
+                process, = self.processes[started:]
+                self.assert_reaped(0, process=process)
+
+    def test_unavailable_open_reply_remains_neutral_without_inspecting_its_content(self):
+        report = {"hits": [{"anchor": "reference"}], "partial": True}
+        missing_or_hidden = {"isError": True, "content": [{"type": "text", "text": "synthetic private detail"}]}
+        with self.assertRaises(PermissionError) as failure:
+            self.run_child("tool-results", results={"search": {"structuredContent": report}, "open": missing_or_hidden})
+        self.assertEqual(str(failure.exception), "Unavailable.")
+        self.assertEqual(self.events(), _SETUP + ["tools/call", "tools/call"])
+        self.assert_reaped(0)
 
     def test_missing_executable_has_safe_launch_error(self):
         missing = self.audit.parent / "synthetic private executable"

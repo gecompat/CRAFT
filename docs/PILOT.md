@@ -176,8 +176,10 @@ request by its JSON-RPC ID where available. There is no MCP diagnostic tool.
 A missing diagnostic or failing sink leaves the client outcome unchanged.
 
 The local Python reference client, `craft_app.probe.run`, distinguishes
-session setup failures, lost connections and reply timeouts. If it reports
-uncertain delivery, check the local server before submitting a new request.
+session setup failures, lost connections, reply timeouts and unusable
+responses. If it reports uncertain delivery or an unusable response,
+check the local server before submitting a new request. An unusable response
+when opening a page also reports that a search response was received.
 The client sends each request once.
 
 For the optional exact-first Python workflow, see the
