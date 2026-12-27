@@ -1,11 +1,13 @@
 """Use real CRAFT grants and a registered synthetic archive for area preview."""
 
+from contextlib import contextmanager
 import importlib.util
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from craft_app.archive import ArchiveUnavailable
 from craft_shared.request import RequestScope
@@ -13,8 +15,9 @@ from craft_shared.request import RequestScope
 from test_archive_handoff import Fixture
 
 if importlib.util.find_spec("craft_archive"):
-    from craft_app.archive_inventory import CatalogPreviewBinding
+    from craft_app.archive_inventory import BatchExceptionProof, CatalogPreviewBinding
     from craft_archive import reclassify, transfer
+    from craft_archive.batches import BatchArchive
     from craft_archive.catalog import Catalog, _decode
 
 
@@ -39,21 +42,26 @@ class ArchiveInventoryTests(unittest.TestCase):
         target = self.rule.target(self.owner.area.root, self.item)
         target.parent.mkdir(parents=True, mode=0o700)
         _, _, raw = next(row for row in self.owner.rows() if row[0] == self.item.key)
-        self.occurrence = self.binding.occurrence_grant(_decode(raw))
+        self.original = _decode(raw)
+        self.occurrence = self.binding.occurrence_grant(self.original)
         self.target = self.binding.target_grant(target)
         self.labels = self.binding.area_grant, self.occurrence, self.target
         self.before = (self.owner.file_evidence(), self.other.file_evidence(),
                        transfer.inspect_source(self.owner.area.database, authorize=lambda: True))
 
     def tearDown(self):
-        self.assertEqual(self.before, (self.owner.file_evidence(), self.other.file_evidence(),
-                                      transfer.inspect_source(self.owner.area.database, authorize=lambda: True)))
+        self.assertEqual(self.before[:2], (self.owner.file_evidence(), self.other.file_evidence()))
+        if hasattr(self, "expected_rows"):
+            self.assertEqual(self.owner.rows(), self.expected_rows)
+        else:
+            self.assertEqual(self.before[2], transfer.inspect_source(self.owner.area.database, authorize=lambda: True))
 
-    def preview(self, *, token=None, deliver=None):
+    def preview(self, *, token=None, deliver=None, rule=None, exception_actions=False):
         with RequestScope() as scope:
             return self.owner.adapter.preview_inventory(
                 self.owner.token if token is None else token, scope,
-                binding=self.binding, rule=self.rule, deliver=deliver or (lambda result: result),
+                binding=self.binding, rule=self.rule if rule is None else rule,
+                deliver=deliver or (lambda result: result), exception_actions=exception_actions,
             )
 
     def test_explicit_area_occurrence_and_target_permissions(self):
@@ -118,3 +126,120 @@ class ArchiveInventoryTests(unittest.TestCase):
               patch.object(transfer, "_file_lock") as legacy, self.assertRaises(ArchiveUnavailable)):
             self.preview()
         legacy.assert_not_called()
+
+
+    def enable_exceptions(self):
+        if not hasattr(Catalog, "enable_manual_exceptions"):
+            self.skipTest("Optional Archive manual exception API required")
+        self.expected_rows = self.owner.rows()
+        with transfer._file_lock(self.binding.verify(), create=False):
+            with Catalog(self.owner.area.database, self.owner.area.root, authorize=lambda *_: True) as catalog:
+                catalog.enable_manual_exceptions()
+
+    def set_exception_grants(self):
+        labels = (*self.labels, *self.owner.grants, self.binding.exception_grant(self.original))
+        self.owner.rights.change(self.owner.actor, labels)
+        return labels
+
+    @contextmanager
+    def pin_batch_proof(self, owner, original):
+        self.assertEqual(owner, self.binding.owner)
+        self.assertEqual(original, self.original)
+        fixture = self.owner
+        approval = fixture.approval
+        batch = BatchArchive(fixture.adapter._binding(approval.handle).scan, approval.document.source,
+                             fixture.area.journal, current_source=lambda: approval.document.source,
+                             load_approval=fixture.load_document, authorize=fixture.authorize_document)
+        yield BatchExceptionProof(batch, fixture.key, approval.handle, lambda: self.producer_current)
+
+    def confirm(self, selection, operation, *, token=None, deliver=None, confirm_only=False):
+        with RequestScope() as scope:
+            return self.owner.adapter.confirm_inventory_exception(
+                self.owner.token if token is None else token, scope, binding=self.binding, rule=self.rule,
+                selection=selection, operation_id=operation, check=lambda: True, pin_batch_proof=self.pin_batch_proof,
+                deliver=deliver or (lambda result: result), confirm_only=confirm_only,
+            )
+
+    def test_exact_persisted_exception_preserves_the_original_grant_and_transfer(self):
+        if not hasattr(Catalog, "enable_manual_exceptions"):
+            self.skipTest("Optional Archive manual exception API required")
+        labels = self.set_exception_grants()
+        self.producer_current = True
+        selection = self.binding.exception_selection(self.original, self.rule)
+        operation = uuid4().hex
+        self.assertNotIn("exceptionSelection", self.preview(exception_actions=True)["files"][0])
+        with self.assertRaises(ArchiveUnavailable):
+            self.confirm(selection, operation)
+
+        self.enable_exceptions()
+        exception = labels[-1]
+        rights = self.owner.rights
+        rights.group("synthetic-exception", (exception,))
+        rights.policy(self.owner.actor, groups=("synthetic-exception",))
+        rights.change(self.owner.actor, labels[:-1])
+        self.assertNotIn("exceptionSelection", self.preview(exception_actions=True)["files"][0])
+        with self.assertRaises(ArchiveUnavailable):
+            self.confirm(selection, operation)
+
+        rights.change(self.owner.actor, labels)
+        self.assertEqual(self.preview(exception_actions=True)["files"][0]["exceptionSelection"], selection)
+        with self.assertRaises(ArchiveUnavailable):
+            self.confirm(selection, operation, token=self.owner.reader)
+        with self.assertRaises(ArchiveUnavailable):
+            self.confirm(selection, operation, confirm_only=True)
+
+        def lost_reply(_):
+            raise OSError("Synthetic reply lost after commit")
+
+        with self.assertRaises(ArchiveUnavailable):
+            self.confirm(selection, operation, deliver=lost_reply)
+        receipt = self.confirm(selection, operation, confirm_only=True)
+        self.assertEqual(receipt["operation"], operation)
+        self.assertEqual(receipt["status"], "confirmed")
+        self.assertRegex(receipt["receipt"], "^[0-9a-f]{32}$")
+        self.assertEqual(self.confirm(selection, operation), receipt)
+        with self.assertRaises(ArchiveUnavailable):
+            self.confirm(selection, uuid4().hex)
+
+        self.assertEqual(self.owner.register(), self.item)
+        rights.change(self.owner.actor, (self.binding.area_grant, self.occurrence))
+        changed = reclassify.Rule("stricter-rule", by_supplier=False)
+        with patch.object(reclassify.Rule, "target", side_effect=AssertionError("Manual entries have no rule target")):
+            self.assertEqual(self.preview(rule=changed, exception_actions=True), {"files": [
+                {"current": "operator-letter.fixture", "status": "manual"},
+            ]})
+            self.assertEqual(self.preview(rule=changed), {"files": [
+                {"current": "operator-letter.fixture", "status": "manual", "proposed": "operator-letter.fixture"},
+            ]})
+
+    def test_final_commit_rechecks_the_exact_transfer_right_and_producer_lease(self):
+        self.enable_exceptions()
+        labels = self.set_exception_grants()
+        self.producer_current = True
+        selection = self.preview(exception_actions=True)["files"][0]["exceptionSelection"]
+        commit = Catalog.confirm_manual_exception
+        rights = self.owner.rights
+
+        def revoke_transfer():
+            rights.change(self.owner.actor, tuple(label for label in labels if label != self.owner.grants[1]))
+
+        def revoke_producer():
+            self.producer_current = False
+
+        def drop_at_commit(catalog, *args, before_commit, **kwargs):
+            def check():
+                revoke()
+                return before_commit()
+            return commit(catalog, *args, before_commit=check, **kwargs)
+
+        for revoke in (revoke_transfer, revoke_producer):
+            with self.subTest(revoke=revoke.__name__):
+                operation = uuid4().hex
+                with patch.object(Catalog, "confirm_manual_exception", drop_at_commit):
+                    with self.assertRaises(ArchiveUnavailable):
+                        self.confirm(selection, operation)
+                self.set_exception_grants()
+                self.producer_current = True
+                self.assertEqual(self.preview()["files"][0]["status"], "proposed")
+                with self.assertRaises(ArchiveUnavailable):
+                    self.confirm(selection, operation, confirm_only=True)

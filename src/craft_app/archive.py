@@ -443,7 +443,7 @@ class ArchiveService:
         return register_document(self, token, approval_id, scope, area, load_approval)
 
     @_unavailable
-    def preview_inventory(self, token, scope, *, binding, rule, deliver):
+    def preview_inventory(self, token, scope, *, binding, rule, deliver, exception_actions=False):
         """Deliver a read-only area preview to a trusted local application.
 
         The application binds the catalog and chooses the rule server-side.
@@ -452,7 +452,23 @@ class ArchiveService:
         """
         from .archive_inventory import preview_inventory
 
-        return preview_inventory(self, token, scope, binding, rule, deliver)
+        return preview_inventory(self, token, scope, binding, rule, deliver, exception_actions=exception_actions)
+
+    @_unavailable
+    def confirm_inventory_exception(self, token, scope, *, binding, rule, selection, operation_id,
+                                    check, pin_batch_proof, deliver, confirm_only=False):
+        """Confirm one currently visible placement with a trusted existing Batch transfer proof.
+
+        The proof provider holds the current producer approval through commit.
+        Its Batch must use the scan bound to the named CRAFT filing handle.
+        Its lease check, profile checks and delivery do not re-enter the pinned
+        Authority or catalog. Exceptions must already be enabled on the catalog.
+        """
+        from .archive_inventory import confirm_inventory_exception
+
+        return confirm_inventory_exception(self, token, scope, binding, rule, selection, operation_id,
+                                           check=check, pin_batch_proof=pin_batch_proof, deliver=deliver,
+                                           confirm_only=confirm_only)
 
     @_unavailable
     def complete_batch(self, token, operation_id, documents, scope, *, area, operations,
