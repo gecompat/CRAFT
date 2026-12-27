@@ -4,6 +4,8 @@ from concurrent.futures import CancelledError
 from contextlib import closing, contextmanager
 from dataclasses import replace
 import importlib.util
+from io import BytesIO
+import json
 import multiprocessing
 from pathlib import Path
 import sqlite3
@@ -34,7 +36,7 @@ def broken_sink(_):
 
 
 class Fixture:
-    def __init__(self, home, *, actor="operator", seed=None):
+    def __init__(self, home, *, actor="operator", seed=None, scan=None, approved_output=None):
         self.home, self.actor = home, actor
         self.inbox, target_root, journal = (home / n for n in ("inbox", "archive", "journal"))
         for directory in (self.inbox, target_root, journal):
@@ -51,7 +53,7 @@ class Fixture:
         self.reader = self.rights.issue("reader")
         self.adapter = ArchiveService(self.rights.store, state["issuer"], self.inbox, diagnostic_sink=broken_sink)
         self.source = self.inbox / (actor + ".fixture")
-        self.original = b"Synthetic scan with three pages."
+        self.original = b"Synthetic scan with three pages." if scan is None else scan
         self.source.write_bytes(self.original)
         revision, stamp = transfer.inspect_source(self.source, authorize=lambda: True)
         target = target_root / (actor + "-letter.fixture")
@@ -61,13 +63,16 @@ class Fixture:
         handle, filing = self.adapter.bind(assignment, pages)
         self.grants = (filing["inspect"], filing["copy"], REGISTER_GRANT)
         self.rights.change(actor, self.grants)
-        version, _ = self.adapter.assign(handle, {"letter": (3, 1)}, pending=(2,))
+        version, labels = self.adapter.assign(handle, {"letter": (3, 1)}, pending=(2,))
+        self.ocr_grant = labels["letter"]["ocr"]
         batch_source = BatchSource(assignment.key, self.source, revision, stamp, 3)
         batch = BatchArchive(self.adapter._binding(handle).scan, batch_source, journal,
                              current_source=lambda: batch_source, load_approval=self.load_document,
                              authorize=self.authorize_document)
         key = uuid4().hex
-        output = ("Synthetic approved output for " + actor).encode()
+        output = approved_output
+        if output is None:
+            output = ("Synthetic approved output for " + actor).encode()
         document = DocumentApproval(key, batch.layout, batch_source, "letter", target, "fixture-rule",
                                     digest(output), output)
         self.approval = CatalogApproval(actor, handle, version, document, (3, 1), self.grants, "2025", "vendor")
@@ -173,6 +178,102 @@ class ArchiveHandoffTests(unittest.TestCase):
         self.assertEqual(entry.path, fixture.placement.path)
         self.assertEqual(entry.revision, fixture.placement.revision)
         self.assertIn('"pages": [3, 1]', first_rows[0][2])
+        self.assertEqual(fixture.file_evidence(), fixture.before)
+
+    def test_ocr_and_catalog_use_independent_permissions_on_the_same_scan(self):
+        from PIL import Image
+        from reportlab.pdfgen.canvas import Canvas
+
+        def pdf(colors):
+            data = BytesIO()
+            canvas = Canvas(data, pagesize=(72, 72), invariant=True)
+            for color in colors:
+                canvas.setFillColorRGB(*color)
+                canvas.rect(0, 0, 72, 72, fill=1, stroke=0)
+                canvas.showPage()
+            canvas.save()
+            return data.getvalue()
+
+        red, green, blue = (1, 0, 0), (0, 1, 0), (0, 0, 1)
+        approved = pdf((blue, red))
+        fixture = Fixture(self.home, scan=pdf((red, green, blue)), approved_output=approved)
+        handle, revision = fixture.approval.handle, fixture.approval.revision
+        sentinel = "synthetic-ocr-only-result"
+
+        def begin():
+            with RequestScope() as scope:
+                return fixture.adapter.begin_ocr(fixture.token, handle, "letter", revision, scope)
+
+        def finish(job, texts):
+            with RequestScope() as scope:
+                return fixture.adapter.finish_ocr(fixture.token, handle, job, texts, scope)
+
+        def worker(images):
+            pixels = []
+            for png in images:
+                with Image.open(BytesIO(png)) as image:
+                    self.assertEqual(image.format, "PNG")
+                    with image.convert("RGB") as rgb:
+                        pixels.append(rgb.getpixel((5, 5)))
+            self.assertEqual(pixels, [(0, 0, 255), (255, 0, 0)])
+            return (sentinel + "-1", sentinel + "-2")
+
+        def recognize(recognizer):
+            job, pages = begin()
+            try:
+                texts = recognizer(tuple(page["image"] for page in pages))
+                return job, finish(job, texts)
+            finally:
+                fixture.adapter.cancel_ocr(job)
+
+        fixture.rights.change(fixture.actor, (fixture.ocr_grant,))
+        job, delivered = recognize(worker)
+        self.assertEqual(delivered["revision"], revision)
+        self.assertEqual([(page["page"], page["text"]) for page in delivered["pages"]],
+                         [(1, sentinel + "-1"), (2, sentinel + "-2")])
+        with self.assertRaises(ArchiveUnavailable):
+            finish(job, (sentinel, sentinel))
+        with self.assertRaises(ArchiveUnavailable) as denied:
+            fixture.register()
+        with self.assertRaises(ArchiveUnavailable) as absent:
+            fixture.register(key=uuid4().hex)
+        self.assertEqual(str(denied.exception), str(absent.exception))
+        self.assertFalse(fixture.area.database.exists())
+
+        fixture.rights.change(fixture.actor, (*fixture.grants, fixture.ocr_grant))
+
+        def withdraw_during_work(images):
+            texts = worker(images)
+            fixture.rights.change(fixture.actor, fixture.grants)
+            return texts
+
+        with self.assertRaises(ArchiveUnavailable) as revoked:
+            recognize(withdraw_during_work)
+        self.assertEqual(str(revoked.exception), str(denied.exception))
+        self.assertNotIn(sentinel, repr(fixture.adapter.diagnostic(revoked.exception.reference)))
+        with self.assertRaises(ArchiveUnavailable):
+            begin()
+        self.assertFalse(fixture.area.database.exists())
+
+        # Drop the first acknowledgement and repeat with a fresh registration scope.
+        fixture.register()
+        committed, = fixture.rows()
+        entry = fixture.register()
+        self.assertEqual(fixture.rows(), [committed])
+        self.assertEqual(entry.path, fixture.placement.path)
+        self.assertEqual(entry.revision, digest(approved))
+        provenance = json.loads(committed[2])["provenance"]
+        self.assertEqual(provenance, {"source": fixture.approval.document.source.key,
+                                      "revision": digest(fixture.original), "pages": [3, 1]})
+        self.assertEqual(fixture.file_evidence(), fixture.before)
+        self.assertEqual(fixture.placement.path.read_bytes(), approved)
+        self.assertNotIn(sentinel.encode(), fixture.area.database.read_bytes())
+        self.assertNotIn(sentinel, repr(fixture.rights.store.load()))
+
+        fixture.rights.change(fixture.actor, (fixture.ocr_grant,))
+        with self.assertRaises(ArchiveUnavailable):
+            fixture.register()
+        self.assertEqual(fixture.rows(), [committed])
         self.assertEqual(fixture.file_evidence(), fixture.before)
 
     def test_hidden_and_missing_approvals_use_the_same_response(self):
