@@ -1,6 +1,7 @@
 """Use real CRAFT grants and a registered synthetic archive for area preview."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 import importlib.util
 import os
 from pathlib import Path
@@ -9,16 +10,17 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from craft_app.archive import ArchiveUnavailable
+from craft_app.archive import ArchiveService, ArchiveUnavailable
 from craft_shared.request import RequestScope
 
-from test_archive_handoff import Fixture
+from test_archive_handoff import Fixture, REGISTER_GRANT
 
 if importlib.util.find_spec("craft_archive"):
-    from craft_app.archive_inventory import BatchExceptionProof, CatalogPreviewBinding
+    from craft_app.archive_inventory import BatchExceptionProof, CatalogPreviewBinding, ConfirmedBatchExceptionProof
     from craft_archive import reclassify, transfer
     from craft_archive.batches import BatchArchive
     from craft_archive.catalog import Catalog, _decode
+    from craft_archive.scans import Page
 
 
 @unittest.skipUnless(importlib.util.find_spec("craft_archive"), "Optional local Archive package required")
@@ -243,3 +245,106 @@ class ArchiveInventoryTests(unittest.TestCase):
                 self.assertEqual(self.preview()["files"][0]["status"], "proposed")
                 with self.assertRaises(ArchiveUnavailable):
                     self.confirm(selection, operation, confirm_only=True)
+
+    def test_existing_transfer_uses_one_direct_proof_grant_across_fresh_filing_handles(self):
+        self.enable_exceptions()
+        fixture = self.owner
+        rights, actor = fixture.rights, fixture.actor
+        operation, original_approval = uuid4().hex, uuid4().hex + uuid4().hex
+        stable = self.binding.exception_transfer_grant(
+            self.original, operation_id=operation, approval_digest=original_approval)
+        allowed = (*self.labels, self.binding.exception_grant(self.original), REGISTER_GRANT)
+        selection = self.binding.exception_selection(self.original, self.rule)
+        before = fixture.file_evidence()
+
+        def rebind():
+            earlier = fixture.approval
+            service = ArchiveService(rights.store, self.binding.owner[0], fixture.inbox)
+            source = earlier.document.source
+            assignment = fixture.adapter._binding(earlier.handle).assignment
+            handle, grants = service.bind(assignment, [Page(source.key, page, source.revision, page)
+                                                       for page in range(1, source.pages + 1)])
+            revision, _ = service.assign(handle, {"letter": (3, 1)}, pending=(2,))
+            layout = service._binding(handle).scan._archive_layout()[0]
+            document = replace(earlier.document, approval_id=uuid4().hex, layout=layout)
+            approval = replace(earlier, handle=handle, document=document, revision=revision,
+                               grants=(grants["inspect"], grants["copy"], REGISTER_GRANT))
+            return service, approval
+
+        service, approval = rebind()
+        token = fixture.token
+        approval_current = True
+
+        @contextmanager
+        def pin(owner, original):
+            self.assertEqual((owner, original), (self.binding.owner, self.original))
+            yield ConfirmedBatchExceptionProof(approval.handle, approval.document, approval_digest,
+                                               lambda: approval_current)
+
+        def confirm(*, confirm_only=False):
+            with RequestScope() as scope:
+                return service.confirm_inventory_exception(
+                    token, scope, binding=self.binding, rule=self.rule, selection=selection,
+                    operation_id=operation, check=lambda: True, pin_batch_proof=pin,
+                    deliver=lambda result: result, confirm_only=confirm_only,
+                )
+
+        approval_digest = original_approval
+        rights.group("inherited-transfer-proof", (stable,))
+        rights.policy(actor, groups=("inherited-transfer-proof",))
+        rights.change(actor, allowed)
+        with self.assertRaises(ArchiveUnavailable):
+            confirm()
+
+        rights.policy(actor)
+        rights.change(actor, (*allowed, stable))
+        approval_digest = uuid4().hex + uuid4().hex
+        with self.assertRaises(ArchiveUnavailable):
+            confirm()
+        approval_digest = original_approval
+        write = Catalog.confirm_manual_exception
+
+        def revoke_right():
+            rights.change(actor, allowed)
+
+        def withdraw_approval():
+            nonlocal approval_current
+            approval_current = False
+
+        def withdraw(catalog, *args, before_commit, **kwargs):
+            def recheck():
+                revoke()
+                return before_commit()
+            return write(catalog, *args, before_commit=recheck, **kwargs)
+
+        for revoke in (revoke_right, withdraw_approval):
+            with patch.object(Catalog, "confirm_manual_exception", withdraw), self.assertRaises(ArchiveUnavailable):
+                confirm()
+            rights.change(actor, (*allowed, stable))
+            approval_current = True
+            with self.assertRaises(ArchiveUnavailable):
+                confirm(confirm_only=True)
+
+        snapshot = rights.store.load()
+        with patch.object(BatchArchive, "store", side_effect=AssertionError("Unexpected transfer")):
+            receipt = confirm()
+        self.assertEqual(rights.store.load(), snapshot)
+        self.assertEqual(receipt["status"], "confirmed")
+
+        previous = approval
+        service, approval = rebind()
+        token = rights.issue(actor)
+        self.assertNotEqual(approval.handle, previous.handle)
+        self.assertNotEqual(approval.document.approval_id, previous.document.approval_id)
+        self.assertTrue(set(approval.grants[:2]).isdisjoint(rights.session(token)[1]))
+        self.assertEqual(confirm(confirm_only=True), receipt)
+        with RequestScope() as scope, self.assertRaises(ArchiveUnavailable) as register_error:
+            service.register_batch_document(token, approval.document.approval_id, scope, area=fixture.area,
+                                            load_approval=lambda *_: approval)
+        self.assertEqual(service.diagnostic(register_error.exception.reference).cause, "access")
+        # An unauthorized review must fail before using the optional PDF engine.
+        with (patch.dict("sys.modules", {"pypdfium2": object()}), RequestScope() as scope,
+              self.assertRaises(ArchiveUnavailable) as inspect_error):
+            service.review_filing(token, approval.handle, scope)
+        self.assertEqual(service.diagnostic(inspect_error.exception.reference).cause, "access")
+        self.assertEqual(fixture.file_evidence(), before)

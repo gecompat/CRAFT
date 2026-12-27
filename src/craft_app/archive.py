@@ -460,7 +460,10 @@ class ArchiveService:
         """Confirm one currently visible placement with a trusted existing Batch transfer proof.
 
         The proof provider holds the current producer approval through commit.
-        Its Batch must use the scan bound to the named CRAFT filing handle.
+        For an existing transfer it can supply a ConfirmedBatchExceptionProof
+        under the separate direct verification grant. CRAFT uses the named
+        handle's scan and keeps the transfer verifier inside this operation.
+        A BatchExceptionProof instead requires current filing-handle grants.
         Its lease check, profile checks and delivery do not re-enter the pinned
         Authority or catalog. Exceptions must already be enabled on the catalog.
         """

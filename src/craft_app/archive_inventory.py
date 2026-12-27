@@ -7,6 +7,7 @@ import os
 import re
 
 from craft_archive import reclassify, transfer
+from craft_archive.batches import BatchArchive, DocumentApproval
 from craft_archive.catalog import Catalog, Occurrence
 
 from .archive import _check_scope, _Denied
@@ -87,6 +88,14 @@ class CatalogPreviewBinding:
         fingerprint = digest(self.occurrence_grant(item).encode("ascii"))
         return f"archive-exception-confirm-{fingerprint}"
 
+    def exception_transfer_grant(self, item, *, operation_id, approval_digest):
+        """Identify the direct right to verify this already confirmed transfer for one operation."""
+        if not _hex(operation_id, 32) or operation_id == "0" * 32 or not _hex(approval_digest, 64):
+            raise _Denied("input")
+        identity = (self.occurrence_grant(item), operation_id, approval_digest)
+        fingerprint = digest(json.dumps(identity, separators=(",", ":")).encode("ascii"))
+        return f"archive-exception-verify-transfer-{fingerprint}"
+
     def exception_selection(self, item, rule):
         """Bind an opaque selection to the current observable rule and original occurrence."""
         data = (self.exception_grant(item), rule.version, rule.by_supplier)
@@ -107,6 +116,21 @@ class BatchExceptionProof:
     batch: object
     approval_id: str
     handle: str
+    check: object
+
+
+@dataclass(frozen=True, repr=False)
+class ConfirmedBatchExceptionProof:
+    """A trusted approval for inspection of one already completed transfer.
+
+    The producer holds its approval lease and checks the independently
+    authorized original identified by approval_digest. The document may
+    use the current scan layout and approval ID after a restart.
+    """
+
+    handle: str
+    document: object
+    approval_digest: str
     check: object
 
 
@@ -226,9 +250,27 @@ def _hex(value, length):
     return type(value) is str and re.fullmatch(r"[a-f0-9]{%d}" % length, value) is not None
 
 
+def _confirmed_transfer_batch(scan, area, actor, original, proof):
+    document = proof.document
+    source = document.source
+
+    def load(requester, approval_id):
+        if requester == actor and approval_id == document.approval_id and proof.check() is True:
+            return document
+
+    def authorize(requester, observed, selected, pages, actions):
+        return (requester == actor and observed == source and selected == document
+                and pages == original.provenance.pages
+                and actions == ("inspect", "copy") and proof.check() is True)
+
+    # Keep this BatchArchive private to Catalog.confirm_manual_exception.
+    # Its internal Inspect/Copy decision checks only the existing transfer.
+    return BatchArchive(scan, source, area.journal, current_source=lambda: source if proof.check() is True else None,
+                        load_approval=load, authorize=authorize)
+
+
 def confirm_inventory_exception(service, token, scope, binding, rule, selection, operation_id, *,
                                 check, pin_batch_proof, deliver, confirm_only):
-    from craft_archive.batches import BatchArchive
     from craft_archive.catalog import CatalogError
     from craft_archive.diagnostics import ArchiveUnavailable as CatalogUnavailable
 
@@ -269,20 +311,35 @@ def confirm_inventory_exception(service, token, scope, binding, rule, selection,
                 proof = lease.enter_context(pin_batch_proof(binding.owner, original))
             except PermissionError:
                 raise _Denied("access") from None
-            if (type(proof) is not BatchExceptionProof or type(proof.batch) is not BatchArchive
-                    or not _hex(proof.approval_id, 32) or not _hex(proof.handle, 32) or not callable(proof.check)):
+            if (type(proof) not in (BatchExceptionProof, ConfirmedBatchExceptionProof)
+                    or not _hex(proof.handle, 32) or not callable(proof.check)):
                 raise _Denied("access")
             producer = service._binding(proof.handle)
             filing = producer.filing_grants
-            source = proof.batch._source
-            assignment = producer.assignment
-            if (proof.batch._scan is not producer.scan
-                    or str(proof.batch._journal) != str(area.journal)
-                    or (source.key, str(source.path), source.revision)
-                    != (assignment.key, str(assignment.source), assignment.revision)
-                    or set(filing) != {"inspect", "copy"} or len(set(filing.values())) != 2):
+            if set(filing) != {"inspect", "copy"} or len(set(filing.values())) != 2:
                 raise _Denied("access")
-            transfer_grants = frozenset(filing.values())
+            if type(proof) is ConfirmedBatchExceptionProof:
+                document = proof.document
+                if (type(document) is not DocumentApproval or not _hex(document.approval_id, 32)
+                        or str(document.target) != str(original.entry.path)
+                        or document.revision != original.entry.revision):
+                    raise _Denied("access")
+                required.add(binding.exception_transfer_grant(
+                    original, operation_id=operation_id, approval_digest=proof.approval_digest))
+                batch = _confirmed_transfer_batch(producer.scan, area, actor, original, proof)
+                approval_id, transfer_grants = document.approval_id, frozenset()
+            else:
+                batch = proof.batch
+                approval_id = proof.approval_id
+                if type(batch) is not BatchArchive or not _hex(approval_id, 32):
+                    raise _Denied("access")
+                transfer_grants = frozenset(filing.values())
+            source = batch._source
+            assignment = producer.assignment
+            if (batch._scan is not producer.scan or str(batch._journal) != str(area.journal)
+                    or (source.key, str(source.path), source.revision)
+                    != (assignment.key, str(assignment.source), assignment.revision)):
+                raise _Denied("access")
             pinned = None
             denial = None
 
@@ -325,7 +382,7 @@ def confirm_inventory_exception(service, token, scope, binding, rule, selection,
             try:
                 with Catalog(area.database, area.root, authorize=may_confirm, read_only=confirm_only) as catalog:
                     receipt = catalog.confirm_manual_exception(
-                        actor, proof.batch, proof.approval_id, key=original.entry.key, operation_id=operation_id,
+                        actor, batch, approval_id, key=original.entry.key, operation_id=operation_id,
                         before_commit=before_commit, confirm_only=confirm_only,
                     )
             except CatalogUnavailable:
