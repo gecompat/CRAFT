@@ -10,7 +10,7 @@ from cryptography.exceptions import InvalidKey
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from .authority import (
-    SESSION_IDLE_SECONDS, SESSION_MAX_SECONDS, identifier, require_active_actor, resolve_session, window,
+    identifier, require_active_actor, resolve_session, session_window, window,
 )
 from .creation_confirmation import UserCreationBinding, UserCreationChallenge, VerifiedFactorEvent
 from .departure import DepartureScope, analyze, validate_request
@@ -255,11 +255,9 @@ class LocalAccounts:
             grant_start, grant_end = window(*state["user_creation_grants"][actor][_creation_scope(scope)])
             access_start, access_end = window(*state.get("validity", {}).get(actor, [None, None]))
             ticket = state["sessions"][digest(token.encode())]
-            _, ticket_end = window(None, ticket.get("expires"))
             last, issued = ticket["last"], ticket["start"]
             start = max(bound for bound in (last, issued, grant_start, access_start) if bound is not None)
-            end = min(bound for bound in (last + SESSION_IDLE_SECONDS, issued + SESSION_MAX_SECONDS,
-                                          ticket_end, grant_end, access_end) if bound is not None)
+            end = min(bound for bound in (*session_window(ticket), grant_end, access_end) if bound is not None)
             start, end = window(start, end)
             if account.get("admin_only") or not start <= now < end:
                 raise PermissionError()
@@ -521,7 +519,7 @@ class LocalAccounts:
         except ValueError:
             raise PermissionError("Local sign-in denied") from None
 
-    def sign_in(self, login, password, *, replace=None):
+    def sign_in(self, login, password, *, replace=None, session_policy=None):
         """Verify a local password and optionally replace the launcher's active session."""
         name, password = self._credentials(login, password)
 
@@ -534,7 +532,7 @@ class LocalAccounts:
                 if previous not in state["local_accounts"]:
                     raise PermissionError("Local session required")
                 self._rights._end_session(state, digest(replace.encode("utf-8")))
-            return self._rights._issue_session(state, actor)
+            return self._rights._issue_session(state, actor, session_policy=session_policy)
 
         return self._commit(authenticate)
 
@@ -576,7 +574,7 @@ class LocalAccounts:
 
         self._commit(link)
 
-    def sign_in_from_os(self):
+    def sign_in_from_os(self, *, session_policy=None):
         """Issue a session only for one confirmed and actively linked OS identity."""
         def authenticate(_version, state):
             anchor = self._os_anchor()
@@ -585,7 +583,7 @@ class LocalAccounts:
             if (len(matches) != 1 or matches[0][1].get("automatic") is not True
                     or matches[0][1].get("admin_only")):
                 raise PermissionError("Operating system sign-in unavailable")
-            return self._rights._issue_session(state, matches[0][0])
+            return self._rights._issue_session(state, matches[0][0], session_policy=session_policy)
 
         return self._commit(authenticate)
 

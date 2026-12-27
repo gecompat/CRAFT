@@ -1,11 +1,44 @@
 """Resolve the current pilot permissions at one trusted request boundary."""
 
+from dataclasses import dataclass
 from hashlib import sha256
 from math import isfinite
 
 
 SESSION_IDLE_SECONDS = 900
 SESSION_MAX_SECONDS = 28800
+_SESSION_POLICY_FIELD = "session_policy"
+
+
+@dataclass(frozen=True)
+class SessionPolicy:
+    """Time limits in whole seconds for a newly issued normal session."""
+
+    idle_seconds: int = SESSION_IDLE_SECONDS
+    max_seconds: int = SESSION_MAX_SECONDS
+
+    def __post_init__(self):
+        if (type(self.idle_seconds) is not int or type(self.max_seconds) is not int
+                or not 1 <= self.idle_seconds <= self.max_seconds <= 2**31 - 1):
+            raise ValueError("Invalid session policy")
+
+    @classmethod
+    def _read(cls, record):
+        if _SESSION_POLICY_FIELD not in record:
+            return _DEFAULT_SESSION_POLICY
+        pair = record[_SESSION_POLICY_FIELD]
+        if type(pair) is not list or len(pair) != 2:
+            raise ValueError("Invalid stored session policy")
+        return cls(*pair)
+
+    def _write(self, record):
+        if self == _DEFAULT_SESSION_POLICY:
+            record.pop(_SESSION_POLICY_FIELD, None)
+        else:
+            record[_SESSION_POLICY_FIELD] = [self.idle_seconds, self.max_seconds]
+
+
+_DEFAULT_SESSION_POLICY = SessionPolicy()
 
 
 def identifier(value):
@@ -34,17 +67,36 @@ def require_active_actor(state, actor):
         raise PermissionError("Account is blocked")
 
 
+def session_window(ticket):
+    """Return the exclusive idle and absolute deadlines of a stored ticket."""
+    policy = SessionPolicy._read(ticket)
+    last, start = ticket["last"], ticket["start"]
+    if last is None or start is None:
+        raise ValueError("Invalid session timestamps")
+    window(last, None)
+    window(start, None)
+    _, hard_end = window(None, ticket.get("expires"))
+    idle_end, absolute_end = last + policy.idle_seconds, start + policy.max_seconds
+    window(None, idle_end)
+    window(None, absolute_end)
+    return idle_end, absolute_end if hard_end is None else min(absolute_end, hard_end)
+
+
+def require_session_window(ticket, now):
+    """Require a live ticket at the given cutoff and return its deadlines."""
+    idle_end, absolute_end = session_window(ticket)
+    if not max(ticket["last"], ticket["start"]) <= now < min(idle_end, absolute_end):
+        raise PermissionError()
+    return idle_end, absolute_end
+
+
 def resolve_session(state, token, now):
     """Read one consistent state. Login identifies the reader, never their documents."""
     try:
         ticket = state["sessions"][sha256(token.encode()).hexdigest()]
         actor = identifier(ticket["actor"])
         require_active_actor(state, actor)
-        _, end = window(None, ticket.get("expires"))
-        if not (0 <= now - ticket["last"] < SESSION_IDLE_SECONDS
-                and 0 <= now - ticket["start"] < SESSION_MAX_SECONDS
-                and (end is None or now < end)):
-            raise PermissionError()
+        require_session_window(ticket, now)
         allowed = identifiers(state["grants"][actor])
         for group in identifiers(state.get("memberships", {}).get(actor, [])):
             allowed.update(identifiers(state["groups"][group]))

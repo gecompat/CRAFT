@@ -7,7 +7,7 @@ import time
 import unicodedata
 from uuid import uuid4
 
-from .authority import identifier
+from .authority import identifier, require_session_window
 
 
 SQL_NOW = "CONVERT(float,DATEDIFF_BIG(microsecond,'19700101',SYSUTCDATETIME()))/1000000.0"
@@ -430,10 +430,8 @@ def admit(cursor, catalog, authority, token, clock, query, fulltext, action, *, 
     try:
         session = json.loads(raw)
         actor = _bounded(session["actor"], 400)
-        if (any(type(session[field]) not in (float, int) for field in ("last", "start"))
-                or not (0 <= now-session["last"] < 900 and 0 <= now-session["start"] < 28800)):
-            raise PermissionError()
-    except (ValueError, KeyError, TypeError):
+        require_session_window(session, now)
+    except (ValueError, KeyError, TypeError, OverflowError):
         raise PermissionError() from None
     auth = _database(authority._database)
     selection = _ORIGINS if action == "knowledge" else _PAGES

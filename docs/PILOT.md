@@ -65,6 +65,16 @@ The configured process checks an authorized exact search, rejects an invalid ses
 
 With `--supervised`, keep standard input open until shutdown. The supervisor checks `GET /health` locally at the bound address with the internal Host and no forwarding headers or Origin. It reports session availability without refreshing idle time. For a disposable package check, add `--probe` to the supervised command. This requires loopback and uses only empty in-memory stores and a temporary session. It cannot verify operator data, SQL or a model.
 
+A trusted Python session issuer can pass `session_policy=SessionPolicy(idle_seconds=3600)`
+to `Rights.issue` or the local account sign-in methods. Import `SessionPolicy` from
+`craft_app.authority`. Durations are positive whole seconds, with idle time at
+most the absolute duration and an upper limit of 2,147,483,647 seconds. The
+default is 900 seconds idle and 28,800 seconds absolute. The policy belongs to
+the new ticket. Input from a browser or request must never select session policy.
+Upgrade all processes sharing the authority before issuing customized tickets.
+Remembered-browser grants, system mode and factor confirmations keep their own
+limits. An earlier ticket expiry also continues to apply.
+
 ### Register a confirmed batch document locally
 
 The optional in-process Archive adapter offers
