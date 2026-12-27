@@ -587,8 +587,9 @@ class LocalAccounts:
             raise PermissionError("Confirmed local administrator required")
         return actor
 
-    def analyze_departure(self, login, *, mode, admin, membership=None, adapters=None):
-        """Read a local departure preview and trusted module reports without writes."""
+    def analyze_departure(self, login, *, mode, admin, membership=None, adapters=None,
+                          expected_modules=None):
+        """Read departure reports against an optional trusted module inventory."""
         name = _login(login)
         membership = validate_request(mode, membership)
         credentials = self._credentials(*admin)
@@ -601,7 +602,8 @@ class LocalAccounts:
             raise ValueError("Unknown local account")
         scope = DepartureScope(actor, mode, membership, state["revision"],
                                actor in state.get("blocked_actors", []))
-        report = analyze(state, scope, {} if adapters is None else adapters)
+        report = analyze(state, scope, {} if adapters is None else adapters,
+                         expected_modules=expected_modules)
         _, current = self._rights.store.load()
         if (current.get("issuer"), current.get("revision")) != (state["issuer"], scope.revision):
             raise RuntimeError("Authority changed during departure analysis")

@@ -43,7 +43,7 @@ class DepartureAnalysis:
 
     @property
     def complete(self):
-        """All modules registered for this preview returned an analysis."""
+        """All modules included in this preview returned an analysis."""
         return all(report.impact is not None for report in self.modules)
 
 
@@ -109,14 +109,25 @@ def _read_adapter(adapter, scope):
         return None
 
 
-def analyze(state, scope, adapters: Mapping[str, DepartureAdapter | None]):
-    registrations = tuple(adapters.items())
-    for name, adapter in registrations:
-        if identifier(name) == "base" or not name.isprintable():
-            raise ValueError("Invalid departure module name")
-        if adapter is not None and not callable(adapter):
-            raise ValueError("Invalid departure module adapter")
+def _module_names(names):
+    names = identifiers(names)
+    if "base" in names or any(not name.isprintable() for name in names):
+        raise ValueError("Invalid departure module name")
+    return names
+
+
+def analyze(state, scope, adapters: Mapping[str, DepartureAdapter | None], *, expected_modules=None):
+    """Keep missing expected modules visible, independent of adapter availability."""
+    registrations = dict(adapters.items())
+    names = _module_names(tuple(registrations))
+    if expected_modules is not None:
+        expected = _module_names(expected_modules)
+        if names - expected:
+            raise ValueError("Unexpected departure module registration")
+        names = expected
+    if any(adapter is not None and not callable(adapter) for adapter in registrations.values()):
+        raise ValueError("Invalid departure module adapter")
     reports = [_report("base", scope, _base_impact(state, scope))]
-    reports.extend(_report(name, scope, _read_adapter(adapter, scope))
-                   for name, adapter in sorted(registrations))
+    reports.extend(_report(name, scope, _read_adapter(registrations.get(name), scope))
+                   for name in sorted(names))
     return DepartureAnalysis(scope, tuple(reports))

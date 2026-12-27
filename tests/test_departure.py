@@ -121,6 +121,56 @@ class DepartureTests(TestCase):
         with self.assertRaisesRegex(RuntimeError, "Authority changed"):
             self.analyze("regular", adapters={"work": change_during_report})
 
+    def test_expected_modules_survive_adapter_loss_and_are_read_again(self):
+        expected = ("archive", "work")
+        tasks = ["task-1"]
+        session = self.rights.issue(self.actor)
+        before = self.rights.store.load()
+
+        def read_work(scope):
+            self.assertEqual(scope.actor, self.actor)
+            self.assertEqual(scope.membership, "departing")
+            return ModuleImpact(responsibilities=tuple(tasks), transferable_business_objects=("document-1",))
+
+        available = {"archive": lambda _: ModuleImpact()}
+        for registrations in (available, available | {"work": None}):
+            missing = self.analyze("partial", membership="departing",
+                                   adapters=registrations, expected_modules=expected)
+            self.assertEqual([report.module for report in missing.modules], ["base", "archive", "work"])
+            self.assertFalse(missing.complete)
+            self.assertEqual(missing.modules[1].impact, ModuleImpact())
+            self.assertIsNone(missing.modules[2].impact)
+
+        base_only = self.analyze("partial", membership="departing")
+        self.assertTrue(base_only.complete)
+        self.assertEqual([report.module for report in base_only.modules], ["base"])
+
+        available["work"] = read_work
+        first = self.analyze("partial", membership="departing", adapters=available, expected_modules=expected)
+        self.assertTrue(first.complete)
+        tasks.append("task-2")
+        second = self.analyze("partial", membership="departing", adapters=available, expected_modules=expected)
+        self.assertTrue(second.complete)
+        self.assertEqual(first.modules[2].impact.responsibilities, ("task-1",))
+        self.assertEqual(second.modules[2].impact.responsibilities, ("task-1", "task-2"))
+        self.assertEqual(second.modules[2].impact.transferable_business_objects, ("document-1",))
+        self.assertEqual(self.rights.check(session), {"direct", "exclusive", "shared"})
+        self.assertEqual(self.rights.store.load(), before)
+
+    def test_expected_modules_reject_unbound_adapters_before_reading_any_module(self):
+        invoked = []
+
+        def response(scope):
+            invoked.append(scope)
+            return ModuleImpact()
+
+        adapters = {"archive": response, "unbound": response}
+        with self.assertRaisesRegex(ValueError, "Unexpected departure module registration"):
+            self.analyze("regular", adapters=adapters, expected_modules=("work", "archive"))
+        with self.assertRaisesRegex(ValueError, "Invalid departure module name"):
+            self.analyze("regular", expected_modules=("base",))
+        self.assertFalse(invoked)
+
     def test_does_not_return_a_preview_after_admin_password_rotation(self):
         def rotate_password(_):
             version, state = self.rights.store.load()
