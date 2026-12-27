@@ -51,7 +51,8 @@ marker and locks remain available for later removal if managed data is retained.
 
 To remove only the portal bundle and its configuration, run both commands with
 `--component portal` in place of `--all`. This removes both generations since
-the bundle includes its runtime dependencies and optional Knowledge library.
+the bundle includes its runtime dependencies and any optional Knowledge or
+Archive libraries.
 The dedicated root, its installation marker and locks, and unrelated root
 entries remain. The result lists remaining root entries so you can verify the
 chosen scope.
@@ -61,6 +62,13 @@ full removal, `removed` means the old native installation root was verified
 absent from the independent bootstrap. `component-removed` means the confirmed
 partial scope was removed. Run `scan-remnants` again if the command reports an
 error or you need another check.
+
+To remove only the Archive wheel from the active generation, update with an
+approved manifest and wheel inventory that omit Archive and retain the other
+packages you use. This leaves data in place. The immediate predecessor keeps
+its packages for rollback until the next successful update replaces it.
+See [offline installation](INSTALL.md#include-archive-in-an-offline-installation)
+and [update and recovery](INSTALL.md#update-and-recover).
 
 ## Review services and data separately
 

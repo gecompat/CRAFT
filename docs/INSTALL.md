@@ -46,11 +46,138 @@ placeholder and list all dependency wheels.
 
 Use a public release label of up to 64 letters, digits, periods, underscores
 or hyphens starting with a letter or digit. Commit IDs and SHA-256 digests
-use 40 and 64 lowercase hexadecimal characters respectively. Include the
-`craft-knowledge` commit when its wheel is present. The operator attests
+use 40 and 64 lowercase hexadecimal characters respectively. For each
+optional package you select, include its wheel and its source commit
+(`craft-knowledge` or `craft-archive`). The operator attests
 the link between the source commits and the approved builds. The installer
 checks the copied bytes against the manifest and records the inventory in
 the private slot receipt. It cannot authenticate the manifest itself.
+
+## Preview a local installation in the browser
+
+From an environment with CRAFT and its matching Shared package already
+available, use the target Python interpreter to start the preview. The
+launcher supplies the approved local wheelhouse and manifest before opening
+the browser.
+
+```text
+python -B -m craft_app.install_preview --wheelhouse WHEELS --manifest approved.json
+```
+
+The **Setup overview** identifies the suggested port or the port submitted
+for the current check. It shows the scope of the preview and what to confirm
+separately before installation. Choose a portal port and run the checks.
+The results show the offline package result and whether the port can be
+bound on this device at the time of the check. An available port is released
+immediately and can be claimed before installation. The existing installer verifies the files and
+network plan again during installation. The preview does not install packages
+or check credentials, provision services, validate LAN or TLS access, or
+write configuration.
+
+A trusted local launcher can also pass `--target-root PRIVATE_ROOT` to check
+an unused installation location alongside the selected package bundle and
+port. The preview reports the location check without displaying the path.
+On Linux, use a plain path on local storage under a private directory you
+own. On Windows, the check compares the plain path and its directory
+identities. Verify the inherited folder permissions separately before
+installation. Reopen the preview after changing the location or package
+selection. These checks describe what was observed during the preview.
+
+The preview opens the default browser on a separate temporary loopback port.
+Keep the printed URL private. Use `--no-browser` to print the URL for a local
+browser or a test driver. Select **Close preview** and wait for confirmation.
+You can then close the tab. Ctrl+C in the launcher also ends the preview.
+On WSL, use a browser that can reach the same local listener.
+
+On a blocked check, expand **Local diagnosis** in that preview result. Its
+reference ties the safe cause and the displayed message to that check
+attempt. The reference does not open a separate page or grant access.
+Diagnosis is part of the current protected response only and is not logged
+or retained by the launcher. If diagnosis is unavailable, the result and
+next step remain visible. Repeating the checks creates a fresh preview.
+
+### Prepare a desktop starter for the preview
+
+From the approved CRAFT and Shared environment, a local package preparer can
+create a starter in a new directory under a private, local parent:
+
+```text
+python -B -m craft_app.preview_starter prepare --wheelhouse WHEELS --manifest approved.json --output PREVIEW_PACKAGE
+```
+
+Open **CRAFT Preview.lnk** on Windows or **CRAFT Preview.desktop** with the
+desktop's normal launcher on Linux. Keep `preview-launch.py` in the same
+package directory. Windows uses the matching `pythonw.exe`, Tk and the
+system folder picker. Linux uses GIO-compatible desktop launching and the
+existing GTK 3 library. Both require a working graphical session and a local
+graphical browser. On WSL, the GTK session and browser must be able to reach
+the same loopback listener. The starter needs no online package source.
+
+Choose an existing parent folder, then enter one new folder name.
+Cancel either dialog to return without opening the preview. The chosen name
+is used only for the existing read-only location check. Select **Run checks**
+to see the package, port and location results, and **Close preview** to end
+the listener.
+
+The generated files are tied to the absolute paths of the prepared Python,
+approved CRAFT and Shared modules, manifest, wheelhouse and launcher script.
+Keep the package at its prepared location and those paths under trusted
+local control. A copy of the desktop shortcut still points to the original
+launcher and keeps the original package binding. The launcher checks its own path
+before importing CRAFT and refuses to run from a copied, moved or redirected
+script path. If the original is gone, prepare a new package at the intended
+location. The starter checks its Python
+executable and the approved manifest and wheels before opening the preview.
+The approved package manifest supplies the wheel checksums. The launcher
+uses the recorded module locations with an isolated Python import path.
+An approved checkout used as a source must stay protected by the operator.
+If the bundle, module locations or interpreter change, prepare a new starter
+in a fresh package directory. An early script or module check failure shows
+that instruction in a local dialog when desktop access is available, or on
+standard error when attached. If the bound Python executable is missing,
+the desktop handles the failed launch before the starter can display a
+message. Restore the approved environment and prepare a new starter.
+The supplied location is checked separately each time the starter is opened.
+
+### Install a local verification copy from the desktop
+
+An operator preparing a package can use the same approved Python, manifest
+and wheelhouse to create a separate local setup starter:
+
+```text
+python -B -m craft_app.preview_starter prepare-install --wheelhouse WHEELS --manifest approved.json --output SETUP_PACKAGE
+```
+
+Open **CRAFT Local Setup.lnk** on Windows or **CRAFT Local Setup.desktop**
+on Linux. Keep `local-setup-launch.py` and the package inputs at their
+prepared locations. On Windows choose a short path for a new folder under
+an existing private folder inside your Local AppData area. Setup checks
+the owner and access rules of the parent and the new folder. It requires
+inheritable full control for your account as the owner and allows entries
+for SYSTEM and Administrators. If the check fails, choose another private
+parent folder.
+Setup leaves existing permissions unchanged. On Linux choose a new folder
+under a private local directory you own, from your regular account. Keep
+the selected directory and prepared inputs under your control during setup.
+The starter binds the confirmed loopback plan and manifest to the candidate
+before it starts the portal and rechecks them before it commits the result.
+
+Choose a local portal port. Review the release, package versions, target
+and port in the confirmation dialog. Cancel to leave the target untouched.
+Confirm to install the approved wheels offline, start the real portal in
+probe mode and check its health over loopback. Wait for the result dialog.
+On success the installed generation is verified and stopped. No system
+service or automatic startup is configured. This is the same synthetic
+installation as `install --probe` below. It uses no operator data.
+
+Setup refuses an existing target. If a failed attempt can be fully verified
+and removed, you can reopen setup and try again. If the target's identity,
+protection or exclusive installer ownership can no longer be verified,
+setup stops its test portal and preserves the candidate and transaction
+record for review. Keep the folder and use the
+[installer inventory and removal procedure](UNINSTALL.md#remove-the-installation)
+before retrying. To check or start a successful installation again, use the
+[status and serve commands below](#check-the-packages-without-operator-data).
 
 ## Qualify wheels before installation or update
 
@@ -63,8 +190,8 @@ python -B -m craft_app.installer preflight --wheelhouse WHEELS --manifest approv
 
 Preflight reads the manifest and wheels without an installation root or a
 network connection. It checks the listed hashes, the CRAFT and Shared
-inventory (including Knowledge when listed), wheel metadata, platform
-tags, Python requirements and the versions required by the active
+inventory (including selected Knowledge and Archive wheels), wheel metadata,
+platform tags, Python requirements and the versions required by the active
 dependency markers. It follows requested dependency extras and rejects
 active direct URL requirements. It uses the interpreter's trusted
 `ensurepip` bundle for packaging rules and never imports the reviewed wheels.
@@ -76,6 +203,16 @@ JSON object with an `error` field to standard error. Keep the wheelhouse
 protected during verification and installation. Installation rechecks the
 copied files and still verifies dependency installation, native imports,
 the network plan and portal startup.
+
+### Include Archive in an offline installation
+
+Add the approved `craft-archive` wheel at version `0.1.0.dev2` and its
+SHA-256 to `wheels`, and its source commit to `commits`. Preflight checks
+that the wheel contains the `craft_archive` package. Use the same approved
+manifest and wheelhouse for `install` or `update`. The package is installed
+in the selected portal generation. Leave Archive out of the runtime
+`modules` setting. Archive integration in the portal is pending, and the
+installer starts no Archive service. Knowledge can be selected independently.
 
 ## Check the packages without operator data
 
@@ -173,8 +310,9 @@ retaining explicitly supplied modules, URL and proxy. Unknown settings are
 rejected. An update without a configuration preserves the current plan.
 
 - Use `"modules": ["knowledge"]` only with its approved wheel and
-  [operator settings](KNOWLEDGE.md). Archive has no runtime. Neither a
-  library nor a standard input/output session needs its own TCP port.
+  [operator settings](KNOWLEDGE.md). Archive is available as an optional wheel
+  and has no portal runtime. Neither a library nor a standard input/output
+  session needs its own TCP port.
 - For [direct HTTPS](PILOT.md#optional-direct-https), optionally run
   `python -B -m craft_app.local_tls portal-private` from a private working
   directory with the matching application and Shared dependencies installed.
@@ -204,6 +342,12 @@ rejected. An update without a configuration preserves the current plan.
 ## Update and recover
 
 Pause incoming work before switching. Expect a service interruption.
+A supervised SQL portal can check readiness while its enrolled catalog is
+sealed for maintenance. Startup verifies the configured session and the
+recorded catalog and authority state without issuing a search. Requests
+remain subject to the gate. The open-gate startup still checks exact search.
+Use this sealed startup only for the base portal without Knowledge enabled.
+
 The supervisor closes its own worker's input, waits for shutdown and can
 terminate that child if it fails to exit. It never signals a process by
 looking up the owner of a port. Use a separate deployment procedure for

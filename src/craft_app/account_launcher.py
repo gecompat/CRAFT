@@ -7,8 +7,7 @@ from getpass import getpass, GetPassWarning
 import sys
 import warnings
 
-from .__main__ import _open_authority, _run_local_client, _session
-from .accounts import LocalAccounts
+from ._mcp_startup import _mcp_runtime_imports
 
 
 def _private_password(prompt):
@@ -31,11 +30,12 @@ def _launch(args):
             return accounts.sign_in_from_os()
         return accounts.sign_in(args.login, _private_password("Password: "))
 
-    catalog, token = _session(args.knowledge, authenticate=authenticate)
+    start = _mcp_session if args.transport == "mcp" else _session
+    catalog, token = start(args.knowledge, authenticate=authenticate)
     _run_local_client(args.transport, catalog, token)
 
 
-def main(argv=None):
+def _parser():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     actions = parser.add_subparsers(dest="action", required=True)
 
@@ -88,7 +88,14 @@ def main(argv=None):
     analysis.add_argument("--membership")
     analysis.add_argument("--administrator", required=True)
 
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    _run(_parser().parse_args(argv))
+
+
+def _run(args):
     if args.action == "launch":
         _launch(args)
         return
@@ -123,8 +130,16 @@ def main(argv=None):
     print("Local account operation completed.")
 
 
+_cli_args = _parser().parse_args() if __name__ == "__main__" else None
+with _mcp_runtime_imports(
+        _cli_args is not None and _cli_args.action == "launch" and _cli_args.transport == "mcp"):
+    from .__main__ import _MCPStartupFailure, _mcp_session, _open_authority, _run_local_client, _session
+    from .accounts import LocalAccounts
+
 if __name__ == "__main__":
     try:
-        main()
+        _run(_cli_args)
+    except _MCPStartupFailure as error:
+        sys.exit(str(error))
     except Exception as error:
         sys.exit("Local account operation failed: " + type(error).__name__)

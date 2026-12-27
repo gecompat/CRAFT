@@ -14,6 +14,13 @@ import tempfile
 from zipfile import BadZipFile, ZipFile
 
 
+_BASE_PACKAGES = {"craft-evidence", "craft-evidence-shared"}
+_ARCHIVE = "craft-archive"
+_APPLICATION_PACKAGES = _BASE_PACKAGES | {"craft-knowledge", _ARCHIVE}
+_ARCHIVE_VERSION = "0.1.0.dev2"
+_DOCUMENT_LIMIT = 1024 * 1024
+
+
 class InstallationError(Exception):
     """Only operator-safe messages may be presented by the CLI."""
 
@@ -27,14 +34,23 @@ def _unique(items):
 
 def read(path):
     with path.open("rb") as stream:
-        raw = stream.read(1024 * 1024 + 1)
-    if len(raw) > 1024 * 1024:
+        return _decode_document(stream.read(_DOCUMENT_LIMIT + 1))
+
+
+def _decode_document(raw):
+    if len(raw) > _DOCUMENT_LIMIT:
         raise InstallationError("Document too large. Check the selected file.")
     return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique)
 
 
 def interpreter(slot):
     return slot / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def _child_flags():
+    if os.name == "nt" and Path(sys.executable).name.lower() == "pythonw.exe":
+        return subprocess.CREATE_NO_WINDOW
+    return 0
 
 
 def _run(python, *args, data=None, timeout=300):
@@ -44,7 +60,7 @@ def _run(python, *args, data=None, timeout=300):
     env["PIP_CONFIG_FILE"] = os.devnull
     result = subprocess.run([python, "-I", "-B", *args], env=env, timeout=timeout,
                             input=json.dumps(data).encode("ascii") if data else b"",
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=_child_flags())
     if result.returncode:
         raise InstallationError("Candidate failed. Check Python, wheel versions, dependencies "
                                 "and platform compatibility.")
@@ -64,14 +80,13 @@ def inspect_config(slot, config, versions=None):
 
 
 def _index(document):
-    required = {"craft-evidence", "craft-evidence-shared"}
     if (not isinstance(document, dict)
             or set(document) != {"schema", "release", "commits", "wheels"}
             or type(document["schema"]) is not int or document["schema"] != 1
             or not isinstance(document["release"], str)
             or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", document["release"])
             or not isinstance(document["commits"], dict)
-            or set(document["commits"]) not in (required, required | {"craft-knowledge"})
+            or not _BASE_PACKAGES <= document["commits"].keys() <= _APPLICATION_PACKAGES
             or any(not isinstance(value, str) or not re.fullmatch("[0-9a-f]{40}", value)
                    for value in document["commits"].values())
             or not isinstance(document["wheels"], dict) or not document["wheels"]):
@@ -113,9 +128,12 @@ def _verified_metadata(source, digest, target=None):
                 parser = BytesParser()
                 fields = parser.parsebytes(wheel.read(metadata), headersonly=True)
                 wheel_fields = parser.parsebytes(wheel.read(wheel_info), headersonly=True)
+                identity = _identity(fields)
+                if identity[0] == _ARCHIVE and paths.count("craft_archive/__init__.py") != 1:
+                    raise InstallationError("The Archive wheel must provide the craft_archive package.")
         except BadZipFile:
             raise InstallationError("Invalid wheel archive. Check the approved release.") from None
-    return dist_info, fields, wheel_fields
+    return dist_info, fields, wheel_fields, identity
 
 
 def _identity(fields):
@@ -132,8 +150,8 @@ def _identity(fields):
 
 
 def _copy_verified(source, target, digest):
-    _, fields, _ = _verified_metadata(source, digest, target)
-    return _identity(fields)
+    _, _, _, identity = _verified_metadata(source, digest, target)
+    return identity
 
 
 def _versions(document, identities):
@@ -142,14 +160,15 @@ def _versions(document, identities):
         if name in versions:
             raise InstallationError("Select exactly one wheel per package and target.")
         versions[name] = version
-    applications = {"craft-evidence", "craft-evidence-shared", "craft-knowledge"}
-    if set(versions) & applications != set(document["commits"]):
+    if versions.keys() & _APPLICATION_PACKAGES != document["commits"].keys():
         raise InstallationError("Application wheels and approved commits must match.")
+    if _ARCHIVE in versions and versions[_ARCHIVE] != _ARCHIVE_VERSION:
+        raise InstallationError(f"The supported Archive wheel version is {_ARCHIVE_VERSION}.")
     return versions
 
 
 def provision(slot, wheelhouse, manifest):
-    document = _index(read(manifest))
+    document = _index(_decode_document(manifest) if isinstance(manifest, bytes) else read(manifest))
     with tempfile.TemporaryDirectory(dir=slot) as temp:
         cache = Path(temp)
         verified = {filename: _copy_verified(wheelhouse / filename, cache / filename, digest)

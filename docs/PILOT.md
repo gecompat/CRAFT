@@ -61,9 +61,127 @@ local Python API.
 
 Use the existing catalog, live permissions database and verified model settings described above. Follow [runtime SQL setup](SEARCH.md#open-the-verified-databases-at-runtime) to supply the two verified store IDs and the serving login. Also supply `CRAFT_SOURCE` for the source directory and `CRAFT_TOKEN` for a current session via the trusted launcher. `CRAFT_PORT` still selects the SQL port. Start the portal with `python -m craft_app portal --config network.json`. Open `http://127.0.0.1:8181/` only after the process prints `{"ready":true}`. For IPv6 use `::1` and open `http://[::1]:8181/`. On a binding error, check the selected local address, permissions and port. The portal never changes ports automatically.
 
-The configured process checks an authorized exact search, rejects an invalid session and calls its own HTTP listener. Readiness covers those checks. Full semantic search, external access and recovery need separate verification. To add [Knowledgebase](KNOWLEDGE.md), supply its existing operator settings and set `"modules": ["knowledge"]` at the top level. The configured session must also pass a knowledge search in that context. Omit `--knowledge` when using a file. Archive has no runtime yet.
+The configured process checks an authorized exact search, rejects an invalid session and calls its own HTTP listener. Readiness covers those checks. Full semantic search, external access and recovery need separate verification. To add [Knowledgebase](KNOWLEDGE.md), supply its existing operator settings and set `"modules": ["knowledge"]` at the top level. The configured session must also pass a knowledge search in that context. Omit `--knowledge` when using a file. Archive has a [standalone local pilot](https://github.com/gecompat/CRAFT_Archive/blob/main/docs/CATALOG.md#try-the-synthetic-exercise). The configured CRAFT portal loads Knowledgebase only when requested. Archive catalog updates require a caller-provided connection to any installed CRAFT index or portal.
 
 With `--supervised`, keep standard input open until shutdown. The supervisor checks `GET /health` locally at the bound address with the internal Host and no forwarding headers or Origin. It reports session availability without refreshing idle time. For a disposable package check, add `--probe` to the supervised command. This requires loopback and uses only empty in-memory stores and a temporary session. It cannot verify operator data, SQL or a model.
+
+### Register a confirmed batch document locally
+
+The optional in-process Archive adapter offers
+`ArchiveService.register_batch_document(token, approval_id, scope, area=..., load_approval=...)`
+for the synthetic pilot. The trusted application supplies a single private
+`CatalogArea` and a live, actor-scoped lookup for the exact `CatalogApproval`.
+The approval binds the CRAFT review handle and revision, the document and its
+physical page order, and classification metadata. Inspection and copy must
+use the filing grants issued for that exact review handle. Registration uses
+its own trusted grant. Clients cannot supply these records as
+proof. A fresh Shared `RequestScope` and current CRAFT session are required
+on every attempt. `review_filing` still reports whole-file review metadata.
+
+Use an output already confirmed by Archive in that area's transfer journal. All cooperating writers in the
+managed area must share its file lease and use the order area lease, transfer
+lock, SQLite transaction. Keep the configured scope stable and exclude
+non-cooperating writers. The method holds the lease through confirmation of
+the catalog commit. Archive verifies the source, stored output and journal
+again. A repeated approved request can confirm the same entry after a lost
+response. On an unconfirmed outcome, reconcile the approved placement and
+catalog before retrying. Diagnostics use safe messages and an opaque
+reference when the trusted operator's diagnostic buffer can retain an event.
+
+The call needs the optional Archive package with
+`Catalog.register_batch_document`. It only registers a confirmed placement.
+Source and output files stay in place. Portal, MCP and configuration entry
+points keep their existing behavior. There is no OCR-text or index update.
+With CRAFT, Shared and Archive packages available, use
+`python -B -m unittest discover -s tests -p test_archive_handoff.py` from the
+repository root to exercise the local workflow with fictional files.
+
+For the local batch completion pilot, explicitly initialize an
+`OperationStore` in a dedicated private directory and enable completion on the
+existing synthetic Archive catalog with `Catalog.enable_batch_completion()`.
+On Windows, give the store directory an operator-only ACL before setup.
+The internal `ArchiveService.complete_batch` call takes a stable operation ID,
+a fresh request scope and session, and a tuple of current approval IDs, exact
+transfer jobs and classifications. Supply `pin_approvals(actor, operation_id)`
+as a context manager whose lookup returns current `CompletionApproval` records.
+Keep that approval view protected against updates until the context exits.
+Its lookup must read the pinned approval view without calling the CRAFT Store.
+
+The private store keeps the operation ID and a digest of its source, reviewed
+layout, area and exact outputs. Rebuild the live layout and approvals from
+authoritative inputs before retrying. `confirm_only=True` confirms an existing
+receipt without creating one. At the final catalog callback, CRAFT pins the
+local authority and checks the current session, grants and approval expiry
+with a five-second admission reserve. The authority and area lease stay pinned
+through catalog return. The reserve covers the expected short commit boundary.
+OS scheduling and SQLite storage can delay the physical write.
+
+Use one local authoritative Store and cooperating writers for this pilot. The
+caller preserves the original source and existing transfers. Exercise the
+boundary with `python -B -m unittest discover -s tests -p test_archive_completion.py`.
+
+### Diagnose portal feedback
+
+Follow the next step beside the failed operation. If your token was rejected,
+get a current token from the trusted launcher. If a page or statement is
+unavailable, use the same guidance whether its reference is stale or access
+has changed. For a partial PDF search, try Exact or repeat the search later.
+A browser timeout ends the wait for a reply. The server may still be working,
+so confirm the session state before repeating an unconfirmed sign-out.
+
+Share an opaque reference, when displayed, with the authorized operator.
+Trusted Python callers that own the listener returned by `portal.serve` can
+match it in `server.diagnostics()`. The snapshot has at most 128 events from
+the last ten minutes. It records safe operation, component, category, cause
+when known, and feedback. There is no browser endpoint or persistent log for
+these events. A connection failure or a response from an intermediary may
+have no portal event. Denials and missing objects share the same outward
+response, without an individual reference.
+
+## Connect an MCP client
+
+Register the stdio server as `craft-universe`. This is the name the server
+returns in the MCP initialize response.
+
+```json
+{
+  "mcpServers": {
+    "craft-universe": {
+      "command": "python",
+      "args": ["-B", "-m", "craft_app", "mcp"]
+    }
+  }
+}
+```
+
+Use the interpreter with CRAFT and Shared installed. Supply the catalog,
+authority, source, model and current session settings through the trusted
+launcher described above. Keep credentials and session tokens out of the
+client configuration. After initialization, the base server lists `search`
+and `open`.
+
+### Interpret MCP failures
+
+If a search is partial, use an exact query for a known phrase or try again
+later. If an open returns `Unavailable.`, refresh the search and use a
+current result. Ask the operator to check access if the item is still
+needed. The same response covers missing and hidden items.
+
+Trusted Python callers embedding the stdio server can supply a
+`diagnostic_sink` to `craft_app.mcp.run`. Its in-process events record a
+safe operation, component, category, known or undetermined cause, message
+and opaque reference. The reference belongs to the diagnostic event. The
+stdio client receives the usual MCP reply and can identify the failed
+request by its JSON-RPC ID where available. There is no MCP diagnostic tool.
+A missing diagnostic or failing sink leaves the client outcome unchanged.
+
+The local Python reference client, `craft_app.probe.run`, distinguishes
+session setup failures, lost connections and reply timeouts. If it reports
+uncertain delivery, check the local server before submitting a new request.
+The client sends each request once.
+
+For the optional exact-first Python workflow, see the
+[progressive search pilot](PROGRESSIVE_SEARCH.md).
 
 ## Optional direct HTTPS
 

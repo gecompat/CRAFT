@@ -2,7 +2,7 @@
 import base64
 from collections import Counter
 from dataclasses import dataclass, field
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
 import io
 import json
@@ -21,41 +21,48 @@ from craft_shared.governor import Governor
 from craft_shared.policy import Route, Limits, Policy, Step
 from craft_shared.request import RequestScope
 from .authority import identifier, identifiers, require_active_actor, resolve_session, window
+from .search import PROFILES, TopicPriority, definition_topic
 from .store import dump_snapshot, read_snapshot
-
-PROFILES = {"A": "e5-small-fd1525a9:prefix-v1:mean:384:cos:v1",
-            "B": "e5-small-fd1525a9:prefix-v1:mean:384:cos:reverse-v1"}
 
 
 _request = ContextVar("request", default="")
 _binding = ContextVar("binding")
 
 
-def measured(method):
+@contextmanager
+def _measure(catalog, operation, scope):
     """Keep process-local, content-free request summaries, including failures."""
+    request = uuid.uuid4().hex
+    marker = _request.set(request)
+    start = time.monotonic()
+    outcome = "failed"
+    try:
+        with scope:
+            active = _binding.set(scope)
+            try:
+                yield
+                scope.check()
+            finally:
+                _binding.reset(active)
+        outcome = "completed"
+    finally:
+        try:
+            attempts = [a for a in catalog.governor.history if a.attempt_id.startswith(request + "/")]
+            catalog.usage.append({"request": request, "operation": operation,
+                                  "seconds": time.monotonic()-start, "outcome": outcome,
+                                  "tokens": None, "cost": None,
+                                  "calls": [vars(a).copy() for a in attempts]})
+        except Exception:
+            pass
+        finally:
+            _request.reset(marker)
+
+
+def measured(method):
     @wraps(method)
     def call(self, *args, **kwargs):
-        request = uuid.uuid4().hex
-        marker = _request.set(request)
-        start = time.monotonic()
-        outcome = "failed"
-        try:
-            with RequestScope() as scope:
-                active = _binding.set(scope)
-                try:
-                    result = method(self, *args, **kwargs)
-                    scope.check()
-                finally:
-                    _binding.reset(active)
-            outcome = "completed"
-            return result
-        finally:
-            attempts = [a for a in self.governor.history if a.attempt_id.startswith(request + "/")]
-            self.usage.append({"request": request, "operation": method.__name__,
-                               "seconds": time.monotonic()-start, "outcome": outcome,
-                               "tokens": None, "cost": None,
-                               "calls": [vars(a).copy() for a in attempts]})
-            _request.reset(marker)
+        with _measure(self, method.__name__, RequestScope()):
+            return method(self, *args, **kwargs)
     return call
 
 
@@ -113,6 +120,16 @@ def _fingerprint(package):
                              separators=(",", ":"), ensure_ascii=False).encode())
 
 
+def _factor_required(state):
+    """Keep the restriction even when recovery deliberately omits credentials."""
+    actors = identifiers(state.get("factor_required", []))
+    actors.update(identifier(actor) for actor, account in state.get("local_accounts", {}).items()
+                  if "activation_factor" in account)
+    actors.update(identifier(record["actor"]) for record in state.get("first_activations", {}).values()
+                  if record["status"] == "activated")
+    return actors
+
+
 def _authority(state):
     """Only durable authorization decisions. Sessions are never restored."""
     if (not state.get("issuer") or not state.get("grants")
@@ -122,6 +139,9 @@ def _authority(state):
     for name in ("memberships", "groups", "denied", "validity", "blocked_actors"):
         if name in state:
             rights[name] = state[name]
+    required = _factor_required(state)
+    if required:
+        rights["factor_required"] = sorted(required)
     return rights
 
 
@@ -212,10 +232,22 @@ class Rights:
         self.store.commit(version, state)
         return token
 
-    def _issue_session(self, state, actor):
+    def _issue_session(self, state, actor, *, verified_factor=None):
         if identifier(actor) not in state.get("grants", {}):
             raise PermissionError()
         require_active_actor(state, actor)
+        # Only a trusted sign-in adapter may supply a freshly verified factor.
+        # Advance its event counter in the same CAS as the new session.
+        account = state.get("local_accounts", {}).get(actor, {})
+        if actor in _factor_required(state) or verified_factor is not None:
+            factor = account.get("activation_factor")
+            if (type(factor) is not dict or type(verified_factor) is not tuple
+                    or len(verified_factor) != 2 or type(verified_factor[0]) is not str
+                    or verified_factor[0] != factor.get("id")
+                    or type(verified_factor[1]) is not int or type(factor.get("last_event")) is not int
+                    or not 0 <= factor["last_event"] < verified_factor[1] < 2**63):
+                raise PermissionError("Local sign-in denied")
+            factor["last_event"] = verified_factor[1]
         token = secrets.token_urlsafe(32)
         now = self.store.now()
         state.setdefault("sessions", {})[digest(token.encode())] = {
@@ -316,19 +348,28 @@ class Catalog:
     def _model_guard(self, profile):
         return _binding.get().guard(lambda: profile in self.available & self.allowed_profiles)
 
-    def _encode(self, text, profile, query):
+    @contextmanager
+    def _model_slot(self, profile, kind, budget=None):
+        timeout = budget.remaining() if budget else 60
+        with self.governor.slot(_request.get() + "/" + uuid.uuid4().hex,
+                                kind=kind, allowed=self._model_guard(profile), timeout=timeout) as lease:
+            lease.check()
+            if budget:
+                budget.remaining()
+            yield lease
+            lease.check()
+            if budget:
+                budget.remaining()
+
+    def _encode(self, text, profile, query, *, kind=None, budget=None):
         if profile not in self.available & self.allowed_profiles or not self.model:
             raise ValueError("Profile unavailable")
-        with self.governor.slot(_request.get() + "/" + uuid.uuid4().hex,
-                                kind="interactive" if query else "background",
-                                allowed=self._model_guard(profile), timeout=60) as lease:
-            lease.check()
+        with self._model_slot(profile, kind or ("interactive" if query else "background"), budget) as lease:
             self._authorize_route("query" if query else "index")
             start = time.monotonic()
             vector = self.model.encode([text], profile, query=query)[0]
             lease.record(model_seconds=time.monotonic()-start, cache_hit=False)
             self.stats["queries" if query else "passages"] += 1
-            lease.check()
         return {"vector": vector, "profile": PROFILES[profile]}
 
     def _admit_input(self, label, guard, *, name=None):
@@ -420,15 +461,25 @@ class Catalog:
 
     @measured
     @admitted
-    def search(self, token, query, mode="hybrid"):
+    def search(self, token, query, mode="hybrid", *, touch_activity=True):
+        return self._search(token, query, mode, kind="interactive", touch_activity=touch_activity)
+
+    def _followup_search(self, token, query, budget):
+        with _measure(self, "search_followup", budget.scope), self.db._traffic():
+            budget.remaining()
+            return self._search(token, query, "hybrid", kind="background", budget=budget)
+
+    def _search(self, token, query, mode, *, kind, budget=None, touch_activity=True):
         if mode not in ("exact", "semantic", "hybrid") or not query.strip() or len(query) > 1024:
             raise ValueError("Invalid search")
+        topic = definition_topic(query) if mode == "semantic" else None
         with self.db.request(self.rights.store, token, action="search", query=query,
-                             fulltext=mode == "hybrid") as request:
+                             fulltext=mode == "hybrid", touch_activity=touch_activity) as request:
             self.checkpoint("after_scope")
             profiles = set(request.profiles)
             selected = profiles & self.available & self.allowed_profiles
             rankings = []
+            topic_priority = {}
             if mode != "semantic":
                 rankings.append(request.exact())
             if mode == "hybrid":
@@ -437,8 +488,13 @@ class Catalog:
             if mode != "exact":
                 for profile in sorted(selected):
                     self.checkpoint("before_model")
-                    question = self._encode(query, profile, True)
-                    rankings.append(request.semantic(profile, question))
+                    question = self._encode(query, profile, True, kind=kind, budget=budget)
+                    if topic:
+                        ranking, matched = request.semantic_topic(profile, question, topic)
+                        topic_priority.update(matched)
+                    else:
+                        ranking = request.semantic(profile, question)
+                    rankings.append(ranking)
             scores = Counter()
             for ranking in rankings:
                 for rank, anchor in enumerate(ranking, 1):
@@ -452,16 +508,15 @@ class Catalog:
             if tied:
                 # Compare tied passages in one transient space, using the last
                 # query vector and its profile. Never compare raw index scores.
-                with self.governor.slot(_request.get() + "/" + uuid.uuid4().hex,
-                                        kind="interactive", allowed=self._model_guard(profile),
-                                        timeout=60) as lease:
-                    lease.check()
+                with self._model_slot(profile, kind, budget) as lease:
                     self._authorize_route("rerank")
                     start = time.monotonic()
                     vectors = self.model.encode([p["passage"] for p in tied], profile)
                     lease.record(model_seconds=time.monotonic() - start)
                     self.stats["reranked"] += len(tied)
                     lease.check()
+                    if budget:
+                        budget.remaining()
                     for page, vector in zip(tied, vectors, strict=True):
                         tie_scores[page["anchor"]] = similarity(
                             question, {"profile": PROFILES[profile], "vector": vector})
@@ -471,19 +526,25 @@ class Catalog:
             hit.update(score=scores[page["anchor"]], summary=page["text"].splitlines()[-1][:160],
                        summary_origin="machine-extracted")
             hits.append(hit)
-        hits.sort(key=lambda hit: (
-            -hit["score"], -tie_scores.get(hit["anchor"], 0), hit["anchor"]))
+        # Two phrase matches must corroborate the topic before either
+        # priority group can change the order of the semantic hits.
+        if sum(priority == TopicPriority.PHRASE for priority in topic_priority.values()) < 2:
+            topic_priority.clear()
+        hits.sort(key=lambda hit: (-topic_priority.get(hit["anchor"], 0),
+                                  -hit["score"], -tie_scores.get(hit["anchor"], 0), hit["anchor"]))
         self.checkpoint("before_output")
+        if budget:
+            budget.remaining()
         if mode != "exact" and not selected <= self.available & self.allowed_profiles:
             raise PermissionError("Model route unavailable")
         return {"hits": hits, "partial": bool(profiles - selected) and mode != "exact"}
 
     @measured
     @admitted
-    def open(self, token, anchor):
+    def open(self, token, anchor, *, touch_activity=True):
         import pypdfium2 as pdfium
         from craft_shared.documents import _PDF_LOCK
-        with self.db.request(self.rights.store, token, action="open") as request:
+        with self.db.request(self.rights.store, token, action="open", touch_activity=touch_activity) as request:
             self.checkpoint("after_scope")
             page = request.open(anchor)
         try:

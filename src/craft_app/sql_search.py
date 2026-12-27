@@ -142,6 +142,12 @@ def needle(query):
     return key
 
 
+def phrase_key(blocks):
+    # Keep empty blocks and reserved markers as hard boundaries.
+    text = " ".join(_normalized(block) for block in blocks)
+    return "\x03".join(phrase(part) for part in re.split(r"  |[\x00-\x03]", text))
+
+
 def words(query):
     # Quote a literal word sequence. No caller-supplied full-text expression.
     return " ".join(re.findall(r"[^\W_]+", query, flags=re.UNICODE))
@@ -162,14 +168,12 @@ def project(cursor, generation, state):
             if item.get("online") is not True or label in state.get("deleted", ()):
                 continue
             for page in item.get("pages", ()):
-                blocks = " ".join(_normalized(x) for x in page["blocks"])
-                key = "\x03".join(phrase(x) for x in blocks.split("  "))
                 row = dict(document=_bounded(label, 400), filename=item["file"],
                            revision=_bounded(item["revision"], 128), page=page["page"],
                            anchor=_bounded(page["anchor"], 256), profile=_bounded(item["profile"], 128),
                            space=_bounded(page["embedding"]["profile"], 256),
                            embedding=page["embedding"]["vector"], evidence=page["evidence"],
-                           passage=page["text"], phrase=key)
+                           passage=page["text"], phrase=phrase_key(page["blocks"]))
                 row["fingerprint"] = sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
                 rows.append(row)
     cursor.execute(PROJECT, (json.dumps(rows, ensure_ascii=False, allow_nan=False,
@@ -394,8 +398,8 @@ def _bind(cursor, auth, catalog, ticket, proof):
     return cursor.fetchone()
 
 
-def admit(cursor, catalog, authority, token, clock, query, fulltext, action):
-    """Lock both generations, touch the session and copy matching revisions once."""
+def admit(cursor, catalog, authority, token, clock, query, fulltext, action, *, touch_activity=True):
+    """Lock both generations and copy matching revisions for the admitted session."""
     if catalog._identity == authority._identity:
         raise PermissionError("Separate stores required")
     if fulltext and catalog._runtime is None:
@@ -437,7 +441,7 @@ def admit(cursor, catalog, authority, token, clock, query, fulltext, action):
     issuer, revision = cursor.fetchone()
     if not issuer or type(revision) is not int or revision < 1:
         raise PermissionError()
-    if now - session["last"] > 1:
+    if touch_activity and now - session["last"] > 1:
         session["last"] = now
         cursor.execute(f"""
             UPDATE {auth}.dbo.craft_metadata

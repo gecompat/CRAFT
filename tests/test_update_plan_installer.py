@@ -12,6 +12,7 @@ from uuid import uuid4
 from zipfile import ZipFile
 
 from craft_app import installer
+from craft_app._installer_packages import _run, interpreter
 from craft_app.update_plan import PlanError, Release, Requirement, UpdateCoordinator, VersionRules, build_plan
 from craft_app.update_plan_installer import StoppedProbeBackend
 from craft_app.update_plan_packages import WheelBundle, select_bundle
@@ -48,7 +49,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b'{"ready": true}')
 
 def main():
-    if '--probe' not in sys.argv or '--supervised' not in sys.argv:
+    if ('--probe' in sys.argv) == LIVE or '--supervised' not in sys.argv:
         return 2
     configuration = Path(sys.argv[sys.argv.index('--config') + 1])
     service, = json.loads(configuration.read_text(encoding="ascii"))['services']
@@ -90,18 +91,29 @@ def make_wheel(directory, project, version, modules, dependencies=""):
     return path
 
 
-def make_bundle(directory, version, *, fail=False):
+def make_bundle(directory, version, *, fail=False, live=False, maintenance=False,
+                archive=False, knowledge=False):
     directory.mkdir()
     shared = make_wheel(directory, "craft-evidence-shared", version, {
         "craft_shared/__init__.py": "", "craft_shared/network.py": _NETWORK,
     })
+    readiness = 'MAINTENANCE_READINESS = "sealed-sql-v1"\n' if maintenance else ""
     app = make_wheel(directory, "craft-evidence", version, {
-        "craft_app/__init__.py": "", "craft_app/__main__.py": f"FAIL = {fail!r}\n" + _WORKER,
+        "craft_app/__init__.py": "", "craft_app/__main__.py": readiness + f"FAIL = {fail!r}\nLIVE = {live!r}\n" + _WORKER,
     }, f"Requires-Dist: craft-evidence-shared == {version}\n")
-    wheels = {wheel.name: sha256(wheel.read_bytes()).hexdigest() for wheel in (shared, app)}
+    packages = {"craft-evidence": app, "craft-evidence-shared": shared}
+    if knowledge:
+        packages["craft-knowledge"] = make_wheel(directory, "craft-knowledge", "1.0", {
+            "craft_knowledge/__init__.py": "",
+        })
+    if archive:
+        packages["craft-archive"] = make_wheel(directory, "craft-archive", "0.1.0.dev2", {
+            "craft_archive/__init__.py": "raise AssertionError('Archive must not auto-activate')\n",
+        })
+    wheels = {wheel.name: sha256(wheel.read_bytes()).hexdigest() for wheel in packages.values()}
     document = {"schema": 1, "release": f"synthetic-{version}",
-                "commits": {"craft-evidence": wheels[app.name][:40],
-                            "craft-evidence-shared": wheels[shared.name][:40]}, "wheels": wheels}
+                "commits": {name: wheels[wheel.name][:40] for name, wheel in packages.items()},
+                "wheels": wheels}
     manifest = directory / "manifest.json"
     manifest.write_text(json.dumps(document), encoding="ascii")
     return WheelBundle(directory, manifest, installer._digest(document))
@@ -138,7 +150,7 @@ class InstallerPlanTests(unittest.TestCase):
         self.area_handle.cleanup()
         self.assertFalse(self.area.exists())
 
-    def install(self, name, bundle, reservation):
+    def install(self, name, bundle, reservation, *, probe=True):
         endpoint = reservation.getsockname()
         reservation.close()
         root = self.area / name
@@ -148,8 +160,50 @@ class InstallerPlanTests(unittest.TestCase):
         ]}), encoding="ascii")
         installer.execute(SimpleNamespace(action="install", root=root,
                                           wheelhouse=bundle.wheelhouse, manifest=bundle.manifest,
-                                          config=config, probe=True, confirm_proxy=False))
+                                          config=config, probe=probe, confirm_proxy=False))
         return root, endpoint
+
+    def test_optional_archive_install_update_removal_and_rollback(self):
+        bundled = make_bundle(self.area / "A", "1.0", archive=True, knowledge=True)
+        without_archive = make_bundle(self.area / "B", "1.0", knowledge=True)
+        loopback = socket.getaddrinfo("localhost", 0, socket.AF_INET, socket.SOCK_STREAM)[0][4]
+        with socket.socket() as reservation:
+            reservation.bind(loopback)
+            root, _ = self.install("pilot", bundled, reservation)
+
+        data = root / "archive-data"
+        data.mkdir()
+        document = data / "retained.txt"
+        document.write_bytes(b"synthetic archive data")
+
+        def verify(archive, generation):
+            status = installer.execute(SimpleNamespace(action="status", root=root))
+            expected = {"craft-evidence": "1.0", "craft-evidence-shared": "1.0",
+                        "craft-knowledge": "1.0"}
+            if archive:
+                expected["craft-archive"] = "0.1.0.dev2"
+            self.assertEqual(status["versions"], expected)
+            self.assertEqual(status["modules"], [])
+            self.assertEqual(status["generation"], generation)
+            self.assertFalse(status["running"])
+            state = installer._state(root)
+            slot = installer._slot(root, state["current"]["slot"])
+            found = _run(interpreter(slot), "-c",
+                         "from importlib.util import find_spec; "
+                         "print(find_spec('craft_archive') is not None)")
+            self.assertEqual(found.strip(), str(archive).encode("ascii"))
+            self.assertEqual(document.read_bytes(), b"synthetic archive data")
+            self.assertFalse((root / "worker.json").exists())
+
+        verify(True, 1)
+        self.assertIn("craft-archive", bundled.check()["versions"])
+        self.assertNotIn("craft-archive", without_archive.check()["versions"])
+        installer.execute(SimpleNamespace(action="update", root=root,
+                                          wheelhouse=without_archive.wheelhouse,
+                                          manifest=without_archive.manifest, config=None))
+        verify(False, 2)
+        installer.execute(SimpleNamespace(action="rollback", root=root, config=None))
+        verify(True, 3)
 
     def test_real_installer_returns_all_probe_bundles_after_late_startup_failure(self):
         earlier = make_bundle(self.area / "A", "1.0")

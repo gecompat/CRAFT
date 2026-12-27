@@ -1,0 +1,258 @@
+"""Current, scoped system administration for trusted application adapters.
+
+A local recovery administrator, an ordinary session, document grants and
+delegated account creation each have their own authority. Only an explicit
+system administration assignment may authorize this mode. The application
+keeps its mode receipt server-side and discards it at process or session end.
+"""
+
+from contextlib import contextmanager
+import json
+import math
+import re
+import secrets
+
+from .accounts import _authenticated, _password
+from .authority import SESSION_IDLE_SECONDS, SESSION_MAX_SECONDS, identifier, require_active_actor, resolve_session, window
+from .service import _authority, digest
+from .store import CommitWindowClosed, StaleGeneration
+
+
+_GRANTS = "system_admin_grants"
+_EVENTS = "system_admin_factor_events"
+_MODE = "system_admin_mode"
+_DENIED = "System administration is unavailable. Check your current authorization and confirm again."
+_CONFIRM_SECONDS = 60
+_MODE_SECONDS = 600
+_RECEIPT = re.compile(r"[A-Za-z0-9_-]{43}")
+
+
+def _named(value):
+    value = identifier(value)
+    if not value.isprintable() or len(value) > 128 or value == "*":
+        raise ValueError("An exact administration binding is required")
+    return value
+
+
+def _receipt(mode):
+    if type(mode) is not str or _RECEIPT.fullmatch(mode) is None:
+        raise PermissionError(_DENIED)
+    return digest(mode.encode("ascii"))
+
+
+def _credential(account):
+    return digest(json.dumps([account["login"], account["password"]], sort_keys=True).encode("ascii"))
+
+
+def _record(event):
+    if type(event) is not tuple or len(event) != 2 or type(event[1]) is not int or not 0 <= event[1] < 2**63:
+        raise PermissionError(_DENIED)
+    return _named(event[0]), event[1]
+
+
+def _factor(value):
+    try:
+        return _named(value)
+    except ValueError:
+        raise PermissionError(_DENIED) from None
+
+
+class SystemAdministration:
+    """Use the same live authority as the application's ordinary sessions."""
+
+    def __init__(self, rights):
+        self._store = rights.store
+
+    def _write(self, prepare):
+        for _ in range(5):
+            generation, state = self._store.load()
+            result, bounds = prepare(state)
+            if result is False:
+                return False
+            try:
+                self._store.commit(generation, state, valid_during=bounds)
+            except StaleGeneration:
+                continue
+            except CommitWindowClosed:
+                raise PermissionError(_DENIED) from None
+            return result
+        raise RuntimeError("The administration change was not confirmed. Check the current session and try again.")
+
+    def assign(self, actor, scope, *, enabled, valid_from=None, valid_until=None):
+        """Change one explicit grant through an already authorized authority writer.
+
+        No application session or mode receipt permits calling this method.
+        Enrollment of a factor and account creation are independent operations.
+        """
+        actor, scope = identifier(actor), _named(scope)
+        bounds = window(valid_from, valid_until)
+        if type(enabled) is not bool or not enabled and bounds != [None, None]:
+            raise ValueError("Use an explicit system administration grant or withdrawal")
+
+        def update(state):
+            _authority(state)
+            grants = state.get(_GRANTS, {})
+            scopes = grants.get(actor, {})
+            existing = scopes.get(scope)
+            if enabled:
+                require_active_actor(state, actor)
+                account = state.get("local_accounts", {}).get(actor)
+                if account is None or actor not in state["grants"] or account.get("admin_only"):
+                    raise PermissionError(_DENIED)
+                if existing and existing["window"] == bounds:
+                    return False, None
+                scopes[scope] = {"id": secrets.token_hex(16), "window": bounds}
+                grants[actor] = scopes
+                state[_GRANTS] = grants
+            elif existing is not None:
+                del scopes[scope]
+                if not scopes:
+                    del grants[actor]
+                if not grants:
+                    del state[_GRANTS]
+            else:
+                return False, None
+            state["revision"] += 1
+            return True, None
+
+        return self._write(update)
+
+    @staticmethod
+    def _access(state, token, scope, now):
+        try:
+            actor, _, issuer, _ = resolve_session(state, token, now)
+            account = state["local_accounts"][actor]
+            ticket = state["sessions"][digest(token.encode())]
+            grant = state[_GRANTS][actor][scope]
+            grant_start, grant_end = window(*grant["window"])
+            access_start, access_end = window(*state.get("validity", {}).get(actor, [None, None]))
+            last, issued = ticket["last"], ticket["start"]
+            start = max(bound for bound in (last, issued, grant_start, access_start) if bound is not None)
+            end = min(bound for bound in (last + SESSION_IDLE_SECONDS, issued + SESSION_MAX_SECONDS,
+                                          ticket.get("expires"), grant_end, access_end) if bound is not None)
+            if account.get("admin_only") or not start <= now < end:
+                raise PermissionError()
+            return (issuer, actor, identifier(grant["id"])), account, ticket, end
+        except (PermissionError, AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            raise PermissionError(_DENIED) from None
+
+    def eligible(self, token, scope):
+        """Return whether the current session is eligible to confirm this mode."""
+        scope = _named(scope)
+        _, state = self._store.load()
+        try:
+            self._access(state, token, scope, self._store.now())
+        except PermissionError:
+            return False
+        return True
+
+    def start(self, token, scope, password, *, consume_factor):
+        """Confirm fresh password and MFA on the exact current session.
+
+        The trusted adapter's callback consumes one fresh factor response and
+        returns its opaque factor generation and increasing event sequence.
+        Keep the external factor binding stable through this call. The callback
+        runs while the authority is pinned and must not reenter this store.
+        An uncertain write is never retried and releases no mode receipt.
+        """
+        scope = _named(scope)
+        if not callable(consume_factor):
+            raise PermissionError(_DENIED)
+        version, initial = self._store.load()
+        started = self._store.now()
+        binding, account, _, _ = self._access(initial, token, scope, started)
+        try:
+            actor, _ = _authenticated(initial, account["login"], _password(password))
+            if actor != binding[1]:
+                raise PermissionError()
+        except (PermissionError, ValueError):
+            raise PermissionError(_DENIED) from None
+        credential = _credential(account)
+
+        with self._store.pinned() as (observed, current):
+            now = self._store.now()
+            if observed != version or not started <= now < started + _CONFIRM_SECONDS:
+                raise PermissionError(_DENIED)
+            self._access(current, token, scope, now)
+            try:
+                factor, sequence = _record(consume_factor())
+            except (PermissionError, TypeError, ValueError):
+                raise PermissionError(_DENIED) from None
+            confirmed = self._store.now()
+
+        mode = secrets.token_urlsafe(32)
+        expires = confirmed + _MODE_SECONDS
+
+        def issue(state):
+            now = self._store.now()
+            active, account, ticket, access_end = self._access(state, token, scope, now)
+            deadline = min(access_end, started + _CONFIRM_SECONDS)
+            if active != binding or _credential(account) != credential or not started <= confirmed <= now < deadline:
+                raise PermissionError(_DENIED)
+            events = state.setdefault(_EVENTS, {}).setdefault(binding[1], {})
+            if sequence <= events.get(factor, -1):
+                raise PermissionError(_DENIED)
+            events[factor] = sequence
+            ticket[_MODE] = {"scope": scope, "binding": list(binding), "digest": _receipt(mode),
+                             "credential": credential, "factor": factor, "window": [confirmed, expires]}
+            return mode, (now, deadline)
+
+        self._write(issue)
+        self.check(token, scope, mode, factor=factor)
+        return mode
+
+    @classmethod
+    def _remaining(cls, state, token, scope, expected, factor, now):
+        active, account, ticket, access_end = cls._access(state, token, scope, now)
+        try:
+            proof = ticket[_MODE]
+            if (proof["scope"] != scope or proof["binding"] != list(active) or proof["factor"] != factor
+                    or not secrets.compare_digest(proof["digest"], expected)
+                    or proof["credential"] != _credential(account)):
+                raise PermissionError()
+            start, expires = window(*proof["window"])
+            end = min(expires, access_end)
+            if not start <= now < end:
+                raise PermissionError()
+            return math.ceil(end - now)
+        except (PermissionError, KeyError, TypeError, ValueError, OverflowError):
+            raise PermissionError(_DENIED) from None
+
+    def check(self, token, scope, mode, *, factor):
+        """Check every privileged request with the current trusted factor generation."""
+        scope, expected, factor = _named(scope), _receipt(mode), _factor(factor)
+        _, state = self._store.load()
+        return self._remaining(state, token, scope, expected, factor, self._store.now())
+
+    @contextmanager
+    def guard(self, token, scope, mode, *, factor):
+        """Pin authority during a short action in a separate store.
+
+        Keep the external factor stable and call the yielded time check at the
+        action boundary. The action must not reenter this authority store.
+        """
+        scope, expected, factor = _named(scope), _receipt(mode), _factor(factor)
+        with self._store.pinned() as (_, state):
+            def recheck():
+                return self._remaining(state, token, scope, expected, factor, self._store.now())
+
+            recheck()
+            yield recheck
+
+    def stop(self, token, scope, mode):
+        """Remove only the matching current session's mode receipt."""
+        scope, expected = _named(scope), _receipt(mode)
+
+        def clear(state):
+            try:
+                resolve_session(state, token, self._store.now())
+                ticket = state["sessions"][digest(token.encode())]
+                proof = ticket.get(_MODE)
+                if proof and proof["scope"] == scope and secrets.compare_digest(proof["digest"], expected):
+                    del ticket[_MODE]
+                    return True, None
+            except (AttributeError, KeyError, PermissionError, TypeError, ValueError):
+                pass
+            return False, None
+
+        return self._write(clear)

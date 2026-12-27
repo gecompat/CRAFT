@@ -2,18 +2,74 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from enum import IntEnum
 from hashlib import sha256
+from itertools import product
 import json
 import math
+import re
 import time
+from typing import NamedTuple
 from uuid import uuid4
 
 from .authority import resolve_session
-from .sql_search import _database, admit, needle, words
+from .sql_search import _database, _normalized, admit, needle, phrase_key, words
 from .store import _decode, _encode
 
 _LIMIT = 100
 _current = ContextVar("search_request", default=None)
+
+PROFILES = {"A": "e5-small-fd1525a9:prefix-v1:mean:384:cos:v1",
+            "B": "e5-small-fd1525a9:prefix-v1:mean:384:cos:reverse-v1"}
+# B reverses the coordinates of the same E5 embeddings, preserving cosine.
+_MIN_SEMANTIC_COSINE = 0.81
+_CALIBRATED_COSINE = {PROFILES["A"]: _MIN_SEMANTIC_COSINE, PROFILES["B"]: _MIN_SEMANTIC_COSINE}
+_DEFINITION = re.compile(
+    r"(?:was (?:ist|sind|bedeutet|bedeuten|versteht man unter)|what (?:is|are)) (?P<term>.+)"
+    r"|what does (?P<meaning>.+) mean"
+)
+_TERM_WORD = re.compile(r"[^\W\d_][^\W_]*(?:-[^\W_]+)*")
+_ARTICLES = {"a", "an", "the", "der", "die", "das", "ein", "eine", "einen"}
+_COORDINATORS = {"and", "or", "und", "oder", "vs", "versus"}
+_SPELLINGS = {"modeling": ("modeling", "modelling"), "modelling": ("modeling", "modelling")}
+
+
+class TopicPriority(IntEnum):
+    WORDS = 1
+    PHRASE = 2
+
+
+class DefinitionTopic(NamedTuple):
+    phrases: tuple[str, ...]
+    word_groups: tuple[tuple[str, ...], ...]
+
+
+def definition_topic(query: str) -> DefinitionTopic | None:
+    """Return whole-phrase and whole-word keys for an explicit definition."""
+    if len(query) > 160:
+        return None
+    match = _DEFINITION.fullmatch(_normalized(query).removesuffix("?").rstrip())
+    if not match:
+        return None
+    term = match["term"] or match["meaning"]
+    first, separator, rest = term.partition(" ")
+    if separator and first in _ARTICLES:
+        term = rest
+    quotes = {'"': '"', "'": "'", "“": "”", "„": "“"}
+    if len(term) > 1 and quotes.get(term[0]) == term[-1]:
+        term = term[1:-1]
+    tokens = term.split()
+    if (not 2 <= len(tokens) <= 5 or _COORDINATORS.intersection(tokens)
+            or not all(_TERM_WORD.fullmatch(token) for token in tokens)):
+        return None
+    spellings = tuple(_SPELLINGS.get(token, (token,)) for token in tokens)
+    phrases = tuple(needle(" ".join(variant)) for variant in product(*spellings))
+    groups = tuple(dict.fromkeys(spellings))
+    # Repeating the same word or alternating spellings does not make a
+    # single word sufficient for the second priority group.
+    word_groups = (tuple(tuple(needle(word) for word in group) for group in groups)
+                   if len(groups) > 1 else ())
+    return DefinitionTopic(phrases, word_groups)
 
 
 def _vector(value):
@@ -32,12 +88,13 @@ def _cosine(left, right):
 class Request:
     """A private, single-context read. A new action needs a new request."""
 
-    def __init__(self, action, query, fulltext):
+    def __init__(self, action, query, fulltext, *, touch_activity):
         self.request_id = uuid4().hex
         self._active = True
         self._action = action
         self._query = query
         self._fulltext = fulltext
+        self._touch_activity = touch_activity
         self._issued = set()
         self._spaces = {}
 
@@ -59,11 +116,13 @@ class Request:
         if not set(anchors) <= self._issued:
             raise PermissionError()
 
-    def _profile(self, profile, question):
+    def _semantic_query(self, profile, question):
         self._check("search")
-        if self._spaces.get(profile) != {question["profile"]}:
+        expected = PROFILES.get(profile)
+        minimum = _CALIBRATED_COSINE.get(expected)
+        if minimum is None or question["profile"] != expected or self._spaces.get(profile) != {expected}:
             raise ValueError("Incompatible embeddings")
-        return _vector(question)
+        return _vector(question), minimum
 
     def close(self):
         self._active = False
@@ -81,7 +140,7 @@ class MemoryRequest(Request):
             self.actor, labels, self.issuer, self.revision = resolve_session(state, token, now)
             self.cutoff = now
             session = state["sessions"][sha256(token.encode()).hexdigest()]
-            if now - session["last"] > 1:
+            if self._touch_activity and now - session["last"] > 1:
                 session["last"] = now
                 authority._row = (version + 1, _encode(state))
             snapshot = _decode(catalog._row[1])
@@ -118,10 +177,23 @@ class MemoryRequest(Request):
                                      f" {term} " in f" {words(p['evidence']).casefold()} ")[:_LIMIT])
 
     def semantic(self, profile, question):
-        vector = self._profile(profile, question)
-        scores = [(_cosine(vector, _vector(p["embedding"])), a)
-                  for a, (_, item, p) in self.pages.items() if item["profile"] == profile]
-        return self._remember([a for _, a in sorted(scores, reverse=True)[:_LIMIT]])
+        vector, minimum = self._semantic_query(profile, question)
+        scores = ((_cosine(vector, _vector(p["embedding"])), a)
+                  for a, (_, item, p) in self.pages.items() if item["profile"] == profile)
+        relevant = sorted((entry for entry in scores if entry[0] >= minimum), reverse=True)[:_LIMIT]
+        return self._remember([anchor for _, anchor in relevant])
+
+    def semantic_topic(self, profile, question, topic):
+        ranking = self.semantic(profile, question)
+        matched = {}
+        for anchor in ranking:
+            key = phrase_key(self.pages[anchor][2]["blocks"])
+            if any(phrase in key for phrase in topic.phrases):
+                matched[anchor] = TopicPriority.PHRASE
+            elif topic.word_groups and all(any(word in key for word in group)
+                                           for group in topic.word_groups):
+                matched[anchor] = TopicPriority.WORDS
+        return ranking, matched
 
     def _page(self, anchor):
         if anchor not in self.pages:
@@ -149,10 +221,33 @@ class MemoryRequest(Request):
         self.origins = {}
 
 
-SEMANTIC = """
+_SEMANTIC_FROM = """FROM #Pages
+    CROSS APPLY (VALUES (VECTOR_DISTANCE('cosine',embedding,@query))) d(distance)
+    WHERE profile=%s AND space=%s AND d.distance<=%s
+    ORDER BY d.distance,anchor DESC
+"""
+SEMANTIC = f"""
     DECLARE @query vector(384)=CAST(%s AS vector(384));
-    SELECT TOP (100) anchor FROM #Pages WHERE profile=%s AND space=%s
-    ORDER BY VECTOR_DISTANCE('cosine',embedding,@query),anchor DESC;
+    SELECT TOP (100) anchor {_SEMANTIC_FROM};
+"""
+_SEMANTIC_TOPIC = f"""
+    DECLARE @query vector(384)=CAST(%s AS vector(384));
+    WITH ranked AS (
+        SELECT TOP (100) anchor,d.distance,phrase {_SEMANTIC_FROM}
+    ), word_groups AS (
+        SELECT value FROM OPENJSON(%s)
+    )
+    SELECT anchor,CASE WHEN EXISTS (
+        SELECT 1 FROM OPENJSON(%s) t
+        WHERE CHARINDEX(t.value,ranked.phrase COLLATE Latin1_General_100_BIN2)>0
+    ) THEN {TopicPriority.PHRASE.value}
+    WHEN EXISTS (SELECT 1 FROM word_groups) AND NOT EXISTS (
+        SELECT 1 FROM word_groups g WHERE NOT EXISTS (
+            SELECT 1 FROM OPENJSON(g.value) w
+            WHERE CHARINDEX(w.value,ranked.phrase COLLATE Latin1_General_100_BIN2)>0
+        )
+    ) THEN {TopicPriority.WORDS.value} ELSE 0 END
+    FROM ranked ORDER BY distance,anchor DESC;
 """
 
 
@@ -160,7 +255,8 @@ class SqlRequest(Request):
     def bind(self, cursor, catalog, authority, token, clock):
         self.cursor = cursor
         self.actor, self.issuer, self.revision, self.cutoff = admit(
-            cursor, catalog, authority, token, clock, self._query, self._fulltext, self._action)
+            cursor, catalog, authority, token, clock, self._query, self._fulltext, self._action,
+            touch_activity=self._touch_activity)
         cursor.execute("CREATE TABLE #Binding(id char(32) PRIMARY KEY); "
                        "INSERT #Binding VALUES (%s);", (self.request_id,))
         if self._action == "search":
@@ -194,10 +290,20 @@ class SqlRequest(Request):
             SELECT TOP (100) anchor FROM #Pages WHERE lexical=1 ORDER BY anchor;
         """)])
 
+    def _semantic_params(self, profile, question):
+        vector, minimum = self._semantic_query(profile, question)
+        return json.dumps(vector, allow_nan=False), profile, question["profile"], 1 - minimum
+
     def semantic(self, profile, question):
-        vector = self._profile(profile, question)
-        rows = self._rows(SEMANTIC, (json.dumps(vector, allow_nan=False), profile, question["profile"]))
-        return self._remember([row[0] for row in rows])
+        params = self._semantic_params(profile, question)
+        return self._remember([row[0] for row in self._rows(SEMANTIC, params)])
+
+    def semantic_topic(self, profile, question, topic):
+        params = self._semantic_params(profile, question)
+        rows = self._rows(_SEMANTIC_TOPIC, (*params, json.dumps(topic.word_groups), json.dumps(topic.phrases)))
+        return self._remember([anchor for anchor, _ in rows]), {
+            anchor: TopicPriority(priority) for anchor, priority in rows if priority
+        }
 
     def _pages(self, anchors):
         rows = self._rows("""
@@ -243,7 +349,9 @@ SET LOCK_TIMEOUT -1;
 
 
 @contextmanager
-def request(catalog, authority, token, action, query, fulltext, clock):
+def request(catalog, authority, token, action, query, fulltext, clock, *, touch_activity=True):
+    if type(touch_activity) is not bool:
+        raise TypeError("touch_activity must be a boolean")
     if (catalog is authority or action not in ("search", "open", "knowledge")
             or bool(catalog._connect) != bool(authority._connect)
             or (catalog._runtime, authority._runtime) not in ((None, None), ("catalog", "authority"))
@@ -254,7 +362,7 @@ def request(catalog, authority, token, action, query, fulltext, clock):
     if action != "search" and (query is not None or fulltext):
         raise ValueError("Unexpected search parameters")
     adapter = SqlRequest if catalog._connect else MemoryRequest
-    current = adapter(action, query, fulltext)
+    current = adapter(action, query, fulltext, touch_activity=touch_activity)
     marker = _current.set(current)
     try:
         if not catalog._connect:
