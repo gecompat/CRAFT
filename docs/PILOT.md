@@ -79,6 +79,8 @@ The trusted remembered-browser adapter can pass an explicit `SessionPolicy`
 when resuming a session. A successful current possession proof starts a new
 session idle window, with the original grant expiry as a hard limit. The
 adapter must continue to verify the current device, factor and access policy.
+Enrolling a browser on a ticket with custom limits keeps its configured idle
+window and applies the grant expiry as a hard limit.
 `RememberedBrowsers.session_window` reads the linked authority deadlines. An
 expired idle window for the sign-in grant still prevents another resumption.
 Activity in the running session cannot reopen an expired sign-in grant.

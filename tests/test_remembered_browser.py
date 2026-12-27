@@ -97,6 +97,23 @@ class RememberedBrowserTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.sequence()
 
+    def test_enrollment_preserves_the_configured_session_and_caps_only_the_sign_in_grant(self):
+        self.token = self.accounts.sign_in("test-reader", _PASSWORD, session_policy=SessionPolicy(3600))
+        self.enroll()
+        self.now = 12_900
+        with self.assertRaises(PermissionError):
+            self.sequence()
+        self.assertEqual(self.browser.session_window(self.token, _DEVICE, scope=_SCOPE),
+                         (12_900, 12_000, 15_600, 40_800))
+        self.now = 15_599
+        self.assertEqual(self.browser.activity(self.token, _DEVICE, scope=_SCOPE), 15_599)
+        with self.assertRaises(PermissionError):
+            self.sequence()
+        self.assertEqual(self.store.load()[1]["remembered_browsers"][_DEVICE]["last"], 12_000)
+        self.now = 19_199
+        with self.assertRaises(PermissionError):
+            self.browser.session_window(self.token, _DEVICE, scope=_SCOPE)
+
     def test_explicit_resume_starts_normal_idle_without_refreshing_the_grant(self):
         self.enroll()
         self.now += 899
