@@ -13,7 +13,7 @@ from math import isfinite
 import re
 import secrets
 
-from .authority import SessionPolicy, require_active_actor, resolve_session, session_window, window
+from .authority import SessionPolicy, require_active_actor, resolve_session, session_policy, session_window, window
 from .service import digest
 from .store import StaleGeneration
 
@@ -94,7 +94,7 @@ def _account(state, actor):
 
 def _browser_policy(record):
     try:
-        policy = SessionPolicy._read(record)
+        policy = session_policy(record)
         return SessionPolicy(min(policy.idle_seconds, _REMEMBER_POLICY.idle_seconds),
                              min(policy.max_seconds, _REMEMBER_POLICY.max_seconds))
     except ValueError:
@@ -204,7 +204,8 @@ class RememberedBrowsers:
             records[reference] = record
             state[_GRANTS] = records
             session.update({_REFERENCE: reference, "expires": expires_at})
-            policy._write(session)
+            if session_policy(session) != SessionPolicy():
+                session[_FRESH_SESSION] = True
             return None, min(limit, verified_until, idle_end)
 
         self._change(enroll)

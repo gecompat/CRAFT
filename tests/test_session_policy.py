@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from craft_app.accounts import LocalAccounts
-from craft_app.authority import SessionPolicy, session_window
+from craft_app.authority import SessionPolicy, session_policy, session_window
 from craft_app.remembered_browser import RememberedBrowsers
 from craft_app.service import Rights, digest
 from craft_app.sql_search import admit
@@ -34,6 +34,7 @@ class SessionPolicyTests(unittest.TestCase):
         policy = SessionPolicy(3600, 7200)
         new = self.rights.issue(self.actor, session_policy=policy)
         self.assertEqual(self.read_ticket(old), {"actor": self.actor, "start": self.now, "last": self.now})
+        self.assertEqual(session_policy(self.read_ticket(new)), policy)
         self.assertEqual(self.read_ticket(new)["session_policy"], [3600, 7200])
         self.now = 1000.0
         reopened = Store()
@@ -150,7 +151,7 @@ class SessionPolicyTests(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     enroll(begun + requested + 1)
                 enroll(begun + requested)
-                self.assertEqual(session_window(self.read_ticket(token)), (begun + remembered_idle, begun + requested))
+                self.assertEqual(session_window(self.read_ticket(token)), (begun + idle, begun + requested))
                 self.now += 5
                 sequence = browser.sequence(**params)
                 resumed, last, expires = browser.resume(**params, sequence=sequence,

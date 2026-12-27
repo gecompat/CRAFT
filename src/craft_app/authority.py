@@ -22,15 +22,6 @@ class SessionPolicy:
                 or not 1 <= self.idle_seconds <= self.max_seconds <= 2**31 - 1):
             raise ValueError("Invalid session policy")
 
-    @classmethod
-    def _read(cls, record):
-        if _SESSION_POLICY_FIELD not in record:
-            return _DEFAULT_SESSION_POLICY
-        pair = record[_SESSION_POLICY_FIELD]
-        if type(pair) is not list or len(pair) != 2:
-            raise ValueError("Invalid stored session policy")
-        return cls(*pair)
-
     def _write(self, record):
         if self == _DEFAULT_SESSION_POLICY:
             record.pop(_SESSION_POLICY_FIELD, None)
@@ -39,6 +30,16 @@ class SessionPolicy:
 
 
 _DEFAULT_SESSION_POLICY = SessionPolicy()
+
+
+def session_policy(ticket):
+    """Read the policy selected by the trusted issuer of a stored ticket."""
+    if _SESSION_POLICY_FIELD not in ticket:
+        return _DEFAULT_SESSION_POLICY
+    pair = ticket[_SESSION_POLICY_FIELD]
+    if type(pair) is not list or len(pair) != 2:
+        raise ValueError("Invalid stored session policy")
+    return SessionPolicy(*pair)
 
 
 def identifier(value):
@@ -69,7 +70,7 @@ def require_active_actor(state, actor):
 
 def session_window(ticket):
     """Return the exclusive idle and absolute deadlines of a stored ticket."""
-    policy = SessionPolicy._read(ticket)
+    policy = session_policy(ticket)
     last, start = ticket["last"], ticket["start"]
     if last is None or start is None:
         raise ValueError("Invalid session timestamps")
