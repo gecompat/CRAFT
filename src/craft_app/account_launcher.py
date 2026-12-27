@@ -1,6 +1,8 @@
 """Use local accounts and administrative recovery at a trusted local terminal."""
 
 import argparse
+from dataclasses import asdict
+import json
 from getpass import getpass, GetPassWarning
 import sys
 import warnings
@@ -79,6 +81,13 @@ def _parser():
     membership.add_argument("group")
     membership.add_argument("--administrator", required=True)
 
+    analysis = actions.add_parser("analyze-departure", help="Preview departure in the base",
+                                  allow_abbrev=False)
+    analysis.add_argument("login")
+    analysis.add_argument("mode", choices=("regular", "immediate", "partial"))
+    analysis.add_argument("--membership")
+    analysis.add_argument("--administrator", required=True)
+
     return parser
 
 
@@ -108,6 +117,12 @@ def _run(args):
         accounts.recover_admin(args.login, _new_password())
     else:
         administrator = (args.administrator, _private_password("Administrator password: "))
+        if args.action == "analyze-departure":
+            report = accounts.analyze_departure(args.login, mode=args.mode,
+                                                membership=args.membership, admin=administrator)
+            print(json.dumps({**asdict(report), "coverage": "base_only",
+                              "complete": report.complete}, sort_keys=True))
+            return
         if args.action == "block":
             accounts.block(args.login, admin=administrator)
         else:
