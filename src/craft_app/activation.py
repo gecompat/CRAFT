@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from .accounts import (
     _CREATION_REFERENCE, _creation_scope, _credential, _display_name, _login,
-    _password, _pending_user_creations, UserCreationWriteNotApplied,
+    _password, _pending_user_creations, _reserve_user_login, UserCreationWriteNotApplied,
     UserCreationWriteUnconfirmed,
 )
 from .authority import require_active_actor, window
@@ -156,13 +156,25 @@ class FirstActivation:
                             revision=uuid4().hex if revision is None else _opaque(revision))
 
     @_neutral
+    def prepare_and_issue(self, token, scope, login, display_name, *, reference, confirmation,
+                          expires_at, revision):
+        """Reserve an unused login and issue its first invitation with one confirmation.
+
+        Keep the attempt's reference and revision before calling. On an uncertain
+        outcome, read status for that exact request. It returns no invitation.
+        """
+        return self._change(token, scope, login, display_name, _opaque(reference), confirmation,
+                            revoke=False, expires_at=expires_at, previous_revision=None,
+                            revision=_opaque(revision), reserve=True)
+
+    @_neutral
     def revoke(self, token, scope, login, display_name, *, reference, confirmation,
                previous_revision=_UNSPECIFIED):
         return self._change(token, scope, login, display_name, reference, confirmation,
                             revoke=True, expires_at=None, previous_revision=previous_revision)
 
     def _change(self, token, scope, login, display_name, reference, confirmation, *, revoke, expires_at,
-                previous_revision, revision=None):
+                previous_revision, revision=None, reserve=False):
         with _write_pin(self._admin(token)) as admin_end:
             now = self._store.now()
             deadline = _deadline(now, admin_end)
@@ -174,6 +186,8 @@ class FirstActivation:
 
             def change(_version, state, issuer, actor):
                 binding = _binding(issuer, actor, scope, login, display_name)
+                if reserve:
+                    _reserve_user_login(state, reference, binding)
                 previous = _entry(state, reference, binding)
                 if previous and previous["status"] == "activated":
                     raise PermissionError()
@@ -193,9 +207,13 @@ class FirstActivation:
                     record = dict(binding=binding, status="invited", actor=uuid4().hex, revision=revision,
                                   verifier=digest(invitation.encode()), window=[now, end])
                 state.setdefault("first_activations", {})[reference] = record
+                if reserve:
+                    return {"reference": reference, "status": "invited", "revision": revision, "expires_at": end}
 
-            self._accounts._commit_user_creation(token, scope, change, confirmation=confirmation,
-                                                  deadline=deadline)
+            result = self._accounts._commit_user_creation(token, scope, change, confirmation=confirmation,
+                                                           deadline=deadline)
+            if reserve:
+                return {**result, "invitation": invitation}
             return {"reference": reference, "status": "revoked"} if revoke else invitation
 
     @_neutral
