@@ -20,7 +20,7 @@ from craft_shared.documents import extract_pdf, virtual_chunks
 from craft_shared.governor import Governor
 from craft_shared.policy import Route, Limits, Policy, Step
 from craft_shared.request import RequestScope
-from .authority import identifier, identifiers, require_active_actor, resolve_session, window
+from .authority import SessionPolicy, identifier, identifiers, require_active_actor, resolve_session, session_window, window
 from .search import PROFILES, TopicPriority, definition_topic
 from .store import dump_snapshot, read_snapshot
 
@@ -226,13 +226,16 @@ class Rights:
             raise ValueError("Authority must be empty")
         return self.store.commit(0, _authority(control.read()["rights"]))
 
-    def issue(self, actor):
+    def issue(self, actor, *, session_policy=None):
+        """Issue a ticket using a policy selected by the trusted caller."""
         version, state = self.store.load()
-        token = self._issue_session(state, actor)
+        token = self._issue_session(state, actor, session_policy=session_policy)
         self.store.commit(version, state)
         return token
 
-    def _issue_session(self, state, actor, *, verified_factor=None):
+    def _issue_session(self, state, actor, *, verified_factor=None, session_policy=None):
+        if session_policy is not None and type(session_policy) is not SessionPolicy:
+            raise ValueError("Invalid session policy")
         if identifier(actor) not in state.get("grants", {}):
             raise PermissionError()
         require_active_actor(state, actor)
@@ -250,8 +253,10 @@ class Rights:
             factor["last_event"] = verified_factor[1]
         token = secrets.token_urlsafe(32)
         now = self.store.now()
-        state.setdefault("sessions", {})[digest(token.encode())] = {
-            "actor": actor, "start": now, "last": now}
+        ticket = {"actor": actor, "start": now, "last": now}
+        if session_policy is not None:
+            session_policy._write(ticket)
+        state.setdefault("sessions", {})[digest(token.encode())] = ticket
         return token
 
     @staticmethod
@@ -295,9 +300,10 @@ class Rights:
             result = resolve_session(state, token, now)
             session = state["sessions"][digest(token.encode())]
             if touch and now - session["last"] > 1:
+                end = min(session_window(session))
                 session["last"] = now
                 try:
-                    self.store.commit(version, state)
+                    self.store.commit(version, state, valid_during=(now, end))
                 except RuntimeError:
                     continue
             return result

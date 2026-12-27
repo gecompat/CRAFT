@@ -13,7 +13,7 @@ from math import isfinite
 import re
 import secrets
 
-from .authority import SESSION_IDLE_SECONDS, SESSION_MAX_SECONDS, require_active_actor, resolve_session, window
+from .authority import SessionPolicy, require_active_actor, resolve_session, session_window, window
 from .service import digest
 from .store import StaleGeneration
 
@@ -23,6 +23,7 @@ _PROOF_SECONDS = 120
 _GRANTS = "remembered_browsers"
 _REFERENCE = "remembered_browser"
 _DENIED = "Browser sign-in unavailable. Sign in with your password and second factor."
+_REMEMBER_POLICY = SessionPolicy()
 
 
 def _hex_id(value, size):
@@ -90,10 +91,26 @@ def _account(state, actor):
     return digest(json.dumps([login, credential], sort_keys=True).encode("ascii"))
 
 
+def _browser_policy(record):
+    try:
+        policy = SessionPolicy._read(record)
+        return SessionPolicy(min(policy.idle_seconds, _REMEMBER_POLICY.idle_seconds),
+                             min(policy.max_seconds, _REMEMBER_POLICY.max_seconds))
+    except ValueError:
+        raise PermissionError(_DENIED) from None
+
+
+def _browser_deadline(record):
+    last, expires = _time(record["last"]), _time(record["expires"])
+    return min(expires, last + _browser_policy(record).idle_seconds)
+
+
 def _active_until(state, actor, record, now):
     start, end = window(*state.get("validity", {}).get(actor, [None, None]))
-    expires, last = _time(record["expires"]), _time(record["last"])
-    limit = min(expires, last + SESSION_IDLE_SECONDS, end if end is not None else expires)
+    last = _time(record["last"])
+    limit = _browser_deadline(record)
+    if end is not None:
+        limit = min(limit, end)
     if not last <= now < limit or (start is not None and now < start):
         raise PermissionError(_DENIED)
     return limit
@@ -150,25 +167,29 @@ class RememberedBrowsers:
         def enroll(state, now):
             issuer, actor, _, session = self._session(state, token, now)
             start = session["start"]
+            policy = _browser_policy(session)
+            idle_end, absolute_end = session_window(session)
             records = _grants(state)
             if (reference in records or _REFERENCE in session
                     or not now < verified_until <= start + _ENROLLMENT_SECONDS
-                    or not now < expires_at <= start + SESSION_MAX_SECONDS):
+                    or not now < expires_at <= min(absolute_end, start + policy.max_seconds)):
                 raise PermissionError(_DENIED)
             for old_reference, old in list(records.items()):
                 if (old["actor"] == actor and old["scope"] == scope
-                        and now >= min(old["expires"], old["last"] + SESSION_IDLE_SECONDS)):
+                        and now >= _browser_deadline(old)):
                     _revoke(state, records, old_reference)
             record = {
                 "issuer": issuer, "actor": actor, "scope": scope, "key": key_fingerprint,
                 "factor": factor, "account": _account(state, actor), "last": now,
                 "expires": expires_at, "sequence": secrets.token_hex(16),
             }
+            policy._write(record)
             limit = _active_until(state, actor, record, now)
             records[reference] = record
             state[_GRANTS] = records
             session.update({_REFERENCE: reference, "expires": expires_at})
-            return None, min(limit, verified_until)
+            policy._write(session)
+            return None, min(limit, verified_until, idle_end)
 
         self._change(enroll)
 
@@ -205,7 +226,7 @@ class RememberedBrowsers:
                 raise PermissionError(_DENIED)
             actor, last, expires = record["actor"], record["last"], record["expires"]
             _drop_sessions(state, reference)
-            token = self._rights._issue_session(state, actor)
+            token = self._rights._issue_session(state, actor, session_policy=_browser_policy(record))
             state["sessions"][digest(token.encode())].update({
                 _REFERENCE: reference, "last": last, "expires": expires,
             })
@@ -226,7 +247,7 @@ class RememberedBrowsers:
                     or (record["issuer"], record["actor"]) != (issuer, actor)
                     or record["account"] != _account(state, actor)):
                 raise PermissionError(_DENIED)
-            end = _active_until(state, actor, record, now)
+            end = min(_active_until(state, actor, record, now), *session_window(session))
             record["last"] = session["last"] = now
             return now, end
 

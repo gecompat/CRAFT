@@ -13,7 +13,7 @@ import re
 import secrets
 
 from .accounts import _authenticated, _password
-from .authority import SESSION_IDLE_SECONDS, SESSION_MAX_SECONDS, identifier, require_active_actor, resolve_session, window
+from .authority import identifier, require_active_actor, resolve_session, session_window, window
 from .service import _authority, digest
 from .store import CommitWindowClosed, StaleGeneration
 
@@ -128,8 +128,7 @@ class SystemAdministration:
             access_start, access_end = window(*state.get("validity", {}).get(actor, [None, None]))
             last, issued = ticket["last"], ticket["start"]
             start = max(bound for bound in (last, issued, grant_start, access_start) if bound is not None)
-            end = min(bound for bound in (last + SESSION_IDLE_SECONDS, issued + SESSION_MAX_SECONDS,
-                                          ticket.get("expires"), grant_end, access_end) if bound is not None)
+            end = min(bound for bound in (*session_window(ticket), grant_end, access_end) if bound is not None)
             if account.get("admin_only") or not start <= now < end:
                 raise PermissionError()
             return (issuer, actor, identifier(grant["id"])), account, ticket, end
