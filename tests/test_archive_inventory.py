@@ -104,3 +104,17 @@ class ArchiveInventoryTests(unittest.TestCase):
                 self.preview(deliver=delivered.append)
         self.assertEqual(delivered, [])
         self.assertEqual(self.preview(), {"files": []})
+
+    def test_legacy_lock_is_used_only_when_read_only_api_is_absent(self):
+        self.owner.rights.change(self.owner.actor, self.labels)
+        with patch.dict(vars(transfer)):
+            vars(transfer).pop("_read_only_file_lock", None)
+            with patch.object(transfer, "_file_lock", wraps=transfer._file_lock) as legacy:
+                self.assertEqual(len(self.preview()["files"]), 1)
+                legacy.assert_called_once_with(self.binding.verify(), create=False)
+
+        with (patch.object(transfer, "_read_only_file_lock", create=True,
+                           side_effect=transfer.CopyError("Synthetic lock contention")),
+              patch.object(transfer, "_file_lock") as legacy, self.assertRaises(ArchiveUnavailable)):
+            self.preview()
+        legacy.assert_not_called()

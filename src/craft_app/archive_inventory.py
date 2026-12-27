@@ -110,7 +110,14 @@ def preview_inventory(service, token, scope, binding, rule, deliver):
 
     actor, granted = authorize(generation, snapshot)
     lock = binding.verify()
-    with transfer._file_lock(lock, create=False):
+    try:
+        acquire_read_only = transfer._read_only_file_lock
+    except AttributeError:
+        # Older optional Archive installations expose only the existing writer-compatible lock.
+        area_lock = transfer._file_lock(lock, create=False)
+    else:
+        area_lock = acquire_read_only(lock)
+    with area_lock:
         if binding.verify() != lock:
             raise _Denied("binding")
 
