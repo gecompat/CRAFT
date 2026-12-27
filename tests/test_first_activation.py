@@ -8,7 +8,7 @@ from unittest.mock import patch
 from craft_app.accounts import LocalAccounts, UserCreationWriteUnconfirmed
 from craft_app.activation import FirstActivation, VerifiedActivationFactor
 from craft_app.creation_confirmation import VerifiedFactorEvent
-from craft_app.service import Rights, _authority
+from craft_app.service import Rights, _authority, digest
 from craft_app.store import Store
 
 
@@ -19,6 +19,9 @@ FACTOR = "2" * 32
 SCOPE = "synthetic-east"
 LOGIN = "test-recipient"
 NAME = "Synthetic Recipient"
+NEW_REFERENCE = "7" * 32
+NEW_REVISION = "8" * 32
+NEW_LOGIN = "test-new-recipient"
 
 
 class ActivationTests(unittest.TestCase):
@@ -86,6 +89,151 @@ class ActivationTests(unittest.TestCase):
             fn(*args, **kwargs)
         self.assertEqual(self.store.load(), before)
         return str(error.exception)
+
+    def prepare_and_issue(self, confirmation, *, reference=NEW_REFERENCE, revision=NEW_REVISION,
+                          login=NEW_LOGIN, expires_at=180.0):
+        return self.flow.prepare_and_issue(self.token, SCOPE, login, NAME, reference=reference,
+                                           confirmation=confirmation, expires_at=expires_at, revision=revision)
+
+    def new_status(self):
+        return self.flow.status(self.token, SCOPE, NEW_LOGIN, NAME, reference=NEW_REFERENCE)
+
+    def test_prepare_and_issue_publishes_both_records_with_one_confirmation(self):
+        proof = self.confirm()
+        version, before = self.store.load()
+        commit = self.store.commit
+
+        def guarded(generation, state, *, valid_during):
+            self.assertTrue(self.admin)
+            self.assertIn(NEW_REFERENCE, state["pending_user_creations"])
+            self.assertIn(NEW_REFERENCE, state["first_activations"])
+            self.assertNotIn("user_creation_confirmation", state["sessions"][digest(self.token.encode())])
+            self.assertEqual(valid_during, (100.0, 115.0))
+            return commit(generation, state, valid_during=valid_during)
+
+        with patch.object(self.flow, "_admin", wraps=self.pin_admin) as admin:
+            with patch.object(self.store, "commit", side_effect=guarded) as write:
+                issued = self.prepare_and_issue(proof)
+            admin.assert_called_once_with(self.token)
+            write.assert_called_once()
+        self.assertFalse(self.admin)
+        invitation = issued.pop("invitation")
+        status = {"reference": NEW_REFERENCE, "status": "invited", "revision": NEW_REVISION}
+        self.assertEqual(issued, {**status, "expires_at": 180.0})
+        self.assertEqual(self.new_status(), status)
+        committed, after = self.store.load()
+        self.assertEqual(committed, version + 1)
+        self.assertEqual(after["local_accounts"], before["local_accounts"])
+        self.assertEqual(after["grants"], before["grants"])
+        verifier = after["first_activations"][NEW_REFERENCE]["verifier"]
+        self.assertTrue(verifier == digest(invitation.encode()) and invitation not in str(after))
+        self.denied(self.prepare_and_issue, proof, reference="9" * 32, login="test-unused")
+        self.assertEqual(self.flow.activate(NEW_REFERENCE, invitation, PERSONAL, "test-verified"),
+                         {"reference": NEW_REFERENCE, "status": "activated"})
+        self.denied(self.flow.activate, NEW_REFERENCE, invitation, PERSONAL, "test-verified")
+
+    def test_prepare_and_issue_checks_each_deadline_at_the_store_write(self):
+        commit = self.store.commit
+        for boundary in ("admin", "ticket", "grant", "account", "confirmation", "invitation"):
+            with self.subTest(boundary=boundary):
+                self.now = 100.0
+                self.admin_end = 103.0 if boundary == "admin" else 200.0
+                self.accounts.set_user_creation(self.creator, SCOPE, enabled=True,
+                                                valid_until=103.0 if boundary == "grant" else None)
+                self.rights.policy(self.creator, valid_until=103.0 if boundary == "account" else None)
+                version, state = self.store.load()
+                ticket = state["sessions"][digest(self.token.encode())]
+                if boundary == "ticket":
+                    ticket["expires"] = 103.0
+                else:
+                    ticket.pop("expires", None)
+                commit(version, state)
+                proof = self.confirm()
+                deadline = 115.0 if boundary == "confirmation" else 103.0
+
+                def expire(version, state, *, valid_during):
+                    self.assertTrue(self.admin)
+                    self.assertIn(NEW_REFERENCE, state["pending_user_creations"])
+                    self.assertIn(NEW_REFERENCE, state["first_activations"])
+                    self.assertEqual(valid_during, (100.0, deadline))
+                    self.now = deadline
+                    return commit(version, state, valid_during=valid_during)
+
+                with patch.object(self.store, "commit", side_effect=expire) as write:
+                    self.denied(self.prepare_and_issue, proof,
+                                expires_at=103.0 if boundary == "invitation" else 180.0)
+                    write.assert_called_once()
+                _, current = self.store.load()
+                self.assertNotIn(NEW_REFERENCE, current["pending_user_creations"])
+                self.assertNotIn(NEW_REFERENCE, current.get("first_activations", {}))
+
+    def test_prepare_and_issue_denies_withdrawal_even_if_scope_is_restored(self):
+        other_scope = "synthetic-west"
+        self.accounts.set_user_creation(self.creator, other_scope, enabled=True)
+        other_token = self.accounts.sign_in("test-creator", PASSWORD)
+        self.accounts.confirm_user_creation(other_token, other_scope, PASSWORD, "test-proof")
+        other_session = digest(other_token.encode())
+        proof = self.confirm()
+        commit = self.store.commit
+        attempted = []
+
+        def withdraw_and_restore(version, state, *, valid_during=None):
+            if valid_during is not None:
+                self.assertTrue(self.admin)
+                attempted.append(version)
+                self.accounts.set_user_creation(self.creator, SCOPE, enabled=False)
+                self.accounts.set_user_creation(self.creator, SCOPE, enabled=True)
+            return commit(version, state, valid_during=valid_during)
+
+        with patch.object(self.store, "commit", side_effect=withdraw_and_restore):
+            with self.assertRaises(PermissionError):
+                self.prepare_and_issue(proof)
+        self.assertEqual(len(attempted), 1)
+        _, state = self.store.load()
+        self.assertNotIn(NEW_REFERENCE, state["pending_user_creations"])
+        self.assertNotIn(NEW_REFERENCE, state.get("first_activations", {}))
+        self.assertIn("user_creation_confirmation", state["sessions"][other_session])
+        self.denied(self.prepare_and_issue, proof)
+        self.assertEqual(self.prepare_and_issue(self.confirm())["status"], "invited")
+
+    def test_prepare_and_issue_recovers_from_lost_write_reply_without_reissuing(self):
+        proof = self.confirm()
+        commit = self.store.commit
+        version, _ = self.store.load()
+
+        def lose_reply(*args, **kwargs):
+            self.assertTrue(self.admin)
+            commit(*args, **kwargs)
+            raise RuntimeError("synthetic acknowledgement lost")
+
+        with patch.object(self.store, "commit", side_effect=lose_reply) as write:
+            with self.assertRaises(UserCreationWriteUnconfirmed) as error:
+                self.prepare_and_issue(proof)
+            write.assert_called_once()
+        self.assertNotIn("synthetic acknowledgement lost", str(error.exception))
+        current, state = self.store.load()
+        self.assertEqual(current, version + 1)
+        self.assertIn(NEW_REFERENCE, state["pending_user_creations"])
+        outcome = {"reference": NEW_REFERENCE, "status": "invited", "revision": NEW_REVISION}
+        self.assertEqual(self.new_status(), outcome)
+        self.assertEqual(self.store.load(), (current, state))
+        self.denied(self.prepare_and_issue, self.confirm())
+        self.assertEqual(self.new_status(), outcome)
+
+    def test_prepare_and_issue_refuses_name_reference_and_confirmation_collisions(self):
+        proof = self.confirm()
+        for overrides in ({"login": "TEST-RECIPIENT"}, {"login": "Test-Creator"},
+                          {"reference": REFERENCE}, {"revision": "invalid"}):
+            with self.subTest(fields=tuple(overrides)):
+                self.denied(self.prepare_and_issue, proof, **overrides)
+        self.denied(self.prepare_and_issue, None)
+        self.denied(FirstActivation(self.accounts).prepare_and_issue, self.token, SCOPE, NEW_LOGIN, NAME,
+                    reference=NEW_REFERENCE, confirmation=proof, expires_at=180.0, revision=NEW_REVISION)
+        self.prepare_and_issue(proof)
+        fresh = self.confirm()
+        self.denied(self.prepare_and_issue, fresh, login="test-unused", revision="9" * 32)
+        self.denied(self.prepare_and_issue, fresh, reference="9" * 32, login=NEW_LOGIN.upper())
+        self.assertEqual(self.new_status()["revision"], NEW_REVISION)
 
     def test_exact_issue_atomic_enrollment_and_fresh_login_only(self):
         self.assertEqual(self.status(), "pending")

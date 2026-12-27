@@ -64,6 +64,15 @@ def _local_login_taken(state, name):
         raise PermissionError(_USER_CREATION_DENIED) from None
 
 
+def _reserve_user_login(state, reference, binding):
+    pending = _pending_user_creations(state)
+    if (reference in pending or reference in state.get("first_activations", {})
+            or _local_login_taken(state, binding["login"])):
+        raise PermissionError(_USER_CREATION_DENIED)
+    pending[reference] = binding
+    state["pending_user_creations"] = pending
+
+
 def _creation_scope(value):
     scope = identifier(value)
     if len(scope) > 128 or not scope.isprintable() or scope == "*":
@@ -191,6 +200,10 @@ class LocalAccounts:
                     del state["user_creation_grants"]
             else:
                 return
+            for session, ticket in state.get("sessions", {}).items():
+                proof = ticket.get(_USER_CREATION_CONFIRMATION, {})
+                if proof.get("binding", ())[:5] == [state["issuer"], actor, session, "users:create", scope]:
+                    del ticket[_USER_CREATION_CONFIRMATION]
             for invitation in state.get("first_activations", {}).values():
                 binding = invitation["binding"]
                 if (invitation["status"] == "invited" and binding["actor"] == actor
@@ -242,10 +255,11 @@ class LocalAccounts:
             grant_start, grant_end = window(*state["user_creation_grants"][actor][_creation_scope(scope)])
             access_start, access_end = window(*state.get("validity", {}).get(actor, [None, None]))
             ticket = state["sessions"][digest(token.encode())]
+            _, ticket_end = window(None, ticket.get("expires"))
             last, issued = ticket["last"], ticket["start"]
             start = max(bound for bound in (last, issued, grant_start, access_start) if bound is not None)
             end = min(bound for bound in (last + SESSION_IDLE_SECONDS, issued + SESSION_MAX_SECONDS,
-                                          grant_end, access_end) if bound is not None)
+                                          ticket_end, grant_end, access_end) if bound is not None)
             start, end = window(start, end)
             if account.get("admin_only") or not start <= now < end:
                 raise PermissionError()
@@ -441,12 +455,7 @@ class LocalAccounts:
                 return {"reference": reference, "status": "pending"}
 
         def reserve(_version, proposed, issuer, actor):
-            pending = _pending_user_creations(proposed)
-            if (reference in pending or reference in proposed.get("first_activations", {})
-                    or _local_login_taken(proposed, name)):
-                raise PermissionError(_USER_CREATION_DENIED)
-            pending[reference] = binding(issuer, actor)
-            proposed["pending_user_creations"] = pending
+            _reserve_user_login(proposed, reference, binding(issuer, actor))
 
         existing = receipt()
         if existing is not None:

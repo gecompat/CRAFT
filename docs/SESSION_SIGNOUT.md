@@ -46,6 +46,23 @@ document policy for the original actor IDs. Provisioning a new local account
 after that recovery creates a distinct ID. Use the procedure below to recover
 administrative access to the existing live authority.
 
+## Prepare one personal invitation
+
+A trusted application adapter can call `FirstActivation.prepare_and_issue`
+with one fresh user-creation confirmation. Its server-side administrator pin
+must hold the exact approval through the authority's write decision. The
+adapter selects the creation scope and retains the attempt's opaque
+reference and invitation revision before calling. The authority reserves
+the unused login and records its invitation in one write. The recipient
+creates a personal password and enrolls a personal factor during activation.
+
+The confirmed call returns the invitation once. Share the reference and the
+invitation privately with the intended recipient. After a lost reply,
+read `FirstActivation.status` with the original reference and account fields
+and compare the returned revision with the attempted revision. Status does
+not return the invitation. To replace a confirmed but lost invitation,
+confirm a separate `issue` action against the observed revision.
+
 ## Optional operating system proof
 
 Run the launcher directly under the everyday OS account. To opt in, link the
