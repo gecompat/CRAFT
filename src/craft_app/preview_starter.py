@@ -285,8 +285,9 @@ def run_bound(executable, interpreter_digest, wheelhouse, manifest, manifest_dig
     """Use only the inputs captured by a trusted local package preparer."""
     dialogs = None
     try:
-        dialogs = desktop_dialogs()
-        parent = dialogs.choose_install_parent() if install and os.name == "nt" else dialogs.choose_parent()
+        windows_install = install and os.name == "nt"
+        dialogs = desktop_dialogs(install=True) if windows_install else desktop_dialogs()
+        parent = dialogs.choose_install_parent() if windows_install else dialogs.choose_parent()
         if parent is None:
             return 0
         name = dialogs.choose_name()

@@ -7,14 +7,138 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+from types import SimpleNamespace
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
-from craft_app import _local_install, installer, preview_starter
+from craft_app import _local_install, _preview_desktop, installer, preview_starter
 from craft_app._installer_packages import InstallationError
 from craft_app._preview_inputs import BoundLocation, BoundPackages, InputChanged
 from craft_app._windows_setup_acl import _private_dacl, private_directories
 from test_installer_preflight import WheelFixture
+
+
+class WindowsSetupOwnerTests(TestCase):
+    def fake_desktop(self):
+        window = Mock()
+        actions = {}
+
+        def remember(_parent, *, text, command):
+            actions[text] = command
+            return Mock()
+
+        tk = SimpleNamespace(
+            Tk=Mock(return_value=window), TclError=type("TclError", (Exception,), {}),
+            filedialog=SimpleNamespace(askdirectory=Mock()),
+            simpledialog=SimpleNamespace(askstring=Mock()),
+            messagebox=SimpleNamespace(askokcancel=Mock(), showinfo=Mock()),
+            ttk=SimpleNamespace(Frame=Mock(), Label=Mock(), Button=remember),
+        )
+        return tk, window, actions
+
+    def test_waits_in_a_named_window_before_opening_the_owned_picker(self):
+        tk, window, actions = self.fake_desktop()
+        folder = Path("synthetic-parent")
+        tk.filedialog.askdirectory.return_value = str(folder)
+
+        def choose():
+            window.title.assert_called_once_with("CRAFT local setup")
+            window.withdraw.assert_not_called()
+            tk.filedialog.askdirectory.assert_not_called()
+            actions["Choose folder..."]()
+
+        window.mainloop.side_effect = choose
+        with patch.dict(sys.modules, {"tkinter": tk}), \
+                patch.object(_preview_desktop, "windows_local_appdata", return_value=folder):
+            self.assertEqual(_preview_desktop.WindowsDialogs(install=True).choose_install_parent(), folder)
+        tk.filedialog.askdirectory.assert_called_once_with(
+            title="Choose a private parent folder", parent=window, mustexist=True, initialdir=folder)
+        window.quit.assert_called_once()
+        window.destroy.assert_called_once()
+
+    def test_cancel_or_close_owner_before_picker_leaves_setup_unstarted(self):
+        for cancel in ("button", "window"):
+            with self.subTest(cancel=cancel):
+                tk, window, actions = self.fake_desktop()
+
+                def cancel_setup():
+                    if cancel == "button":
+                        actions["Cancel"]()
+                    else:
+                        window.protocol.call_args.args[1]()
+
+                window.mainloop.side_effect = cancel_setup
+                with patch.dict(sys.modules, {"tkinter": tk}), \
+                        patch.object(_preview_desktop, "windows_local_appdata", return_value=Path("synthetic-parent")):
+                    self.assertIsNone(_preview_desktop.WindowsDialogs(install=True).choose_install_parent())
+                tk.filedialog.askdirectory.assert_not_called()
+                window.destroy.assert_called_once()
+
+    def test_picker_cancel_and_owner_close_during_picker_stop_installation(self):
+        for cancel in ("picker", "owner_with_result", "owner_with_error"):
+            with self.subTest(cancel=cancel):
+                tk, window, actions = self.fake_desktop()
+
+                def finish_picker(**kwargs):
+                    self.assertIs(kwargs["parent"], window)
+                    if cancel == "picker":
+                        return ""
+                    window.protocol.call_args.args[1]()
+                    if cancel == "owner_with_error":
+                        raise tk.TclError("Synthetic owner was closed")
+                    return "stale-synthetic-selection"
+
+                tk.filedialog.askdirectory.side_effect = finish_picker
+                window.mainloop.side_effect = lambda: actions["Choose folder..."]()
+                dialogs = _preview_desktop.WindowsDialogs(install=True)
+                with patch.dict(sys.modules, {"tkinter": tk}), \
+                        patch.object(_preview_desktop, "windows_local_appdata", return_value=Path("synthetic-parent")), \
+                        patch.object(preview_starter, "os", SimpleNamespace(name="nt")), \
+                        patch.object(preview_starter, "desktop_dialogs", return_value=dialogs) as factory, \
+                        patch.object(preview_starter, "_run_install", side_effect=AssertionError) as install, \
+                        patch.object(preview_starter, "_approved_packages", side_effect=AssertionError) as packages:
+                    self.assertEqual(preview_starter.run_bound("", "", "", "", "", install=True), 0)
+                factory.assert_called_once_with(install=True)
+                install.assert_not_called()
+                packages.assert_not_called()
+                tk.simpledialog.askstring.assert_not_called()
+                window.destroy.assert_called_once()
+
+    def test_name_port_and_confirmation_use_visible_owners_only_for_installation(self):
+        tk, window, _ = self.fake_desktop()
+        tk.simpledialog.askstring.return_value = "synthetic-selection"
+        tk.messagebox.askokcancel.return_value = False
+        with patch.dict(sys.modules, {"tkinter": tk}):
+            dialogs = _preview_desktop.WindowsDialogs(install=True)
+            self.assertEqual(dialogs.choose_name(), "synthetic-selection")
+            self.assertEqual(dialogs.choose_port(1234), "synthetic-selection")
+            self.assertFalse(dialogs.confirm_install("Confirm synthetic plan"))
+            dialogs.installed("Synthetic result")
+        self.assertEqual(window.wait_visibility.call_count, 4)
+        self.assertEqual(window.destroy.call_count, 4)
+        window.withdraw.assert_not_called()
+        tk.messagebox.askokcancel.assert_called_once_with(
+            title="CRAFT local setup", parent=window, message="Confirm synthetic plan", default="cancel")
+
+        tk, window, _ = self.fake_desktop()
+        with patch.dict(sys.modules, {"tkinter": tk}):
+            _preview_desktop.WindowsDialogs().choose_name()
+        tk.simpledialog.askstring.assert_called_once_with(
+            title="CRAFT preview", parent=window, prompt="Name of the new folder:")
+        window.withdraw.assert_called_once()
+        window.wait_visibility.assert_not_called()
+
+    def test_owner_close_during_confirmation_cancels(self):
+        tk, window, _ = self.fake_desktop()
+
+        def finish_confirmation(**_options):
+            window.protocol.call_args.args[1]()
+            raise tk.TclError("Synthetic owner was closed")
+
+        tk.messagebox.askokcancel.side_effect = finish_confirmation
+        with patch.dict(sys.modules, {"tkinter": tk}):
+            self.assertIsNone(_preview_desktop.WindowsDialogs(install=True).confirm_install("Synthetic plan"))
+        window.destroy.assert_called_once()
 
 
 def create_windows_fixture(path, *, other_users=False):

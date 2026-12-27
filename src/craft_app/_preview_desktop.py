@@ -1,6 +1,7 @@
 """Desktop dialogs for the local setup preview using existing platform libraries."""
 
 import ctypes
+from contextlib import contextmanager
 from pathlib import Path
 import os
 import sys
@@ -73,15 +74,65 @@ def windows_local_appdata():
     return path
 
 
+@contextmanager
+def _windows_setup_window():
+    import tkinter
+
+    window = tkinter.Tk()
+    closed = False
+
+    def close():
+        nonlocal closed
+        if not closed:
+            closed = True
+            window.destroy()
+
+    try:
+        window.title("CRAFT local setup")
+        window.protocol("WM_DELETE_WINDOW", close)
+        window.bind("<Escape>", lambda _event: close())
+        yield window, close, lambda: closed
+    finally:
+        close()
+
+
 class WindowsDialogs:
     error = staticmethod(show_preview_error)
 
-    def choose_install_parent(self):
-        from tkinter import filedialog
+    def __init__(self, *, install=False):
+        self._install = install
 
-        selected = self._ask(filedialog.askdirectory, "Choose a private parent folder",
-                             mustexist=True, initialdir=windows_local_appdata())
-        return Path(selected) if selected else None
+    def choose_install_parent(self):
+        from tkinter import filedialog, ttk
+
+        initial = windows_local_appdata()
+        selected = None
+        failure = None
+        with _windows_setup_window() as (window, close, closed):
+            def choose():
+                nonlocal selected, failure
+                if closed():
+                    return
+                try:
+                    selected = filedialog.askdirectory(title="Choose a private parent folder",
+                                                       parent=window, mustexist=True, initialdir=initial)
+                except Exception as error:
+                    if not closed():
+                        failure = error
+                finally:
+                    if not closed():
+                        window.quit()
+
+            frame = ttk.Frame(window, padding=16)
+            frame.grid(sticky="nsew")
+            ttk.Label(frame, text="Choose the parent folder for a new local CRAFT installation.").grid(
+                row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
+            ttk.Button(frame, text="Cancel", command=close).grid(row=1, column=0, sticky="e", padx=(0, 8))
+            ttk.Button(frame, text="Choose folder...", command=choose).grid(row=1, column=1, sticky="w")
+            window.mainloop()
+            if failure is not None:
+                raise DesktopUnavailable() from failure
+            return Path(selected) if selected and not closed() else None
 
     def confirm_install(self, text):
         from tkinter import messagebox
@@ -101,6 +152,17 @@ class WindowsDialogs:
 
     def _ask(self, show, title, **options):
         import tkinter
+
+        if self._install:
+            with _windows_setup_window() as (window, _close, closed):
+                try:
+                    window.wait_visibility()
+                    result = show(title=title, parent=window, **options)
+                except tkinter.TclError:
+                    if not closed():
+                        raise
+                    return None
+                return None if closed() else result
 
         window = tkinter.Tk()
         window.withdraw()
@@ -147,15 +209,10 @@ class WindowsDialogs:
             uninitialize()
 
     def choose_name(self):
-        import tkinter
         from tkinter import simpledialog
 
-        window = tkinter.Tk()
-        window.withdraw()
-        try:
-            return simpledialog.askstring("CRAFT preview", "Name of the new folder:", parent=window)
-        finally:
-            window.destroy()
+        return self._ask(simpledialog.askstring, "CRAFT local setup" if self._install else "CRAFT preview",
+                         prompt="Name of the new folder:")
 
 
 class LinuxDialogs:
@@ -257,9 +314,9 @@ class LinuxDialogs:
             self._destroy(dialog)
 
 
-def desktop_dialogs():
+def desktop_dialogs(*, install=False):
     if os.name == "nt":
-        return WindowsDialogs()
+        return WindowsDialogs(install=install)
     if sys.platform.startswith("linux"):
         return LinuxDialogs()
     raise DesktopUnavailable()
