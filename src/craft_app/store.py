@@ -141,8 +141,12 @@ class Store:
         if self._connect is None:
             return time.time()
         with self._transaction() as cursor:
-            cursor.execute("SELECT " + SQL_NOW)
-            return cursor.fetchone()[0]
+            return self._sql_now(cursor)
+
+    @staticmethod
+    def _sql_now(cursor) -> float:
+        cursor.execute("SELECT " + SQL_NOW)
+        return cursor.fetchone()[0]
 
     @contextmanager
     def request(self, authority, token, *, action, query=None, fulltext=False, clock=None, touch_activity=True):
@@ -228,12 +232,23 @@ class Store:
             yield observed
 
     @contextmanager
+    def pinned_with_clock(self):
+        """Yield generation, state and a clock usable only within this pin."""
+        with self._traffic(), self._pinned_snapshot() as observed:
+            yield observed
+
+    @contextmanager
     def _pinned(self, *, verify=False):
         """Use under the deployment gate to inspect a sealed SQL catalog."""
+        with self._pinned_snapshot(verify=verify) as (version, state, _):
+            yield version, state
+
+    @contextmanager
+    def _pinned_snapshot(self, *, verify=False):
         if self._connect is None:
             with self._lock:
                 version, data = self._row
-                yield version, _decode(data)
+                yield version, _decode(data), self.now
             return
         with self._transaction() as cursor:
             cursor.execute("""
@@ -245,7 +260,7 @@ class Store:
                 raise RuntimeError("Missing metadata row")
             if verify:
                 verify_store(cursor, catalog=self._runtime == "catalog")
-            yield row[0], _decode(row[1].encode("utf-8"))
+            yield row[0], _decode(row[1].encode("utf-8")), lambda: self._sql_now(cursor)
 
     def commit(self, version: int, state: dict, *, valid_during: tuple[float, float] | None = None) -> int:
         """Compare and replace, optionally only within an exclusive-end time window.
