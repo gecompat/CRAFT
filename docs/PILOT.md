@@ -85,6 +85,19 @@ window and applies the grant expiry as a hard limit.
 expired idle window for the sign-in grant still prevents another resumption.
 Activity in the running session cannot reopen an expired sign-in grant.
 
+A protected operator can use `OperatorFirstActivation` from
+`craft_app.operator_activation` for one expressly approved local recipient.
+The operator supplies the independently confirmed store and exact
+`OperatorActivationGrant`, then keeps that authorization pinned through the
+write. The recipient supplies a new password and proves possession of their
+privately enrolled factor through the existing `VerifiedActivationFactor`
+interface. The timed authority write checks the approved generation and
+stores the recipient, their factor, empty document grants and the terminal
+receipt together. The recipient can then sign in through the regular
+password and factor flow. After a lost acknowledgement the operator reads
+`status` for the same grant and reconciles the private factor evidence before
+taking another action. This interface is for trusted adapters only.
+
 ### Register a confirmed batch document locally
 
 The optional in-process Archive adapter offers
