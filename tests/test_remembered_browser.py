@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from craft_app.accounts import LocalAccounts
+from craft_app.authority import SessionPolicy
 from craft_app.remembered_browser import RememberedBrowsers, invalidate_remembered_browsers
 from craft_app.service import Rights, _authority, digest
 from craft_app.store import CommitOutcomeUnknown, StaleGeneration, Store
@@ -36,14 +37,14 @@ class RememberedBrowserTests(unittest.TestCase):
     def sequence(self):
         return self.browser.sequence(_DEVICE, scope=_SCOPE, key_fingerprint=_KEY)
 
-    def resume(self, sequence, *, check=None, verified_until=None):
+    def resume(self, sequence, *, check=None, verified_until=None, session_policy=None):
         def verify(issuer, actor):
             self.assertEqual((issuer, actor), (self.store.load()[1]["issuer"], self.actor))
             return _FACTOR
 
         return self.browser.resume(_DEVICE, scope=_SCOPE, key_fingerprint=_KEY,
                                    sequence=sequence, verified_until=verified_until or self.now + 30,
-                                   check=verify if check is None else check)
+                                   check=verify if check is None else check, session_policy=session_policy)
 
     def test_new_normal_session_uses_current_rights_and_keeps_mfa_window(self):
         self.enroll()
@@ -95,6 +96,79 @@ class RememberedBrowserTests(unittest.TestCase):
             self.rights.session(token)
         with self.assertRaises(PermissionError):
             self.sequence()
+
+    def test_explicit_resume_starts_normal_idle_without_refreshing_the_grant(self):
+        self.enroll()
+        self.now += 899
+        sequence = self.sequence()
+        token, last, expires = self.resume(sequence, session_policy=SessionPolicy(3600))
+        self.assertEqual((last, expires), (12_899, 40_800))
+        self.assertEqual(self.store.load()[1]["remembered_browsers"][_DEVICE]["last"], 12_000)
+        with self.assertRaises(PermissionError):
+            self.resume(sequence, session_policy=SessionPolicy(3600))
+
+        self.now = 12_900
+        with self.assertRaises(PermissionError):
+            self.sequence()
+        self.assertEqual(self.browser.session_window(token, _DEVICE, scope=_SCOPE),
+                         (12_900, 12_899, 16_499, 40_800))
+        self.now = 16_498
+        self.assertEqual(self.browser.activity(token, _DEVICE, scope=_SCOPE), self.now)
+        self.assertEqual(self.browser.session_window(token, _DEVICE, scope=_SCOPE),
+                         (16_498, 16_498, 20_098, 40_800))
+        self.assertEqual(self.store.load()[1]["remembered_browsers"][_DEVICE]["last"], 12_000)
+        with self.assertRaises(PermissionError):
+            self.sequence()
+        self.now = 20_098
+        with self.assertRaises(PermissionError):
+            self.browser.activity(token, _DEVICE, scope=_SCOPE)
+        with self.assertRaises(PermissionError):
+            self.rights.session(token)
+
+    def test_normal_resume_retains_original_absolute_boundary_and_live_binding(self):
+        self.browser.enroll(self.token, reference=_DEVICE, scope=_SCOPE, factor=_FACTOR,
+                            key_fingerprint=_KEY, expires_at=12_920, verified_until=12_120)
+        self.now = 12_890
+        token, _, _ = self.resume(self.sequence(), session_policy=SessionPolicy(3600))
+        self.now = 12_919
+        self.assertEqual(self.browser.session_window(token, _DEVICE, scope=_SCOPE),
+                         (12_919, 12_890, 16_490, 12_920))
+        with self.assertRaises(PermissionError):
+            self.browser.session_window(token, _DEVICE, scope="e" * 64)
+        self.assertEqual(self.browser.activity(token, _DEVICE, scope=_SCOPE), 12_919)
+        self.now = 12_920
+        with self.assertRaises(PermissionError):
+            self.browser.session_window(token, _DEVICE, scope=_SCOPE)
+        with self.assertRaises(PermissionError):
+            self.rights.session(token)
+
+    def test_ordinary_activity_never_revives_a_grant_that_expires_at_the_write(self):
+        self.enroll()
+        sequence = self.sequence()
+        token, _, _ = self.resume(sequence, session_policy=SessionPolicy(3600))
+        self.now = 12_899
+        next_sequence = self.sequence()
+        commit = self.store.commit
+
+        def delayed(*args, **kwargs):
+            self.now = 12_900
+            return commit(*args, **kwargs)
+
+        before = self.store.load()
+        with patch.object(self.store, "commit", side_effect=delayed), self.assertRaises(PermissionError):
+            self.browser.activity(token, _DEVICE, scope=_SCOPE)
+        self.assertEqual(self.store.load(), before)
+        with self.assertRaises(PermissionError):
+            self.resume(next_sequence, session_policy=SessionPolicy(3600))
+        self.assertEqual(self.browser.activity(token, _DEVICE, scope=_SCOPE), 12_900)
+        self.assertEqual(self.store.load()[1]["remembered_browsers"][_DEVICE]["last"], 12_000)
+
+        owner = self.accounts.sign_in("test-reader", _PASSWORD)
+        self.assertTrue(self.browser.revoke(owner, _DEVICE, scope=_SCOPE))
+        with self.assertRaises(PermissionError):
+            self.browser.session_window(token, _DEVICE, scope=_SCOPE)
+        with self.assertRaises(PermissionError):
+            self.rights.session(token)
 
     def test_denies_missing_wrong_context_stale_factor_and_expired_freshness(self):
         missing = None

@@ -75,6 +75,14 @@ Upgrade all processes sharing the authority before issuing customized tickets.
 Remembered-browser grants, system mode and factor confirmations keep their own
 limits. An earlier ticket expiry also continues to apply.
 
+The trusted remembered-browser adapter can pass an explicit `SessionPolicy`
+when resuming a session. A successful current possession proof starts a new
+session idle window, with the original grant expiry as a hard limit. The
+adapter must continue to verify the current device, factor and access policy.
+`RememberedBrowsers.session_window` reads the linked authority deadlines. An
+expired idle window for the sign-in grant still prevents another resumption.
+Activity in the running session cannot reopen an expired sign-in grant.
+
 ### Register a confirmed batch document locally
 
 The optional in-process Archive adapter offers

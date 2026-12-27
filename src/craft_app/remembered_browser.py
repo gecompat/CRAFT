@@ -22,6 +22,7 @@ _ENROLLMENT_SECONDS = 120
 _PROOF_SECONDS = 120
 _GRANTS = "remembered_browsers"
 _REFERENCE = "remembered_browser"
+_FRESH_SESSION = "remembered_fresh_session"
 _DENIED = "Browser sign-in unavailable. Sign in with your password and second factor."
 _REMEMBER_POLICY = SessionPolicy()
 
@@ -105,13 +106,18 @@ def _browser_deadline(record):
     return min(expires, last + _browser_policy(record).idle_seconds)
 
 
-def _active_until(state, actor, record, now):
+def _valid_until(state, actor, record, now):
     start, end = window(*state.get("validity", {}).get(actor, [None, None]))
-    last = _time(record["last"])
-    limit = _browser_deadline(record)
-    if end is not None:
-        limit = min(limit, end)
+    expires, last = _time(record["expires"]), _time(record["last"])
+    limit = expires if end is None else min(expires, end)
     if not last <= now < limit or (start is not None and now < start):
+        raise PermissionError(_DENIED)
+    return limit
+
+
+def _active_until(state, actor, record, now):
+    limit = min(_valid_until(state, actor, record, now), _browser_deadline(record))
+    if now >= limit:
         raise PermissionError(_DENIED)
     return limit
 
@@ -145,6 +151,16 @@ class RememberedBrowsers:
         actor, _, issuer, _ = resolve_session(state, token, now)
         ticket = digest(token.encode())
         return issuer, actor, ticket, state["sessions"][ticket]
+
+    @classmethod
+    def _linked(cls, state, token, reference, scope, now):
+        issuer, actor, _, session = cls._session(state, token, now)
+        record = _grants(state).get(reference)
+        if (session.get(_REFERENCE) != reference or not record or record["scope"] != scope
+                or (record["issuer"], record["actor"]) != (issuer, actor)
+                or record["account"] != _account(state, actor)):
+            raise PermissionError(_DENIED)
+        return session, record, _valid_until(state, actor, record, now)
 
     @staticmethod
     def _registration(state, reference, scope, key_fingerprint, now):
@@ -205,13 +221,15 @@ class RememberedBrowsers:
         except PermissionError:
             raise PermissionError(_DENIED) from None
 
-    def resume(self, reference, *, scope, key_fingerprint, sequence, verified_until, check):
+    def resume(self, reference, *, scope, key_fingerprint, sequence, verified_until, check, session_policy=None):
         """Consume the verified challenge sequence and return a fresh normal session.
 
         The adapter's read-only check receives the stored issuer and actor only
         after the grant is matched. It checks the current portal account/device,
         required MFA, and access policy and returns the live factor generation.
         An uncertain commit never returns a token or retries the write.
+        An explicit trusted session policy starts a fresh idle window after proof.
+        The original grant retains its own idle and absolute deadlines.
         """
         _hex_id(reference, 32)
         _hex_id(scope, 64)
@@ -226,14 +244,38 @@ class RememberedBrowsers:
                 raise PermissionError(_DENIED)
             actor, last, expires = record["actor"], record["last"], record["expires"]
             _drop_sessions(state, reference)
-            token = self._rights._issue_session(state, actor, session_policy=_browser_policy(record))
-            state["sessions"][digest(token.encode())].update({
-                _REFERENCE: reference, "last": last, "expires": expires,
-            })
+            policy = _browser_policy(record) if session_policy is None else session_policy
+            token = self._rights._issue_session(state, actor, session_policy=policy)
+            session = state["sessions"][digest(token.encode())]
+            session.update({_REFERENCE: reference, "expires": expires})
+            if session_policy is None:
+                session["last"] = last
+            else:
+                session[_FRESH_SESSION] = True
             record["sequence"] = secrets.token_hex(16)
-            return (token, last, expires), min(limit, verified_until)
+            return (token, session["last"], expires), min(limit, verified_until, *session_window(session))
 
         return self._change(resume)
+
+    def session_window(self, token, reference, *, scope):
+        """Read the deadlines of the current bound session for the trusted adapter.
+
+        The adapter also checks the live external factor, device and access policy.
+        """
+        _hex_id(reference, 32)
+        _hex_id(scope, 64)
+        _, state = self._store.load()
+        now = self._store.now()
+        try:
+            session, record, limit = self._linked(state, token, reference, scope, now)
+            idle_end, absolute_end = session_window(session)
+            if session.get(_FRESH_SESSION) is not True:
+                idle_end = min(idle_end, _browser_deadline(record))
+                if now >= idle_end:
+                    raise PermissionError(_DENIED)
+            return now, session["last"], idle_end, min(absolute_end, limit)
+        except PermissionError:
+            raise PermissionError(_DENIED) from None
 
     def activity(self, token, reference, *, scope):
         """Advance only the inactivity deadline, after deliberate user activity."""
@@ -241,14 +283,15 @@ class RememberedBrowsers:
         _hex_id(scope, 64)
 
         def activate(state, now):
-            issuer, actor, _, session = self._session(state, token, now)
-            record = _grants(state).get(reference)
-            if (session.get(_REFERENCE) != reference or not record or record["scope"] != scope
-                    or (record["issuer"], record["actor"]) != (issuer, actor)
-                    or record["account"] != _account(state, actor)):
+            session, record, limit = self._linked(state, token, reference, scope, now)
+            end = min(limit, *session_window(session))
+            grant_end = _browser_deadline(record)
+            if now < grant_end:
+                record["last"] = now
+                end = min(end, grant_end)
+            elif session.get(_FRESH_SESSION) is not True:
                 raise PermissionError(_DENIED)
-            end = min(_active_until(state, actor, record, now), *session_window(session))
-            record["last"] = session["last"] = now
+            session["last"] = now
             return now, end
 
         return self._change(activate)
