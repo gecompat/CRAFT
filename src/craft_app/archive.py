@@ -443,6 +443,18 @@ class ArchiveService:
         return register_document(self, token, approval_id, scope, area, load_approval)
 
     @_unavailable
+    def preview_inventory(self, token, scope, *, binding, rule, deliver):
+        """Deliver a read-only area preview to a trusted local application.
+
+        The application binds the catalog and chooses the rule server-side.
+        Delivery runs under the final authority and catalog pins. The delivery
+        callback must not re-enter either store or start another archive action.
+        """
+        from .archive_inventory import preview_inventory
+
+        return preview_inventory(self, token, scope, binding, rule, deliver)
+
+    @_unavailable
     def complete_batch(self, token, operation_id, documents, scope, *, area, operations,
                        pin_approvals, confirm_only):
         """Complete or confirm a bound batch from trusted local application code."""
