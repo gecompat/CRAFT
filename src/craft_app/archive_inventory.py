@@ -96,11 +96,11 @@ def preview_inventory(service, token, scope, binding, rule, deliver):
     area = binding.area
     generation, snapshot = authority.load()
 
-    def authorize(version, state):
+    def authorize(version, state, clock=authority.now):
         _check_scope(scope)
-        actor, allowed, _ = service._resolve(state, token, authority.now())
         if version != generation:
             raise _Denied("policy")
+        actor, allowed, _ = service._resolve(state, token, clock())
         if (service._issuer, actor) != binding.owner:
             raise _Denied("access")
         direct = allowed.intersection(state["grants"][actor])
@@ -150,13 +150,13 @@ def preview_inventory(service, token, scope, binding, rule, deliver):
                 for row in proposals
             ]}
 
-            with authority.pinned() as (version, state):
-                _, current = authorize(version, state)
+            with authority.pinned_with_clock() as (version, state, clock):
+                _, current = authorize(version, state, clock)
                 if binding.verify() != lock:
                     raise _Denied("binding")
                 catalog.verify_snapshot()
                 if any(grant not in current or binding.target_grant(path) != grant
                        for path, grant in targets.values()):
                     raise _Denied("binding")
-                authorize(version, state)
+                authorize(version, state, clock)
                 return deliver(result)
