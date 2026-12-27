@@ -41,7 +41,7 @@ def _current_user(advapi, kernel, free):
         close(token)
 
 
-def _private_dacl(sddl, user):
+def _private_dacl(sddl, user, *, directory=True):
     acl = re.fullmatch(r"O:" + re.escape(user) + r"D:(?:P|AI|AR)*((?:\([^()]+\))+)", sddl)
     if acl is None:
         return False
@@ -59,13 +59,23 @@ def _private_dacl(sddl, user):
         # Windows can grant these rights to the object's owner through OW.
         # The owner field above binds that trustee to the current account.
         if (trustee in {user, "OW"} and rights in {"FA", "GA", "0x1f01ff"}
-                and {"OI", "CI"} <= flags and not {"IO", "NP"} & flags):
+                and (not directory or {"OI", "CI"} <= flags)
+                and not {"IO", "NP"} & flags):
             owner_inherits_control = True
     return owner_inherits_control
 
 
 def private_directories(*paths):
     """Accept only plain, owner-private DACLs with inheritable owner control."""
+    return _private_paths(paths, directory=True)
+
+
+def private_files(*paths):
+    """Accept only plain, owner-private DACLs with owner control."""
+    return _private_paths(paths, directory=False)
+
+
+def _private_paths(paths, *, directory):
     pointer = ctypes.c_void_p
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32")
@@ -91,7 +101,7 @@ def private_directories(*paths):
         if not to_string(descriptor, 1, fields, ctypes.byref(text), None):
             return False
         try:
-            if not text.value or not _private_dacl(text.value, user):
+            if not text.value or not _private_dacl(text.value, user, directory=directory):
                 return False
         finally:
             free(ctypes.cast(text, pointer))
