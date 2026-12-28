@@ -21,6 +21,10 @@ def _classification(year, supplier):
             and type(supplier) is str and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", supplier) is not None)
 
 
+def _authority_binding(store):
+    return (store._database, store._identity) if store._connect is not None else None
+
+
 @dataclass(frozen=True, repr=False)
 class FilingCatalogApproval:
     """Independently confirmed provenance and classification from trusted setup."""
@@ -90,7 +94,7 @@ class FilingRuleBinding:
 
 @dataclass(frozen=True, repr=False)
 class FilingCatalogPolicy:
-    """Independently approved, time-bounded registration for one saved filing rule."""
+    """Independently approved, time-bounded access for one saved filing rule."""
 
     approval_sha256: str
     binding: CatalogPreviewBinding
@@ -120,6 +124,10 @@ class FilingCatalogPolicy:
         """Identify the separate direct registration right for this rule."""
         return self._grant("register-filing-rule")
 
+    def filing_grants(self):
+        """Identify separate direct PDF review and copy rights for this rule."""
+        return self._grant("read-filing-rule"), self._grant("write-filing-rule")
+
     def receipt_grant(self):
         """Identify the direct right to confirm an own completed operation only."""
         return self._grant("read-filing-receipt")
@@ -131,11 +139,45 @@ class ScopedFilingReceipt:
     status: str = "confirmed"
 
 
+@dataclass(frozen=True, repr=False)
+class ScopedFilingProof:
+    """Trusted, live whole-PDF evidence read under the existing assignment hold."""
+
+    policy_sha256: str
+    assignment: FilingAssignment
+    rule: FilingRuleBinding
+    source_stamp: tuple[int, ...]
+    proof_sha256: str
+
+
+def scoped_filing_proof(filing, policy, check_policy, read_proof):
+    service, item = filing._service, filing._assignment
+    binding = policy.binding
+    if (binding.owner != (service._issuer, item.owner) or binding.area.journal != filing._journal
+            or _authority_binding(service._authority) != policy.authority
+            or (binding.area.root != item.destination and binding.area.root not in item.destination.parents)
+            or check_policy(policy) is not True):
+        raise _Denied("binding")
+    binding.verify()
+    proof = read_proof(item)
+    if (type(proof) is not ScopedFilingProof or proof.policy_sha256 != policy.approval_sha256
+            or type(proof.assignment) is not FilingAssignment or proof.assignment.binding() != item.binding()
+            or type(proof.rule) is not FilingRuleBinding or proof.rule != policy.rule
+            or not _hex(proof.proof_sha256, 64)):
+        raise _Denied("binding")
+    proof.rule.verify(item)
+    if (type(proof.source_stamp) is not tuple or any(type(part) is not int for part in proof.source_stamp)
+            or proof.source_stamp != transfer._single(item.source)):
+        raise _Denied("source_revision")
+    return proof.policy_sha256, proof.proof_sha256, proof.source_stamp
+
+
 def register_placement(filing, token, scope, binding, approval, check_approval, *,
                        confirm_only, policy=None, check_policy=None):
     assignment = filing._assignment
     if (type(binding) is not CatalogPreviewBinding or type(approval) is not FilingCatalogApproval
             or type(confirm_only) is not bool or not callable(check_approval)
+            or (filing._policy is not None and policy != filing._policy)
             or approval.assignment.binding() != assignment.binding()
             or binding.owner != (filing._service._issuer, assignment.owner)
             or binding.area.journal != filing._journal
@@ -146,8 +188,7 @@ def register_placement(filing, token, scope, binding, approval, check_approval, 
         register = approval.register_grant(binding)
         validity = None
     else:
-        store = filing._service._authority
-        authority = (store._database, store._identity) if store._connect is not None else None
+        authority = _authority_binding(filing._service._authority)
         if (authority != policy.authority or (policy.year, policy.supplier) != (approval.year, approval.supplier)):
             raise _Denied("binding")
         register = policy.register_grant()

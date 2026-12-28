@@ -133,6 +133,36 @@ verified catalog occurrence. A readback cannot create a missing row. The
 service records placement metadata and page provenance. It does not publish
 document text to the search index.
 
+### File under one independently approved rule
+
+Trusted setup may pass a `FilingCatalogPolicy` to
+`SingleFileFiling(..., policy=policy, check_policy=check_policy, read_proof=read_proof)`.
+The separately approved policy binds the Authority and owner, catalog area,
+assigned profile, saved rule revision, identities of both folders, PDF
+condition, classification and validity window. Use the ordinary Authority
+writer to assign the two direct labels from `policy.filing_grants()` once
+for this scope. The first permits reviewing a PDF. Copy and reconciliation
+require both. An existing caller using the per-file assignment grants can
+continue with the constructor without a policy.
+
+Use the existing shared assignment hold to obtain the exact current
+`FilingAssignment` for each PDF. `check_policy(policy)` verifies the
+live approved original. `read_proof(assignment)` returns a
+`ScopedFilingProof` with that policy's approval digest, the exact assignment,
+the live saved `FilingRuleBinding`, the verified single-file source stamp,
+and the digest of the independently verified whole-PDF proof. The provider
+validates the original proof bytes for the PDF revision and binds them to
+that policy and file. Resolve the saved rule from current trusted state and
+obtain the matching revision and stamp with Archive's `inspect_source`.
+Both callbacks operate under the existing assignment and
+Authority holds without acquiring either again or writing state.
+
+CRAFT binds the proof to the review and the retained operation. Archive
+checks the exact source revision, reviewed destination and transfer journal
+through publication. Reconcile using the original proof, operation and
+filename. To register a scoped filing, use the same policy with the separate
+registration contract below.
+
 ### Register under one independently approved filing rule
 
 A trusted server adapter can opt into `filing.register_scoped_placement(...)`
