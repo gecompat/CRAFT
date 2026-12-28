@@ -202,9 +202,10 @@ def _catalog_view(binding, rule, lock, actor, granted, current, scope):
         yield catalog, proposals, originals, targets
 
 
-def preview_inventory(service, token, scope, binding, rule, deliver, *, exception_actions=False):
+def preview_inventory(service, token, scope, binding, rule, deliver, *, exception_actions=False, pin_delivery=None):
     if (type(binding) is not CatalogPreviewBinding or type(rule) is not reclassify.Rule
-            or not callable(deliver) or type(exception_actions) is not bool):
+            or not callable(deliver) or type(exception_actions) is not bool
+            or pin_delivery is not None and not callable(pin_delivery)):
         raise _Denied("input")
     authority, authorize, actor, granted = _access(service, token, scope, binding)
     lock = binding.verify()
@@ -242,8 +243,16 @@ def preview_inventory(service, token, scope, binding, rule, deliver, *, exceptio
                     if binding.exception_grant(original) in allowed:
                         projected["exceptionSelection"] = binding.exception_selection(original, rule)
                 files.append(projected)
-            authorize(version, state, clock)
-            return deliver({"files": files})
+            with ExitStack() as lease:
+                if pin_delivery is not None:
+                    try:
+                        lease.enter_context(pin_delivery(state, clock))
+                    except PermissionError:
+                        raise _Denied("access") from None
+                authorize(version, state, clock)
+                return deliver({"files": files})
+            # A context that suppresses a final failure cannot turn it into success.
+            raise _Denied("access")
 
 
 def _hex(value, length):

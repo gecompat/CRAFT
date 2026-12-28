@@ -443,16 +443,22 @@ class ArchiveService:
         return register_document(self, token, approval_id, scope, area, load_approval)
 
     @_unavailable
-    def preview_inventory(self, token, scope, *, binding, rule, deliver, exception_actions=False):
+    def preview_inventory(self, token, scope, *, binding, rule, deliver, exception_actions=False,
+                          pin_delivery=None):
         """Deliver a read-only area preview to a trusted local application.
 
         The application binds the catalog and chooses the rule server-side.
         Delivery runs under the final authority and catalog pins. The delivery
         callback must not re-enter either store or start another archive action.
+        A trusted pin_delivery(state, clock) may supply a synchronous context
+        that holds an independent approval through delivery. It must leave the
+        snapshot unchanged and use the provided clock without re-entering either
+        store. On denial it raises PermissionError. Exit releases its lease.
         """
         from .archive_inventory import preview_inventory
 
-        return preview_inventory(self, token, scope, binding, rule, deliver, exception_actions=exception_actions)
+        return preview_inventory(self, token, scope, binding, rule, deliver,
+                                 exception_actions=exception_actions, pin_delivery=pin_delivery)
 
     @_unavailable
     def confirm_inventory_exception(self, token, scope, *, binding, rule, selection, operation_id,
