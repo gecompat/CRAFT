@@ -119,6 +119,13 @@ the original receipt after subsequent authority activity. The prototype
 leaves the prepared profile, source files and drafts untouched and requires
 no SQL schema change. It has no portal endpoint.
 
+### File one confirmed PDF with source retention
+
+Use the [trusted single-PDF filing service](ARCHIVE.md#file-one-confirmed-pdf)
+to review a proposed filename and confirm a local copy. The receipt confirms
+that the original file was retained. This pilot uses synthetic PDFs and the
+optional Archive package.
+
 ### Register a confirmed batch document locally
 
 The optional in-process Archive adapter offers
