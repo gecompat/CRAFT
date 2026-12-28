@@ -219,6 +219,93 @@ class ArchiveAuthorityTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 self.adapter.review_filing(self.token, self.handle, scope)
 
+    def test_no_sheet_opt_in_preserves_existing_bind_and_filing(self):
+        from craft_archive import scans
+
+        self.rights.change(self.reader, list(self.filing.values()))
+        with RequestScope() as scope:
+            self.assertIsNone(self.adapter.review_sheets(self.token, self.handle, scope))
+            self.assertEqual(self.adapter.review_filing(self.token, self.handle, scope),
+                             {"source_revision": self.assignment.revision})
+            if not hasattr(scans.ScanBatch, "sheet_review"):
+                with self.assertRaises(ArchiveUnavailable) as unavailable:
+                    self.adapter.bind(self.assignment, self.pages, sheet_evidence=object())
+                event = self.adapter.diagnostic(unavailable.exception.reference)
+                self.assertEqual(event.cause, "sheet_review_unsupported")
+                self.assertIsNone(self.adapter.review_sheets(self.token, self.handle, scope))
+
+    def test_sheet_review_is_bound_to_source_and_current_whole_file_inspection(self):
+        from craft_archive import scans
+
+        if not hasattr(scans, "SheetEvidence"):
+            self.skipTest("Archive sheet review required")
+        evidence = scans.SheetEvidence(order_sheets=3, multiple_feed=True)
+        handle, grants = self.adapter.bind(self.assignment, self.pages, sheet_evidence=evidence)
+        _, letters = self.adapter.assign(handle, {"first": [1], "second": [2]})
+        self.rights.change(self.reader, list(letters["first"].values()))
+
+        def lookup(handle=handle, token=self.token):
+            with RequestScope() as scope:
+                return self.adapter.review_sheets(token, handle, scope)
+
+        with self.assertRaises(ArchiveUnavailable) as denied:
+            lookup()
+        with self.assertRaises(ArchiveUnavailable) as missing:
+            lookup(self.handle)
+        self.assertEqual(str(denied.exception), str(missing.exception))
+        denied_event = self.adapter.diagnostic(denied.exception.reference)
+        self.assertEqual((denied_event.component, denied_event.operation, denied_event.cause),
+                         ("archive", "review_sheets", "access"))
+
+        self.rights.change(self.reader, [grants["inspect"]])
+        report = lookup()
+        self.assertIsInstance(report, scans.SheetReview)
+        self.assertEqual((report.order_sheets, report.separator_sheets, report.observed_sheets),
+                         (3, None, 2))
+        self.assertTrue(report.issues)
+        with self.assertRaises(ArchiveUnavailable):
+            lookup(token=self.other_token)
+
+        with self.assertRaises(ArchiveUnavailable) as invalid:
+            self.adapter.bind(self.assignment, self.pages, sheet_evidence={"order_sheets": 3})
+        self.assertEqual(self.adapter.diagnostic(invalid.exception.reference).cause, "input")
+        self.assertEqual(lookup(), report)
+
+        self.assignment.source.write_bytes(b"synthetic replacement")
+        with self.assertRaises(ArchiveUnavailable) as changed:
+            lookup()
+        self.assertEqual(self.adapter.diagnostic(changed.exception.reference).cause, "source_revision")
+        self.assignment.source.write_bytes(self.original)
+
+        data = self.adapter._data
+
+        def revoke_after_read(entry):
+            original = data(entry)
+            self.rights.change(self.reader, [])
+            return original
+
+        def broken_sink(_event):
+            raise RuntimeError("opaque sink detail")
+
+        with (patch.object(self.adapter, "_data", side_effect=revoke_after_read),
+              patch.object(self.adapter, "_diagnostic_sink", broken_sink),
+              self.assertRaises(ArchiveUnavailable) as revoked):
+            lookup()
+        self.assertEqual(str(revoked.exception), str(missing.exception))
+        self.assertEqual(self.adapter.diagnostic(revoked.exception.reference).cause, "access")
+
+        replacement, current = self.adapter.bind(self.assignment, self.pages)
+        self.rights.change(self.reader, [grants["inspect"]])
+        with self.assertRaises(ArchiveUnavailable) as stale:
+            lookup()
+        self.assertEqual(str(stale.exception), str(missing.exception))
+        with self.assertRaises(ArchiveUnavailable):
+            lookup(replacement)
+        self.rights.change(self.reader, [current["inspect"]])
+        self.assertIsNone(lookup(replacement))
+        self.assertEqual(self.assignment.source.read_bytes(), self.original)
+        self.assertFalse(self.assignment.targets[0].exists())
+
     def test_diagnostics_do_not_reveal_denied_or_missing_objects(self):
         with self.assertRaises(ArchiveUnavailable) as denied:
             self.read("second")
