@@ -98,6 +98,24 @@ password and factor flow. After a lost acknowledgement the operator reads
 `status` for the same grant and reconciles the private factor evidence before
 taking another action. This interface is for trusted adapters only.
 
+### Check a prepared synthetic Archive assignment
+
+The local trusted-adapter prototype in `craft_app.archive_assignment` can
+assign or revoke one direct grant for an existing account. It expects a
+`PreparedArchiveAssignment` naming the already approved owner, assignment
+reference and profile digest. The adapter holds that profile and the
+administrator's current factor stable throughout the operation. Clients
+provide an operation identifier and the expected assignment revision.
+The two actions require separate system scopes, `archive-assignment:assign`
+and `archive-assignment:revoke`, and the corresponding confirmed system mode.
+
+The authority stores the direct grant and its operation receipt in one timed
+write. Use `confirm_only=True` with the original operation, revision and
+action to check an uncertain result. The same authorized submission returns
+the original receipt after subsequent authority activity. The prototype
+leaves the prepared profile, source files and drafts untouched and requires
+no SQL schema change. It has no portal endpoint.
+
 ### Register a confirmed batch document locally
 
 The optional in-process Archive adapter offers

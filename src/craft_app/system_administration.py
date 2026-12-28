@@ -201,7 +201,7 @@ class SystemAdministration:
         return mode
 
     @classmethod
-    def _remaining(cls, state, token, scope, expected, factor, now):
+    def _mode_access(cls, state, token, scope, expected, factor, now):
         active, account, ticket, access_end = cls._access(state, token, scope, now)
         try:
             proof = ticket[_MODE]
@@ -213,9 +213,14 @@ class SystemAdministration:
             end = min(expires, access_end)
             if not start <= now < end:
                 raise PermissionError()
-            return math.ceil(end - now)
+            return active, end
         except (PermissionError, KeyError, TypeError, ValueError, OverflowError):
             raise PermissionError(_DENIED) from None
+
+    @classmethod
+    def _remaining(cls, state, token, scope, expected, factor, now):
+        _, end = cls._mode_access(state, token, scope, expected, factor, now)
+        return math.ceil(end - now)
 
     def check(self, token, scope, mode, *, factor):
         """Check every privileged request with the current trusted factor generation."""
