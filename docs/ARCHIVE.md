@@ -57,6 +57,38 @@ to the separately authorized caller. A future filing operation still needs
 its own authorization and integrity check. This adapter does not copy,
 move or remove source files.
 
+## File one confirmed PDF
+
+Trusted application code can use `craft_app.archive_filing.SingleFileFiling`
+with a `FilingAssignment` for one previously validated PDF revision. It
+supplies the owner, source revision, rule version, destination folder and
+suggested filename. Validate untrusted input through the application's PDF
+processing boundary before creating the assignment. The service verifies
+the bound revision and file identity without parsing the PDF.
+
+Grant the assignment's read and write labels separately through CRAFT. The
+read label permits a filename preview. Confirmation and recovery require
+both current grants. Pass an assignment pin that protects the approved rule
+and producer generation and serializes destination writers across cooperating
+processes. Acquisition precedes the CRAFT Authority pin. Use a separate
+private Archive transfer journal and an initialized private `OperationStore`.
+All cooperating filings in the same destination area share both stores.
+The operation store binds each physical transfer to its first confirmation
+across restarts, including an interruption before the final name is published.
+
+Call `preview(token, scope)` for the suggested name. To edit it, call `preview`
+again with `filename` set to the new PDF basename. Call
+`confirm(token, operation, scope)` with the latest reviewed operation ID.
+Names conflict regardless of letter case. A successful receipt confirms the
+new copy and source retention. If confirmation ends without a receipt, call
+`resume(token, operation, filename, scope)` with the same operation ID and
+reviewed name. It checks the original operation binding and transfer journal
+with fresh authorization. Ask the operator to reconcile an unavailable result
+before submitting a new filing.
+
+This local API has no browser integration or catalog registration. Use
+synthetic PDFs pending qualification of the portal producer and delivery.
+
 ## Diagnose failures and restart
 
 Reader-facing failures share a neutral message with a safe next action.
@@ -88,4 +120,5 @@ environment. From this checkout run:
 
 ```text
 python -B -m unittest discover -s tests -p test_archive_authority.py
+python -B -m unittest discover -s tests -p test_archive_filing.py
 ```
