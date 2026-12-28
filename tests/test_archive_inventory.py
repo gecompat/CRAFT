@@ -1,13 +1,13 @@
 """Use real CRAFT grants and a registered synthetic archive for area preview."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import importlib.util
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from craft_app.archive import ArchiveService, ArchiveUnavailable
@@ -58,12 +58,12 @@ class ArchiveInventoryTests(unittest.TestCase):
         else:
             self.assertEqual(self.before[2], transfer.inspect_source(self.owner.area.database, authorize=lambda: True))
 
-    def preview(self, *, token=None, deliver=None, rule=None, exception_actions=False):
+    def preview(self, *, token=None, deliver=None, rule=None, exception_actions=False, **options):
         with RequestScope() as scope:
             return self.owner.adapter.preview_inventory(
                 self.owner.token if token is None else token, scope,
                 binding=self.binding, rule=self.rule if rule is None else rule,
-                deliver=deliver or (lambda result: result), exception_actions=exception_actions,
+                deliver=deliver or (lambda result: result), exception_actions=exception_actions, **options,
             )
 
     def test_explicit_area_occurrence_and_target_permissions(self):
@@ -110,10 +110,171 @@ class ArchiveInventoryTests(unittest.TestCase):
             return result
 
         with patch.object(reclassify, "preview", side_effect=revoke):
+            provider = Mock()
             with self.assertRaises(ArchiveUnavailable):
-                self.preview(deliver=delivered.append)
+                self.preview(deliver=delivered.append, pin_delivery=provider)
         self.assertEqual(delivered, [])
+        provider.assert_not_called()
         self.assertEqual(self.preview(), {"files": []})
+
+    def test_delivery_grant_ceiling_limits_two_independently_authorized_occurrences(self):
+        rights, actor = self.owner.rights, self.owner.actor
+        _, _, raw = next(row for row in self.owner.rows() if row[0] != self.original.entry.key)
+        second = _decode(raw)
+        second_read = self.binding.occurrence_grant(second)
+        second_target = self.binding.target_grant(self.rule.target(self.owner.area.root, second.entry))
+        combined = {*self.labels, second_read, second_target}
+        ceiling = frozenset(self.labels)
+
+        def verify_approval(state, clock):
+            self.assertTrue(ceiling <= set(state["grants"][actor]))
+            self.assertGreater(clock(), 0)
+            return nullcontext()
+
+        proof = Mock(side_effect=verify_approval)
+        delivered = Mock()
+        rights.change(actor, self.labels)
+        expected = self.preview()
+        compute = reclassify.preview
+
+        def add_during_preview(*args, **kwargs):
+            result = compute(*args, **kwargs)
+            rights.change(actor, combined)
+            return result
+
+        with patch.object(reclassify, "preview", side_effect=add_during_preview):
+            with self.assertRaises(ArchiveUnavailable):
+                self.preview(allowed_grants=ceiling, pin_delivery=proof, deliver=delivered)
+        delivered.assert_not_called()
+        proof.assert_not_called()
+
+        # Both entries are legitimate under the legacy Authority projection.
+        self.assertEqual({row["current"] for row in self.preview()["files"]},
+                         {self.item.path.name, second.entry.path.name})
+        with patch.object(reclassify, "_review", wraps=reclassify._review) as review:
+            self.assertEqual(self.preview(allowed_grants=ceiling, pin_delivery=proof), expected)
+        review.assert_called_once()
+        self.assertEqual(review.call_args.args[0], self.item)
+        proof.assert_called_once()
+
+        other_destination = frozenset((self.binding.area_grant, self.occurrence, second_target))
+        with patch.object(reclassify, "_review", wraps=reclassify._review) as review:
+            self.assertEqual(self.preview(allowed_grants=other_destination, pin_delivery=lambda *_: nullcontext()),
+                             {"files": []})
+        review.assert_not_called()
+
+        with self.assertRaises(ArchiveUnavailable):
+            self.preview(allowed_grants=ceiling, deliver=delivered)
+        rights.change(actor, combined - {self.target})
+        with patch("craft_app.archive_inventory.Catalog", wraps=Catalog) as opened:
+            with self.assertRaises(ArchiveUnavailable):
+                self.preview(allowed_grants=ceiling, pin_delivery=proof, deliver=delivered)
+            opened.assert_not_called()
+        proof.assert_called_once()
+        delivered.assert_not_called()
+
+    def test_delivery_pin_requires_current_approval_and_remains_held_through_output(self):
+        authority = self.owner.rights.store
+        self.owner.rights.change(self.owner.actor, self.labels)
+        expected = self.preview()
+        start = authority.now()
+        first = ("first", start, start + 10)
+        renewed = ("renewed", start + 4, start + 20)
+        instant, current = start, None
+        pin = authority.pinned_with_clock
+        load = authority.load
+        held = None
+        events = []
+
+        @contextmanager
+        def final_snapshot():
+            nonlocal held
+            with pin() as (generation, state, _):
+                held = state
+                try:
+                    yield generation, state, lambda: instant
+                finally:
+                    events.append("authority-release")
+                    held = None
+
+        def read():
+            self.assertIsNone(held)
+            return load()
+
+        def approval_for(entered):
+            @contextmanager
+            def approval(state, clock):
+                self.assertIs(state, held)
+                self.assertTrue(set(self.labels) <= set(state["grants"][self.owner.actor]))
+                if current is None or current != entered or not current[1] <= clock() < current[2]:
+                    raise PermissionError("private approval details")
+                events.append("approval-enter")
+                try:
+                    yield
+                finally:
+                    self.assertIs(state, held)
+                    events.append("approval-release")
+            return approval
+
+        def deliver(result):
+            self.assertIsNotNone(held)
+            self.assertEqual(events[-1], "approval-enter")
+            events.append("deliver")
+            return result
+
+        compute = reclassify.preview
+
+        def renew_during_preview(*args, **kwargs):
+            nonlocal current
+            result = compute(*args, **kwargs)
+            current = renewed
+            return result
+
+        original_authority = load()
+        with (patch.object(authority, "pinned_with_clock", final_snapshot),
+              patch.object(authority, "load", read)):
+            with self.assertRaises(ArchiveUnavailable) as missing:
+                self.preview(pin_delivery=approval_for(first), deliver=deliver)
+            current, instant = first, first[2]
+            with self.assertRaises(ArchiveUnavailable) as expired:
+                self.preview(pin_delivery=approval_for(first), deliver=deliver)
+            self.assertEqual(str(expired.exception), str(missing.exception))
+            self.assertNotIn("private approval details", str(expired.exception))
+
+            instant = start + 5
+            with patch.object(reclassify, "preview", side_effect=renew_during_preview):
+                with self.assertRaises(ArchiveUnavailable):
+                    self.preview(pin_delivery=approval_for(first), deliver=deliver)
+            self.assertEqual(events, ["authority-release"] * 3)
+            self.assertEqual(self.preview(pin_delivery=approval_for(renewed), deliver=deliver), expected)
+
+        self.assertEqual(events[-4:], ["approval-enter", "deliver", "approval-release", "authority-release"])
+        self.assertEqual(authority.load(), original_authority)
+
+    def test_final_session_expiry_cannot_be_suppressed_by_delivery_context(self):
+        authority = self.owner.rights.store
+        self.owner.rights.change(self.owner.actor, self.labels)
+        pin = authority.pinned_with_clock
+        instant = authority.now()
+        delivered = Mock()
+
+        @contextmanager
+        def final_snapshot():
+            with pin() as (generation, state, _):
+                yield generation, state, lambda: instant
+
+        @contextmanager
+        def approval(_state, clock):
+            nonlocal instant
+            instant = clock() + 28801
+            try:
+                yield
+            except Exception:
+                pass
+
+        with (patch.object(authority, "pinned_with_clock", final_snapshot), self.assertRaises(ArchiveUnavailable)):
+            self.preview(pin_delivery=approval, deliver=delivered)
+        delivered.assert_not_called()
 
     def test_legacy_lock_is_used_only_when_read_only_api_is_absent(self):
         self.owner.rights.change(self.owner.actor, self.labels)
