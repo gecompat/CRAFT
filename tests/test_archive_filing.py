@@ -137,26 +137,31 @@ class SingleFileFilingTests(TestCase):
 
     def catalog_fixture(self):
         from craft_app.archive_filing_catalog import FilingCatalogApproval
-        from craft_app.archive_handoff import CatalogArea, _area_lock_path
-        from craft_app.archive_inventory import CatalogPreviewBinding
-        from craft_archive import transfer
-        from craft_archive.catalog import Catalog, Provenance
+        from craft_archive.catalog import Provenance
 
+        binding = self.catalog_binding()
         self.rights.change(self.owner, [self.read, self.write])
         review = self.preview()
         self.confirm(review)
+        # The fixture producer supplies the independently known source ID,
+        # one-page revision and classification, outside any catalog call.
+        approval = FilingCatalogApproval(self.item, review.operation, review.filename,
+                                         Provenance("fixture-source", self.item.revision, (1,)), "2025", "synthetic")
+        return binding, approval
+
+    def catalog_binding(self):
+        from craft_app.archive_handoff import CatalogArea, _area_lock_path
+        from craft_app.archive_inventory import CatalogPreviewBinding
+        from craft_archive import transfer
+        from craft_archive.catalog import Catalog
+
         folder = self.root / "catalog"
         folder.mkdir(mode=0o700)
         area = CatalogArea(self.item.destination, folder / "catalog.sqlite", self.root / "journal")
         with Catalog(area.database, area.root, authorize=lambda *_: False):
             pass
         _area_lock_path(area, transfer).touch(mode=0o600)
-        binding = CatalogPreviewBinding.bind(area, self.issuer, self.owner)
-        # The fixture producer supplies the independently known source ID,
-        # one-page revision and classification, outside any catalog call.
-        approval = FilingCatalogApproval(self.item, review.operation, review.filename,
-                                         Provenance("fixture-source", self.item.revision, (1,)), "2025", "synthetic")
-        return binding, approval
+        return CatalogPreviewBinding.bind(area, self.issuer, self.owner)
 
     def register_placement(self, binding, approval, *, token=None, confirm_only=False, check_approval=None):
         if check_approval is None:
@@ -209,6 +214,182 @@ class SingleFileFilingTests(TestCase):
                 check_policy=check_policy or (lambda value: value == policy),
                 verify_approval=verify_approval or (lambda value: policy.rule if value == approval else None),
                 confirm_only=confirm_only)
+
+    def scoped_filing(self, policy, name, *, pages=1):
+        from craft_app.archive_filing_catalog import ScopedFilingProof
+        from craft_archive import transfer
+
+        source = self.path.with_name(name + ".pdf")
+        pdf = Canvas(str(source), invariant=True)
+        for page in range(1, pages + 1):
+            pdf.drawString(30, 30, f"Synthetic filing fixture {name}, page {page}")
+            pdf.showPage()
+        pdf.save()
+        revision, stamp = transfer.inspect_source(source, authorize=lambda: True)
+        item = replace(self.item, reference=uuid4().hex, source=source, revision=revision,
+                       rule="file-proof-" + name, suggested_filename=name + "-filed.pdf")
+        original = ScopedFilingProof(policy.approval_sha256, item, policy.rule, stamp,
+                                     digest(json.dumps([item.binding(), pages]).encode()))
+        live = {"proof": original, "policy": policy, "held": False}
+
+        @contextmanager
+        def pin(reference):
+            self.assertEqual(reference, item.reference)
+            self.assertFalse(live["held"])
+            with _hold(item, self.root):
+                live["held"] = True
+                try:
+                    yield item
+                finally:
+                    live["held"] = False
+
+        def check_policy(candidate):
+            self.assertTrue(live["held"])
+            self.assertTrue(self.rights.store._lock.locked())
+            return live["policy"] == candidate
+
+        def read_proof(candidate):
+            self.assertTrue(live["held"])
+            self.assertTrue(self.rights.store._lock.locked())
+            self.assertEqual(candidate, item)
+            return live["proof"]
+
+        filing = SingleFileFiling(self.service, item, policy.binding.area.journal, self.operations,
+                                  pin_assignment=pin, policy=policy, check_policy=check_policy, read_proof=read_proof)
+        return filing, item, live
+
+    @_requires_catalog_registration
+    def test_scoped_filing_uses_separate_direct_rights_for_distinct_pdfs(self):
+        from craft_app.archive_filing_catalog import FilingCatalogApproval, ScopedFilingReceipt
+        from craft_archive import transfer
+        from craft_archive.catalog import Provenance
+
+        binding = self.catalog_binding()
+        policy = self.scoped_catalog(binding)
+        read, write = policy.filing_grants()
+        self.assertNotEqual(read, write)
+        first, a, _ = self.scoped_filing(policy, "scoped-a")
+        second, b, _ = self.scoped_filing(policy, "scoped-b", pages=2)
+        self.assertNotEqual(a.revision, b.revision)
+        self.assertNotEqual(a.source.stat().st_ino, b.source.stat().st_ino)
+        source_inventory = {item.source: self.observed_files()[item.source] for item in (a, b)}
+        occupied = b.destination / "occupied.pdf"
+        occupied.write_bytes(b.source.read_bytes())
+        occupied_stamp = self.observed_files()[occupied]
+
+        self.rights.change(self.owner, list(a.grants(self.issuer)))
+        with RequestScope() as scope, patch.object(first, "_read_proof") as read_proof:
+            with self.assertRaises(ArchiveUnavailable):
+                first.preview(self.token, scope)
+            read_proof.assert_not_called()
+        self.rights.group("filing-write-group", [write])
+        self.rights.policy(self.owner, groups=("filing-write-group",))
+        self.rights.change(self.owner, [read])
+        with RequestScope() as scope:
+            review = first.preview(self.token, scope)
+            with self.assertRaises(ArchiveUnavailable):
+                first.confirm(self.token, review.operation, scope)
+        self.assertEqual(self.operations_count(), 0)
+
+        self.rights.change(self.owner, [read, write, policy.register_grant(), policy.receipt_grant()])
+        with RequestScope() as scope, patch.object(self.rights.store, "load", side_effect=AssertionError("Authority reentry")):
+            with self.assertRaises(ArchiveRegistrationError):
+                second.preview(self.token, scope, filename="../wrong.pdf")
+            with self.assertRaises(ArchiveRegistrationError):
+                second.preview(self.token, scope, filename="OCCUPIED.pdf")
+            self.assertEqual(self.operations_count(), 0)
+            receipts = []
+            transfer_ids = set()
+            for filing, item, pages in ((first, a, (1,)), (second, b, (1, 2))):
+                reviewed = filing.preview(self.token, scope)
+                receipt = filing.confirm(self.token, reviewed.operation, scope)
+                self.assertEqual(filing.resume(self.token, reviewed.operation, reviewed.filename, scope), receipt)
+                with filing.confirmed_placement(self.token, reviewed.operation, reviewed.filename, scope) as (placed, recheck):
+                    plan = transfer.plan_copy(item.source, item.destination / reviewed.filename, binding.area.journal,
+                                              authorize=lambda: True)
+                    self.assertEqual(placed.operation_id, plan.operation_id)
+                    self.assertEqual(placed.placement.revision, item.revision)
+                    self.assertTrue(recheck())
+                    transfer_ids.add(placed.operation_id)
+                approval = FilingCatalogApproval(item, reviewed.operation, reviewed.filename,
+                    Provenance(item.source.stem, item.revision, pages), policy.year, policy.supplier)
+                kwargs = dict(policy=policy, approval=approval, check_policy=lambda value: value == policy,
+                              verify_approval=lambda value: policy.rule if value == approval else None)
+                self.assertEqual(filing.register_scoped_placement(self.token, scope, **kwargs),
+                                 ScopedFilingReceipt(receipt.operation))
+                self.assertEqual(filing.register_scoped_placement(self.token, scope, confirm_only=True, **kwargs),
+                                 ScopedFilingReceipt(receipt.operation))
+                receipts.append(receipt)
+            self.assertNotEqual(receipts[0].operation, receipts[1].operation)
+            self.assertEqual(len(transfer_ids), 2)
+            with self.assertRaises(ArchiveUnavailable):
+                second.resume(self.token, receipts[0].operation, receipts[1].filename, scope)
+        self.assertEqual(self.operations_count(), 2)
+        self.assertEqual({row.provenance.revision for row in self.catalog_rows(binding)}, {a.revision, b.revision})
+        final = self.observed_files()
+        self.assertEqual({path: final[path] for path in source_inventory}, source_inventory)
+        self.assertEqual(final[occupied], occupied_stamp)
+        self.assertEqual(set(self.rights.store.load()[1]["grants"][self.owner]),
+                         {read, write, policy.register_grant(), policy.receipt_grant()})
+
+    @_requires_catalog_registration
+    def test_scoped_filing_refuses_alternate_proof_rule_and_revoked_writes(self):
+        from craft_archive import transfer
+
+        binding = self.catalog_binding()
+        policy = self.scoped_catalog(binding)
+        read, write = policy.filing_grants()
+        filing, item, live = self.scoped_filing(policy, "proof-bound")
+        _, _, unrelated = self.scoped_filing(replace(policy, approval_sha256=digest(b"foreign policy")), "unrelated")
+        original = live["proof"]
+        before = self.observed_files()
+        self.rights.change(self.owner, [read, write, *item.grants(self.issuer)])
+        with RequestScope() as scope:
+            for proof in (unrelated["proof"], replace(original, rule=replace(policy.rule, revision=2)),
+                          replace(original, source_stamp=())):
+                live["proof"] = proof
+                with self.assertRaises(ArchiveUnavailable):
+                    filing.preview(self.token, scope)
+            live["proof"] = original
+            review = filing.preview(self.token, scope)
+            replacement = replace(original, proof_sha256=digest(b"replacement proof"))
+            live["proof"] = replacement
+            with self.assertRaises(ArchiveUnavailable):
+                filing.confirm(self.token, review.operation, scope)
+            live["proof"] = original
+            live["policy"] = None
+            with self.assertRaises(ArchiveUnavailable):
+                filing.confirm(self.token, review.operation, scope)
+            live["policy"] = policy
+            self.rights.change(self.owner, [read, *item.grants(self.issuer)])
+            with self.assertRaises(ArchiveUnavailable):
+                filing.confirm(self.token, review.operation, scope)
+            self.assertEqual(self.observed_files(), before)
+            self.assertEqual(self.operations_count(), 0)
+            self.rights.change(self.owner, [read, write])
+            publish = transfer._publish
+
+            def expired_proof(*args):
+                live["proof"] = None
+                return publish(*args)
+
+            with patch.object(transfer, "_publish", side_effect=expired_proof) as attempted:
+                with self.assertRaises(ArchiveUnavailable):
+                    filing.confirm(self.token, review.operation, scope)
+            attempted.assert_called_once()
+            self.assertFalse((item.destination / review.filename).exists())
+            self.assertEqual(self.operations_count(), 1)
+
+            live["proof"] = original
+            receipt = filing.resume(self.token, review.operation, review.filename, scope)
+            saved = self.observed_files()
+            live["proof"] = replacement
+            with self.assertRaises(ArchiveUnavailable):
+                filing.resume(self.token, receipt.operation, receipt.filename, scope)
+            live["proof"] = original
+            self.assertEqual(filing.resume(self.token, receipt.operation, receipt.filename, scope), receipt)
+            self.assertEqual(self.observed_files(), saved)
+            self.assertEqual(saved[item.source], before[item.source])
 
     @_requires_catalog_registration
     def test_scoped_registration_reuses_one_direct_right_and_limited_receipt(self):

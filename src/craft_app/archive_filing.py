@@ -7,6 +7,7 @@ import ntpath
 from pathlib import Path, PureWindowsPath
 import re
 from threading import Lock
+from typing import Callable
 from uuid import uuid4
 
 from .archive import ArchiveRegistrationError, _check_scope, _Denied, _unavailable
@@ -58,6 +59,15 @@ class FilingReceipt:
     reason: str
 
 
+@dataclass(frozen=True, repr=False)
+class _FilingHold:
+    check: Callable
+    proof: tuple | None
+
+    def __call__(self, *direct_grants, validity=None):
+        return self.check(*direct_grants, validity=validity)
+
+
 class SingleFileFiling:
     """Server-only adapter. Setup supplies a trusted, shared assignment pin.
 
@@ -69,9 +79,14 @@ class SingleFileFiling:
     initialized private operation store. Callers must preserve the reviewed
     operation ID and filename across a retry. Trusted setup validates that
     exact PDF revision before creating the assignment.
+
+    An explicit filing policy uses stable direct rule grants. Trusted setup
+    reads the current policy and per-file proof under the existing assignment
+    and Authority pin. Neither callback may reacquire those holds.
     """
 
-    def __init__(self, service, assignment, journal, operations, *, pin_assignment):
+    def __init__(self, service, assignment, journal, operations, *, pin_assignment,
+                 policy=None, check_policy=None, read_proof=None):
         if (type(assignment) is not FilingAssignment or not _hex(assignment.reference, 32)
                 or not isinstance(assignment.owner, str) or not assignment.owner.strip()
                 or not isinstance(assignment.source, Path) or assignment.source.suffix.lower() != ".pdf"
@@ -87,7 +102,19 @@ class SingleFileFiling:
         self._journal = journal
         self._operations = operations
         self._pin_assignment = pin_assignment
-        self._read, self._write = assignment.grants(service._issuer)
+        if policy is None:
+            if check_policy is not None or read_proof is not None:
+                raise ValueError("A scoped filing needs its approved policy.")
+            self._read, self._write = assignment.grants(service._issuer)
+        else:
+            from .archive_filing_catalog import FilingCatalogPolicy
+
+            if type(policy) is not FilingCatalogPolicy or not callable(check_policy) or not callable(read_proof):
+                raise ValueError("A scoped filing needs live policy and PDF proof checks.")
+            self._read, self._write = policy.filing_grants()
+        self._policy = policy
+        self._check_policy = check_policy
+        self._read_proof = read_proof
         self._preview = None
         self._lock = Lock()
 
@@ -108,20 +135,36 @@ class SingleFileFiling:
                 raise _Denied("binding")
             service = self._service
             with service._authority.pinned_with_clock() as (_, state, clock):
+                policy = self._policy
+                proof = None
+
                 def check(*direct_grants, validity=None):
                     _check_scope(scope)
+                    if proof is not None and self._scoped_proof() != proof:
+                        raise _Denied("binding")
+                    if policy is not None:
+                        direct_grants += (self._read, self._write) if write else (self._read,)
                     now = clock()
                     actor, allowed, _ = service._resolve(state, token, now)
                     if actor != assignment.owner or self._read not in allowed or (write and self._write not in allowed):
                         raise _Denied("access")
-                    if validity is not None and not validity[0] <= now < validity[1]:
+                    if ((validity is not None and not validity[0] <= now < validity[1])
+                            or (policy is not None and not policy.valid_from <= now < policy.valid_until)):
                         raise _Denied("approval_expiry")
                     if direct_grants and not set(direct_grants) <= allowed.intersection(state["grants"].get(actor, ())):
                         raise _Denied("access")
                     return True
 
                 check()
-                yield check
+                if policy is not None:
+                    proof = self._scoped_proof()
+                    check()
+                yield _FilingHold(check, proof)
+
+    def _scoped_proof(self):
+        from .archive_filing_catalog import scoped_filing_proof
+
+        return scoped_filing_proof(self, self._policy, self._check_policy, self._read_proof)
 
     def _destination(self, name):
         from craft_archive.transfer import _directory
@@ -157,7 +200,7 @@ class SingleFileFiling:
             check()
             review = FilingReview(uuid4().hex, name, item.revision)
             with self._lock:
-                self._preview = review, plan.operation_id
+                self._preview = review, plan.operation_id, check.proof
             return review
 
     @_unavailable
@@ -166,7 +209,9 @@ class SingleFileFiling:
         with self._held(token, scope, write=True) as check, self._lock:
             if not _hex(operation, 32) or self._preview is None or self._preview[0].operation != operation:
                 raise _Denied("operation_binding")
-            review, expected = self._preview
+            review, expected, proof = self._preview
+            if proof != check.proof:
+                raise _Denied("binding")
             result = self._file(operation, review.filename, check, expected=expected)
             self._preview = None
             return result
@@ -267,8 +312,10 @@ class SingleFileFiling:
         # A physical Archive transfer has one owner even if the request stops
         # before the destination is published and another review names it.
         reservation = _fingerprint(["single-pdf-filing-transfer", transfer_id])[:32]
-        binding = _fingerprint(["single-pdf-filing", self._service._issuer, item.binding(),
-                                operation, filename, transfer_id])
+        selected = ["single-pdf-filing", self._service._issuer, item.binding(), operation, filename, transfer_id]
+        if check.proof is not None:
+            selected.append(check.proof)
+        binding = _fingerprint(selected)
         approved = replace(planned, approval_id=operation)
         check()
         self._operations._bind(reservation, binding, confirm_only=resuming)
