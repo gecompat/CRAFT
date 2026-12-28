@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from importlib.util import find_spec
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -59,10 +60,24 @@ def _requires_placement_reader(method):
     return skipUnless(hasattr(Intake, "confirmed_archive"), "Archive placement reader required")(method)
 
 
+def _requires_catalog_registration(method):
+    if find_spec("craft_archive") is None:
+        return method
+    from craft_archive.catalog import Catalog
+
+    return skipUnless(hasattr(Catalog, "register_confirmed_archive"), "Archive catalog registration required")(method)
+
+
 @skipUnless(find_spec("craft_archive"), "Optional local Archive package required")
 class SingleFileFilingTests(TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory(prefix="archive-single-file-"))).resolve()
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix="archive-single-file-"))).resolve() / "private"
+        if os.name == "nt":
+            from test_local_install_starter import create_windows_fixture
+
+            create_windows_fixture(self.root)
+        else:
+            self.root.mkdir(mode=0o700)
         for directory in ("inbox", "out", "journal", "operations"):
             (self.root / directory).mkdir(mode=0o700)
         (self.root / "assignment.lock").touch(mode=0o600)
@@ -119,6 +134,194 @@ class SingleFileFilingTests(TestCase):
     def observed_files(self):
         return {path: (path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes())
                 for path in self.root.rglob("*") if path.is_file()}
+
+    def catalog_fixture(self):
+        from craft_app.archive_filing_catalog import FilingCatalogApproval
+        from craft_app.archive_handoff import CatalogArea, _area_lock_path
+        from craft_app.archive_inventory import CatalogPreviewBinding
+        from craft_archive import transfer
+        from craft_archive.catalog import Catalog, Provenance
+
+        self.rights.change(self.owner, [self.read, self.write])
+        review = self.preview()
+        self.confirm(review)
+        folder = self.root / "catalog"
+        folder.mkdir(mode=0o700)
+        area = CatalogArea(self.item.destination, folder / "catalog.sqlite", self.root / "journal")
+        with Catalog(area.database, area.root, authorize=lambda *_: False):
+            pass
+        _area_lock_path(area, transfer).touch(mode=0o600)
+        binding = CatalogPreviewBinding.bind(area, self.issuer, self.owner)
+        # The fixture producer supplies the independently known source ID,
+        # one-page revision and classification, outside any catalog call.
+        approval = FilingCatalogApproval(self.item, review.operation, review.filename,
+                                         Provenance("fixture-source", self.item.revision, (1,)), "2025", "synthetic")
+        return binding, approval
+
+    def register_placement(self, binding, approval, *, token=None, confirm_only=False, check_approval=None):
+        if check_approval is None:
+            check_approval = lambda value: value == approval
+        with RequestScope() as scope:
+            return self.filing.register_placement(token or self.token, scope, binding=binding, approval=approval,
+                                                  check_approval=check_approval, confirm_only=confirm_only)
+
+    def catalog_rows(self, binding):
+        from craft_archive.catalog import _decode
+
+        with closing(sqlite3.connect(binding.area.database.as_uri() + "?mode=ro", uri=True)) as db:
+            return [_decode(raw) for (raw,) in db.execute("SELECT metadata FROM occurrences ORDER BY key")]
+
+    @_requires_catalog_registration
+    def test_catalog_confirms_one_filing_after_lost_reply_and_checks_exact_read_right(self):
+        from craft_archive import transfer
+        from craft_archive.catalog import Catalog
+        from craft_archive.intake import Intake
+
+        binding, approval = self.catalog_fixture()
+        register = approval.register_grant(binding)
+        self.rights.group("registration-group", [register])
+        self.rights.policy(self.owner, groups=("registration-group",))
+        with self.assertRaises(ArchiveUnavailable):
+            self.register_placement(binding, approval)
+        self.assertEqual(self.catalog_rows(binding), [])
+        self.rights.change(self.owner, [self.read, self.write, register])
+        target = self.item.destination / approval.filename
+        plan = transfer.plan_copy(self.path, target, binding.area.journal, authorize=lambda: True)
+        before = self.observed_files()
+        apply = Catalog.register_confirmed_archive
+
+        def lose_reply(catalog, actor, confirmation, *, before_commit, **kwargs):
+            def at_commit():
+                self.assertTrue(self.hold_active)
+                self.assertTrue(self.rights.store._lock.locked())
+                self.assertEqual(self.catalog_rows(binding), [])
+                for lock in (binding.verify(), transfer._journal(plan).with_suffix(".lock")):
+                    with self.assertRaises(transfer.CopyError), transfer._file_lock(lock, create=False):
+                        self.fail("A registration lock was released before commit")
+                return before_commit()
+
+            apply(catalog, actor, confirmation, before_commit=at_commit, **kwargs)
+            raise catalog._error("register_confirmed_archive", "catalog_unconfirmed", stage="commit")
+
+        with patch.object(Catalog, "register_confirmed_archive", lose_reply), \
+                patch.object(self.rights.store, "load", side_effect=AssertionError("Authority reentry")), \
+                patch.object(Intake, "resume_archive", side_effect=AssertionError("transfer replay")):
+            with self.assertRaisesRegex(ArchiveRegistrationError, "Verify the same operation"):
+                self.register_placement(binding, approval)
+
+        row, = self.catalog_rows(binding)
+        self.assertEqual((row.job, row.entry.path, row.entry.stamp), (plan.operation_id, target, transfer._single(target)))
+        self.assertEqual((row.provenance, row.entry.year, row.entry.supplier), (approval.provenance, "2025", "synthetic"))
+        confirmed = self.observed_files()
+        self.assertEqual({path: record for path, record in confirmed.items() if path != binding.area.database},
+                         {path: record for path, record in before.items() if path != binding.area.database})
+        with self.assertRaises(ArchiveUnavailable):
+            self.register_placement(binding, approval, confirm_only=True)
+        wrong = replace(row, provenance=replace(row.provenance, source="another-origin"))
+        read = binding.occurrence_grant(row)
+        self.rights.change(self.owner, [self.read, self.write, register, binding.occurrence_grant(wrong)])
+        with self.assertRaises(ArchiveUnavailable):
+            self.register_placement(binding, approval, confirm_only=True)
+        self.rights.change(self.owner, [self.read, self.write, read])
+        with self.assertRaises(ArchiveUnavailable):
+            self.register_placement(binding, approval, confirm_only=True)
+        self.rights.change(self.owner, [self.read, self.write, register, read])
+        self.assertEqual(self.register_placement(binding, approval, confirm_only=True), row.entry)
+        self.assertEqual(self.catalog_rows(binding), [row])
+        self.assertEqual(self.observed_files(), confirmed)
+
+    @_requires_catalog_registration
+    def test_catalog_denies_foreign_or_unconfirmed_provenance_and_rolls_back_expiry_at_commit(self):
+        from craft_archive.catalog import Catalog
+
+        binding, approval = self.catalog_fixture()
+        register = approval.register_grant(binding)
+        unrelated = replace(approval, operation=uuid4().hex)
+        changed = replace(approval, provenance=replace(approval.provenance, source="unconfirmed"))
+        self.rights.change(self.owner, [self.read, self.write, register,
+                                       unrelated.register_grant(binding), changed.register_grant(binding)])
+        foreign = uuid4().hex
+        self.rights.change(foreign, [self.read, self.write, register])
+        before = self.observed_files()
+        with self.assertRaises(ArchiveUnavailable) as denied:
+            self.register_placement(binding, approval, token=self.rights.issue(foreign))
+        with self.assertRaises(ArchiveUnavailable) as missing:
+            self.register_placement(binding, unrelated)
+        self.assertEqual(str(denied.exception), str(missing.exception))
+        with self.assertRaises(ArchiveUnavailable):
+            self.register_placement(binding, changed, check_approval=lambda value: value == approval)
+
+        initial = self.rights.store.now()
+        self.rights.policy(self.owner, valid_until=initial + 10)
+        apply = Catalog.register_confirmed_archive
+
+        def late_denial(catalog, *args, before_commit, **kwargs):
+            def at_commit():
+                nonlocal now, approved
+                self.assertEqual(catalog._db.execute("SELECT count(*) FROM occurrences").fetchone(), (1,))
+                if denial == "expiry":
+                    now += 11
+                else:
+                    approved = False
+                return before_commit()
+
+            return apply(catalog, *args, before_commit=at_commit, **kwargs)
+
+        for denial in ("expiry", "withdrawn-approval"):
+            now, approved = initial, True
+            with self.subTest(denial=denial), patch.object(Catalog, "register_confirmed_archive", late_denial), \
+                    patch.object(self.rights.store, "now", lambda: now):
+                with self.assertRaises(ArchiveUnavailable):
+                    self.register_placement(binding, approval, check_approval=lambda value: approved and value == approval)
+            self.assertEqual(self.catalog_rows(binding), [])
+        after = self.observed_files()
+        self.assertEqual({path: (record[0], record[2]) for path, record in after.items()},
+                         {path: (record[0], record[2]) for path, record in before.items()})
+
+    @_requires_catalog_registration
+    def test_catalog_orders_concurrent_revocation_and_refuses_a_reused_area_lock(self):
+        from craft_archive.catalog import Catalog
+
+        binding, approval = self.catalog_fixture()
+        self.rights.change(self.owner, [self.read, self.write, approval.register_grant(binding)])
+        before = self.observed_files()
+
+        def same_lock(_reference):
+            from craft_archive.transfer import _file_lock
+
+            return _file_lock(binding.verify(), create=False)
+
+        with patch.object(self.filing, "_pin_assignment", same_lock), self.assertRaises(ArchiveUnavailable):
+            self.register_placement(binding, approval)
+        self.assertEqual(self.observed_files(), before)
+        started = Event()
+        apply = Catalog.register_confirmed_archive
+
+        def revoke():
+            started.set()
+            self.rights.change(self.owner, [self.read, self.write])
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            def concurrently(catalog, *args, before_commit, **kwargs):
+                def at_commit():
+                    nonlocal revocation
+                    revocation = executor.submit(revoke)
+                    self.assertTrue(started.wait(5))
+                    self.assertFalse(revocation.done())
+                    return before_commit()
+
+                return apply(catalog, *args, before_commit=at_commit, **kwargs)
+
+            revocation = None
+            with patch.object(Catalog, "register_confirmed_archive", concurrently):
+                entry = self.register_placement(binding, approval)
+            revocation.result(timeout=5)
+
+        row, = self.catalog_rows(binding)
+        self.assertEqual(row.entry, entry)
+        self.rights.change(self.owner, [self.read, self.write, binding.occurrence_grant(row)])
+        with self.assertRaises(ArchiveUnavailable):
+            self.register_placement(binding, approval, confirm_only=True)
 
     @_requires_placement_reader
     def test_confirmed_placement_holds_exact_transfer_and_performs_no_writes(self):

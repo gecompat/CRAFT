@@ -108,10 +108,12 @@ class SingleFileFiling:
                 raise _Denied("binding")
             service = self._service
             with service._authority.pinned_with_clock() as (_, state, clock):
-                def check():
+                def check(*direct_grants):
                     _check_scope(scope)
                     actor, allowed, _ = service._resolve(state, token, clock())
                     if actor != assignment.owner or self._read not in allowed or (write and self._write not in allowed):
+                        raise _Denied("access")
+                    if direct_grants and not set(direct_grants) <= allowed.intersection(state["grants"].get(actor, ())):
                         raise _Denied("access")
                     return True
 
@@ -186,20 +188,32 @@ class SingleFileFiling:
             yield self._open_confirmed_placement(lease, token, operation, filename, scope)
 
     @_unavailable
+    def register_placement(self, token, scope, *, binding, approval, check_approval, confirm_only=False):
+        """Register or confirm one catalog occurrence using trusted server-side evidence."""
+        from .archive_filing_catalog import register_placement
+
+        return register_placement(self, token, scope, binding, approval, check_approval, confirm_only=confirm_only)
+
+    @_unavailable
     def _open_confirmed_placement(self, lease, token, operation, filename, scope):
         if not _hex(operation, 32) or not _filename(filename):
             raise _Denied("input")
         check = lease.enter_context(self._held(token, scope, write=True))
-        try:
-            intake, approved = self._prepare_filing(operation, filename, check)
-            result, verify = lease.enter_context(intake.confirmed_archive(self._assignment.owner, operation))
-        except (CancelledError, _Denied):
-            raise
-        except Exception:
-            raise _Denied("completed_transfer_unconfirmed") from None
-        if not self._matches_placement(result, approved):
-            raise _Denied("completed_transfer_unconfirmed")
-        return result, lambda: self._verify_confirmed_placement(verify)
+        return lease.enter_context(self._confirmed_in_lease(operation, filename, check))
+
+    @contextmanager
+    def _confirmed_in_lease(self, operation, filename, check):
+        with ExitStack() as lease:
+            try:
+                intake, approved = self._prepare_filing(operation, filename, check)
+                result, verify = lease.enter_context(intake.confirmed_archive(self._assignment.owner, operation))
+            except (CancelledError, _Denied):
+                raise
+            except Exception:
+                raise _Denied("completed_transfer_unconfirmed") from None
+            if not self._matches_placement(result, approved):
+                raise _Denied("completed_transfer_unconfirmed")
+            yield result, lambda: self._verify_confirmed_placement(verify)
 
     @_unavailable
     def _verify_confirmed_placement(self, verify):

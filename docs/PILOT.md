@@ -127,6 +127,10 @@ that the original file was retained. Trusted code can then verify the exact
 completed placement under a read-only handoff. This pilot uses synthetic PDFs
 and the optional Archive package.
 
+After filing, the trusted caller can [register the placement in the local
+Archive catalog](ARCHIVE.md#register-one-filed-pdf-in-the-archive-catalog).
+Registration and its readback require separately granted catalog rights.
+
 ### Register a confirmed batch document locally
 
 The optional in-process Archive adapter offers
