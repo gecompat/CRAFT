@@ -133,6 +133,37 @@ verified catalog occurrence. A readback cannot create a missing row. The
 service records placement metadata and page provenance. It does not publish
 document text to the search index.
 
+### Register under one independently approved filing rule
+
+A trusted server adapter can opt into `filing.register_scoped_placement(...)`
+with a `FilingCatalogPolicy`. Confirm the policy original separately before
+use. It binds the CRAFT Authority and owner, the catalog area identities, the
+assigned profile and saved rule revision, both folder identities, the PDF
+condition, and the operator's classification and validity window. Use
+`FilingRuleBinding` for the stable rule revision. The individual filing's
+producer reference does not identify that saved rule.
+
+For each completed copy, supply a separate `FilingCatalogApproval` built by
+trusted code from the original operation, reviewed filename and confirmed PDF
+revision and pages. This supplies per-file evidence within the policy.
+`check_policy(policy)` verifies the independently confirmed policy original.
+`verify_approval(approval)` verifies the exact current per-file evidence and
+returns the independently resolved current `FilingRuleBinding`. Run these
+checks under the existing leases without acquiring them again or re-entering
+the Authority. CRAFT checks them again at commit.
+
+The Authority writer can grant `policy.register_grant()` once for the exact
+rule. Existing filing rights remain required. Add `policy.receipt_grant()`
+separately to allow a read-only confirmation of the account's own operation
+under that policy. It requires the current register grant and returns only
+the opaque operation and confirmation status. It confers no catalog
+inventory, document or search access. Unknown or differently scoped
+operations receive the same unavailable response.
+
+This server contract has no default policy or browser endpoint and does not
+issue grants. The per-filing registration and occurrence-read contract above
+remains available to existing callers.
+
 ## Diagnose failures and restart
 
 Reader-facing failures share a neutral message with a safe next action.
