@@ -30,6 +30,7 @@ _CAUSES = {
     "revision": "The logical partition was no longer current.",
     "source": "The confirmed source could not be read.",
     "source_revision": "The source no longer matched its confirmed revision.",
+    "sheet_review_unsupported": "The installed Archive package does not provide sheet review.",
     "input": "The operation input was invalid.",
     "job": "The OCR job could not be admitted.",
     "policy": "The authority revision changed during OCR.",
@@ -202,16 +203,22 @@ class ArchiveService:
         return {action: f"archive-{uuid4().hex}" for action in actions}
 
     @_unavailable
-    def bind(self, assignment, fronts, backs=(), *, reverse_backs=True):
+    def bind(self, assignment, fronts, backs=(), *, reverse_backs=True, sheet_evidence=None):
         """Bind trusted producer metadata and retire any earlier binding for this job key."""
         if (type(assignment) is not self._assignment or not assignment.revision
                 or assignment.source.parent != self._root):
             raise _Denied("input")
         broker = f"archive-{uuid4().hex}"
+        sheet_options = {}
+        if sheet_evidence is not None:
+            if not hasattr(self._scan, "sheet_review"):
+                raise _Denied("sheet_review_unsupported")
+            sheet_options["sheet_evidence"] = sheet_evidence
         try:
             scan = self._scan(fronts, backs, reverse_backs=reverse_backs,
                               authorize=lambda actor, _letter, _revision, action:
-                              actor == broker or (action == "ocr" and actor.startswith(broker + "-")))
+                              actor == broker or (action == "ocr" and actor.startswith(broker + "-")),
+                              **sheet_options)
         except ValueError:
             raise _Denied("input") from None
         for page in (*fronts, *backs):
@@ -226,6 +233,21 @@ class ArchiveService:
             self._keys[assignment.key] = handle
             self._bindings[handle] = entry
         return handle, entry.filing_grants.copy()
+
+    @_unavailable
+    def review_sheets(self, token, handle, scope):
+        """Return the Archive assessment to a trusted caller with whole-source inspection rights."""
+        with self._lock:
+            _, allowed, _ = self._decision(token, scope)
+            entry = self._binding(handle)
+            inspect = entry.filing_grants["inspect"]
+            if inspect not in allowed:
+                raise _Denied("access")
+            self._data(entry)
+            _, allowed, _ = self._decision(token, scope)
+            if inspect not in allowed:
+                raise _Denied("access")
+            return getattr(entry.scan, "sheet_review", None)
 
     @_unavailable
     def assign(self, handle, letters, **review):

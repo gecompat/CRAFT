@@ -33,6 +33,21 @@ fresh Shared `RequestScope` to each independent request. The adapter resolves
 the identity, issuer, current grants, memberships and expiry from CRAFT.
 Ordinary rights changes apply to the next independent request.
 
+For physical sheet review, trusted setup code can pass Archive's
+`SheetEvidence` as `bind(..., sheet_evidence=evidence)` when the installed
+Archive package supports it. Verify scan order, separator and scanner
+metadata in the producer before constructing that object. The ordinary bind
+call works with older Archive packages. An unsupported opt-in rejects the
+new binding.
+
+`review_sheets(token, handle, scope)` gives trusted local producer or operator
+code the Archive assessment for the current handle and verified source
+revision. It requires the handle's current whole-file inspection label.
+Without opt-in the result is `None`. In an assessment an uncertain count is
+`None`, and an issue carries a position only where the evidence supports it.
+Use the assessment to prepare clarification. Resolving issues and presenting
+the result to a reader require separate integration.
+
 ## Read, process and check delivery
 
 `read(..., "preview", scope)` returns PNG bytes for the selected logical
