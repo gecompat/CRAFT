@@ -1,5 +1,6 @@
 """Synthetic local PDF filing through the optional installed Archive package."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from importlib.util import find_spec
@@ -9,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest import skipUnless, TestCase
 from unittest.mock import patch
 from uuid import uuid4
@@ -47,6 +49,14 @@ def _resume_fixture():
     with RequestScope() as scope:
         result = filing.resume(request["token"], request["operation"], request["filename"], scope)
     print(json.dumps(asdict(result)))
+
+
+def _requires_placement_reader(method):
+    if find_spec("craft_archive") is None:
+        return method
+    from craft_archive.intake import Intake
+
+    return skipUnless(hasattr(Intake, "confirmed_archive"), "Archive placement reader required")(method)
 
 
 @skipUnless(find_spec("craft_archive"), "Optional local Archive package required")
@@ -105,6 +115,130 @@ class SingleFileFilingTests(TestCase):
     def operations_count(self):
         with closing(sqlite3.connect(self.root / "operations" / "archive-operations.sqlite")) as db:
             return db.execute("SELECT count(*) FROM operations").fetchone()[0]
+
+    def observed_files(self):
+        return {path: (path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes())
+                for path in self.root.rglob("*") if path.is_file()}
+
+    @_requires_placement_reader
+    def test_confirmed_placement_holds_exact_transfer_and_performs_no_writes(self):
+        from craft_archive import transfer
+        from craft_archive.intake import Intake
+
+        self.rights.change(self.owner, [self.read, self.write])
+        review = self.preview()
+        self.confirm(review)
+        target = self.item.destination / review.filename
+        journal = self.root / "journal"
+        plan = transfer.plan_copy(self.path, target, journal, authorize=lambda: True)
+        before = self.observed_files()
+        authority = self.rights.store.load()
+        with patch.object(Intake, "resume_archive", side_effect=AssertionError), RequestScope() as scope:
+            with self.filing.confirmed_placement(self.token, review.operation, review.filename, scope) as (result, recheck):
+                self.assertEqual((result.status, result.reason, result.operation_id),
+                                 ("retained", "requested_retention", plan.operation_id))
+                self.assertEqual((result.placement.path, result.placement.revision, result.placement.stamp),
+                                 (target, self.item.revision, transfer._single(target)))
+                self.assertEqual((result.placement.key, result.placement.rule), (self.item.reference, self.item.rule))
+                self.assertTrue(self.hold_active)
+                self.assertTrue(self.rights.store._lock.locked())
+                lock = transfer._journal(plan).with_suffix(".lock")
+                with self.assertRaises(transfer.CopyError), transfer._file_lock(lock, create=False):
+                    self.fail("A competing transfer worker obtained the lock")
+                self.assertTrue(recheck())
+            with self.assertRaises(ArchiveUnavailable):
+                recheck()
+        self.assertEqual(self.observed_files(), before)
+        self.assertEqual(self.rights.store.load(), authority)
+
+    @_requires_placement_reader
+    def test_unconfirmed_or_stale_placement_leaves_original_state_unchanged(self):
+        from craft_archive import transfer
+
+        self.rights.change(self.owner, [self.read, self.write])
+        review = self.preview()
+
+        def absent(operation, filename, token=self.token):
+            before = self.observed_files()
+            with RequestScope() as scope, self.assertRaises(ArchiveUnavailable):
+                with self.filing.confirmed_placement(token, operation, filename, scope):
+                    self.fail("An incomplete or unrelated operation was accepted")
+            self.assertEqual(self.observed_files(), before)
+
+        absent(review.operation, review.filename)
+        self.assertEqual(self.operations_count(), 0)
+        with patch.object(transfer, "_publish", side_effect=OSError("synthetic interruption")):
+            with self.assertRaises(ArchiveRegistrationError):
+                self.confirm(review)
+        absent(review.operation, review.filename)
+        self.assertFalse((self.item.destination / review.filename).exists())
+        self.assertEqual(self.operations_count(), 1)
+
+        self.resume(review)
+        absent(uuid4().hex, review.filename)
+        absent(review.operation, "other.pdf")
+        other = uuid4().hex
+        self.rights.change(other, [self.read, self.write])
+        absent(review.operation, review.filename, self.rights.issue(other))
+        self.current = replace(self.item, rule="rule-version-2")
+        absent(review.operation, review.filename)
+
+    @_requires_placement_reader
+    def test_placement_recheck_rejects_a_byte_identical_replacement(self):
+        self.rights.change(self.owner, [self.read, self.write])
+        review = self.preview()
+        self.confirm(review)
+        target = self.item.destination / review.filename
+        replacement = self.root / "replacement.pdf"
+        replacement.write_bytes(self.original)
+        original_target = self.root / "retained-test-target.pdf"
+        with RequestScope() as scope:
+            with self.filing.confirmed_placement(self.token, review.operation, review.filename, scope) as (_, recheck):
+                target.rename(original_target)
+                replacement.rename(target)
+                self.assertNotEqual(target.stat().st_ino, original_target.stat().st_ino)
+                with self.assertRaises(ArchiveUnavailable):
+                    recheck()
+
+        before = self.observed_files()
+        with RequestScope() as scope, self.assertRaises(ArchiveUnavailable):
+            with self.filing.confirmed_placement(self.token, review.operation, review.filename, scope):
+                self.fail("A byte-identical replacement was accepted")
+        self.assertEqual(self.observed_files(), before)
+        self.assertEqual(self.path.stat().st_ino, self.old_identity)
+        self.assertEqual(self.path.read_bytes(), self.original)
+
+    @_requires_placement_reader
+    def test_placement_pin_serializes_revocation_and_next_request_denies(self):
+        self.rights.change(self.owner, [self.read, self.write])
+        now = self.rights.store.now()
+        self.rights.policy(self.owner, valid_until=now + 10)
+        review = self.preview()
+        self.confirm(review)
+        started = Event()
+
+        def revoke():
+            started.set()
+            self.rights.change(self.owner, [self.read])
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with patch.object(self.rights.store, "now", lambda: now), RequestScope() as scope:
+                with self.filing.confirmed_placement(self.token, review.operation, review.filename, scope) as (_, recheck):
+                    future = executor.submit(revoke)
+                    self.assertTrue(started.wait(5))
+                    self.assertFalse(future.done())
+                    self.assertTrue(recheck())
+                    now += 11
+                    with self.assertRaises(ArchiveUnavailable):
+                        recheck()
+            future.result(timeout=5)
+
+        self.rights.policy(self.owner)
+        before = self.observed_files()
+        with RequestScope() as scope, self.assertRaises(ArchiveUnavailable):
+            with self.filing.confirmed_placement(self.token, review.operation, review.filename, scope):
+                self.fail("The revoked write grant was accepted")
+        self.assertEqual(self.observed_files(), before)
 
     def test_explicit_approval_name_change_and_retry_after_lost_reply_in_new_process(self):
         from craft_archive.intake import Intake

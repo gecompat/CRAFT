@@ -86,8 +86,20 @@ reviewed name. It checks the original operation binding and transfer journal
 with fresh authorization. Ask the operator to reconcile an unavailable result
 before submitting a new filing.
 
-This local API has no browser integration or catalog registration. Use
-synthetic PDFs pending qualification of the portal producer and delivery.
+A trusted caller can open
+`with filing.confirmed_placement(token, operation, filename, scope) as (result, recheck):`
+to verify an already completed copy with the same operation and reviewed name.
+This needs an Archive package that provides `Intake.confirmed_archive`. It
+requires the existing private operation binding and completed transfer
+journal. The result carries the exact transfer ID and Archive placement for
+use inside the trusted process. The assignment, current CRAFT rights and
+transfer remain pinned inside the context. Call `recheck()` immediately before
+the dependent commit, using the same scope and without acquiring the same
+authority again. A missing, interrupted or replaced copy is unavailable.
+This check creates neither a copy nor a catalog record.
+
+Use synthetic PDFs in this local pilot. Browser delivery and catalog
+registration require separate integration.
 
 ## Diagnose failures and restart
 
