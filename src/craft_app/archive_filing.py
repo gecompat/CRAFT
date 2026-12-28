@@ -1,7 +1,7 @@
 """Trusted CRAFT service for one explicitly approved whole-PDF filing."""
 
 from concurrent.futures import CancelledError
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 import ntpath
 from pathlib import Path, PureWindowsPath
@@ -174,7 +174,45 @@ class SingleFileFiling:
                 raise _Denied("input")
             return self._file(operation, filename, check)
 
-    def _file(self, operation, filename, check, *, expected=None):
+    @contextmanager
+    def confirmed_placement(self, token, operation, filename, scope):
+        """Hold an existing filing result and its recheck for a trusted caller.
+
+        Use the same operation and reviewed name as the original confirmation.
+        No copy is started or recovered. Recheck inside the held context at the
+        dependent commit boundary, without acquiring the same Authority again.
+        """
+        with ExitStack() as lease:
+            yield self._open_confirmed_placement(lease, token, operation, filename, scope)
+
+    @_unavailable
+    def _open_confirmed_placement(self, lease, token, operation, filename, scope):
+        if not _hex(operation, 32) or not _filename(filename):
+            raise _Denied("input")
+        check = lease.enter_context(self._held(token, scope, write=True))
+        try:
+            intake, approved = self._prepare_filing(operation, filename, check)
+            result, verify = lease.enter_context(intake.confirmed_archive(self._assignment.owner, operation))
+        except (CancelledError, _Denied):
+            raise
+        except Exception:
+            raise _Denied("completed_transfer_unconfirmed") from None
+        if not self._matches_placement(result, approved):
+            raise _Denied("completed_transfer_unconfirmed")
+        return result, lambda: self._verify_confirmed_placement(verify)
+
+    @_unavailable
+    def _verify_confirmed_placement(self, verify):
+        try:
+            if verify() is True:
+                return True
+        except (CancelledError, _Denied):
+            raise
+        except Exception:
+            raise _Denied("completed_transfer_unconfirmed") from None
+        raise _Denied("completed_transfer_unconfirmed")
+
+    def _prepare_filing(self, operation, filename, check, *, expected=None):
         from craft_archive.intake import Assignment, Intake
 
         item = self._assignment
@@ -205,19 +243,28 @@ class SingleFileFiling:
         approved = replace(planned, approval_id=operation)
         check()
         self._operations._bind(reservation, binding, confirm_only=resuming)
+        return intake, approved
 
+    def _file(self, operation, filename, check, *, expected=None):
+        intake, approved = self._prepare_filing(operation, filename, check, expected=expected)
         try:
-            result = intake.resume_archive(item.owner, operation)
+            result = intake.resume_archive(self._assignment.owner, operation)
             check()
         except (CancelledError, _Denied):
             raise
         except Exception:
             raise self._unconfirmed() from None
-        if (result.status != "retained" or result.reason != "requested_retention"
-                or result.placement is None or str(result.placement.path) != str(destination)
-                or result.placement.revision != item.revision):
+        if not self._matches_placement(result, approved):
             raise self._unconfirmed()
         return FilingReceipt(operation, filename, True, result.reason)
+
+    def _matches_placement(self, result, approved):
+        item, plan = self._assignment, approved.transfer
+        placement = result.placement
+        return (result.status == "retained" and result.reason == "requested_retention"
+                and result.operation_id == plan.operation_id and placement is not None
+                and placement.key == item.reference and placement.rule == item.rule
+                and str(placement.path) == str(plan.destination) and placement.revision == item.revision)
 
     def _unconfirmed(self):
         return self._problem("file", "receipt_unconfirmed",

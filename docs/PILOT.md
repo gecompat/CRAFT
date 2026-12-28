@@ -123,8 +123,9 @@ no SQL schema change. It has no portal endpoint.
 
 Use the [trusted single-PDF filing service](ARCHIVE.md#file-one-confirmed-pdf)
 to review a proposed filename and confirm a local copy. The receipt confirms
-that the original file was retained. This pilot uses synthetic PDFs and the
-optional Archive package.
+that the original file was retained. Trusted code can then verify the exact
+completed placement under a read-only handoff. This pilot uses synthetic PDFs
+and the optional Archive package.
 
 ### Register a confirmed batch document locally
 
