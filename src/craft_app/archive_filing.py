@@ -108,11 +108,14 @@ class SingleFileFiling:
                 raise _Denied("binding")
             service = self._service
             with service._authority.pinned_with_clock() as (_, state, clock):
-                def check(*direct_grants):
+                def check(*direct_grants, validity=None):
                     _check_scope(scope)
-                    actor, allowed, _ = service._resolve(state, token, clock())
+                    now = clock()
+                    actor, allowed, _ = service._resolve(state, token, now)
                     if actor != assignment.owner or self._read not in allowed or (write and self._write not in allowed):
                         raise _Denied("access")
+                    if validity is not None and not validity[0] <= now < validity[1]:
+                        raise _Denied("approval_expiry")
                     if direct_grants and not set(direct_grants) <= allowed.intersection(state["grants"].get(actor, ())):
                         raise _Denied("access")
                     return True
@@ -193,6 +196,18 @@ class SingleFileFiling:
         from .archive_filing_catalog import register_placement
 
         return register_placement(self, token, scope, binding, approval, check_approval, confirm_only=confirm_only)
+
+    @_unavailable
+    def register_scoped_placement(self, token, scope, *, policy, approval, check_policy, verify_approval,
+                                  confirm_only=False):
+        """Register or confirm an own filing under one independently approved rule policy."""
+        from .archive_filing_catalog import FilingCatalogPolicy, ScopedFilingReceipt, register_placement
+
+        if type(policy) is not FilingCatalogPolicy or not callable(check_policy):
+            raise _Denied("binding")
+        register_placement(self, token, scope, policy.binding, approval, verify_approval,
+                           confirm_only=confirm_only, policy=policy, check_policy=check_policy)
+        return ScopedFilingReceipt(approval.operation)
 
     @_unavailable
     def _open_confirmed_placement(self, lease, token, operation, filename, scope):

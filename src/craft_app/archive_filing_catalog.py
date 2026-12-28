@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from pathlib import Path
 import re
 
 from craft_archive import transfer
@@ -11,7 +12,13 @@ from craft_archive.diagnostics import ArchiveUnavailable as CatalogUnavailable
 from .archive import _Denied
 from .archive_filing import FilingAssignment, _filename, _hex
 from .archive_inventory import CatalogPreviewBinding
+from .authority import window
 from .service import _fingerprint
+
+
+def _classification(year, supplier):
+    return (type(year) is str and re.fullmatch(r"[0-9]{4}", year) is not None
+            and type(supplier) is str and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", supplier) is not None)
 
 
 @dataclass(frozen=True, repr=False)
@@ -31,8 +38,7 @@ class FilingCatalogApproval:
                 or not _filename(self.filename) or type(origin) is not Provenance
                 or origin.revision != self.assignment.revision
                 or any(page != index for index, page in enumerate(origin.pages, 1))
-                or type(self.year) is not str or not re.fullmatch(r"[0-9]{4}", self.year)
-                or type(self.supplier) is not str or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", self.supplier)):
+                or not _classification(self.year, self.supplier)):
             raise ValueError("Use independently confirmed whole-file provenance and classification.")
 
     def register_grant(self, binding):
@@ -45,7 +51,88 @@ class FilingCatalogApproval:
         return binding._grant("register-single-file", resource)
 
 
-def register_placement(filing, token, scope, binding, approval, check_approval, *, confirm_only):
+@dataclass(frozen=True, repr=False)
+class FilingRuleBinding:
+    """The trusted current saved rule and its independently assigned directories."""
+
+    reference: str
+    profile_sha256: str
+    revision: int
+    source: Path
+    target: Path
+    extension: str
+    identities: tuple[tuple[int, int], tuple[int, int]]
+
+    def __post_init__(self):
+        if (not _hex(self.reference, 32) or not _hex(self.profile_sha256, 64)
+                or type(self.revision) is not int or not 0 < self.revision < 2**63
+                or any(not isinstance(path, Path) or not path.is_absolute() for path in (self.source, self.target))
+                or type(self.extension) is not str or self.extension != ".pdf"
+                or type(self.identities) is not tuple or len(self.identities) != 2 or self.identities[0] == self.identities[1]
+                or any(type(pair) is not tuple or len(pair) != 2 or any(type(part) is not int for part in pair)
+                       for pair in self.identities)):
+            raise ValueError("Use the independently bound saved rule and directory identities.")
+
+    @classmethod
+    def bind(cls, reference, profile_sha256, revision, source, target, *, extension):
+        """Observe the directories of an already resolved, trusted rule revision."""
+        for path in (source, target):
+            transfer._safe_path(path)
+        return cls(reference, profile_sha256, revision, source, target, extension,
+                   tuple(transfer._directory(path) for path in (source, target)))
+
+    def verify(self, assignment):
+        if (str(assignment.source.parent) != str(self.source) or str(assignment.destination) != str(self.target)
+                or self != self.bind(self.reference, self.profile_sha256, self.revision, self.source, self.target,
+                                     extension=self.extension)):
+            raise _Denied("binding")
+
+
+@dataclass(frozen=True, repr=False)
+class FilingCatalogPolicy:
+    """Independently approved, time-bounded registration for one saved filing rule."""
+
+    approval_sha256: str
+    binding: CatalogPreviewBinding
+    authority: tuple[str, str] | None
+    rule: FilingRuleBinding
+    year: str
+    supplier: str
+    valid_from: float
+    valid_until: float
+
+    def __post_init__(self):
+        if (not _hex(self.approval_sha256, 64) or type(self.binding) is not CatalogPreviewBinding
+                or type(self.rule) is not FilingRuleBinding or not _classification(self.year, self.supplier)
+                or None in window(self.valid_from, self.valid_until)
+                or (self.authority is not None and (type(self.authority) is not tuple or len(self.authority) != 2
+                    or any(type(value) is not str or not value for value in self.authority)))):
+            raise ValueError("Use an independently approved catalog policy.")
+
+    def _grant(self, action):
+        rule = self.rule
+        resource = (self.approval_sha256, self.authority, rule.reference, rule.profile_sha256, rule.revision,
+                    str(rule.source), str(rule.target), rule.extension, rule.identities, self.year, self.supplier,
+                    self.valid_from, self.valid_until)
+        return self.binding._grant(action, resource)
+
+    def register_grant(self):
+        """Identify the separate direct registration right for this rule."""
+        return self._grant("register-filing-rule")
+
+    def receipt_grant(self):
+        """Identify the direct right to confirm an own completed operation only."""
+        return self._grant("read-filing-receipt")
+
+
+@dataclass(frozen=True)
+class ScopedFilingReceipt:
+    operation: str
+    status: str = "confirmed"
+
+
+def register_placement(filing, token, scope, binding, approval, check_approval, *,
+                       confirm_only, policy=None, check_policy=None):
     assignment = filing._assignment
     if (type(binding) is not CatalogPreviewBinding or type(approval) is not FilingCatalogApproval
             or type(confirm_only) is not bool or not callable(check_approval)
@@ -55,10 +142,23 @@ def register_placement(filing, token, scope, binding, approval, check_approval, 
             or (binding.area.root != assignment.destination and binding.area.root not in assignment.destination.parents)):
         raise _Denied("binding")
     actor = assignment.owner
-    register = approval.register_grant(binding)
+    if policy is None:
+        register = approval.register_grant(binding)
+        validity = None
+    else:
+        store = filing._service._authority
+        authority = (store._database, store._identity) if store._connect is not None else None
+        if (authority != policy.authority or (policy.year, policy.supplier) != (approval.year, approval.supplier)):
+            raise _Denied("binding")
+        register = policy.register_grant()
+        validity = (policy.valid_from, policy.valid_until)
     origin = approval.provenance
-    key = _fingerprint(["single-file-occurrence", binding.owner, assignment.reference, approval.operation,
-                        origin.source, origin.revision])
+    occurrence = ["single-file-occurrence", binding.owner, assignment.reference, approval.operation,
+                  origin.source, origin.revision]
+    if policy is not None:
+        # A receipt must refer to a row originally recorded under this policy.
+        occurrence.append(policy.approval_sha256)
+    key = _fingerprint(occurrence)
     lock = binding.verify()
     registered = False
 
@@ -68,18 +168,28 @@ def register_placement(filing, token, scope, binding, approval, check_approval, 
             read_grants = ()
 
             def current():
-                if binding.verify() != lock or check_approval(approval) is not True:
+                if binding.verify() != lock:
                     raise _Denied("binding")
-                return check(register, *read_grants)
+                if policy is None:
+                    if check_approval(approval) is not True:
+                        raise _Denied("binding")
+                else:
+                    live_rule = check_approval(approval)
+                    if (check_policy(policy) is not True or type(live_rule) is not FilingRuleBinding
+                            or live_rule != policy.rule):
+                        raise _Denied("binding")
+                    live_rule.verify(assignment)
+                return check(register, *read_grants, validity=validity)
 
-            check(register)
+            check(register, validity=validity)
             current()
             with filing._confirmed_in_lease(approval.operation, approval.filename, check) as proof:
                 result, _ = proof
                 placement = replace(result.placement, key=key)
                 expected = Catalog._registration(placement, result.operation_id, origin, approval.year, approval.supplier)
                 if confirm_only:
-                    read_grants = (binding.occurrence_grant(expected),)
+                    read = binding.occurrence_grant(expected) if policy is None else policy.receipt_grant()
+                    read_grants = (read,)
                 current()
 
                 def authorize(requester, action, occurrences):

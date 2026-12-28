@@ -171,6 +171,136 @@ class SingleFileFilingTests(TestCase):
         with closing(sqlite3.connect(binding.area.database.as_uri() + "?mode=ro", uri=True)) as db:
             return [_decode(raw) for (raw,) in db.execute("SELECT metadata FROM occurrences ORDER BY key")]
 
+    def scoped_catalog(self, binding):
+        from craft_app.archive_filing_catalog import FilingCatalogPolicy, FilingRuleBinding
+
+        rule = FilingRuleBinding.bind(uuid4().hex, digest(b"synthetic assignment profile"), 1,
+                                      self.path.parent, self.item.destination, extension=".pdf")
+        now = self.rights.store.now()
+        return FilingCatalogPolicy(digest(b"independently approved synthetic rule"), binding, None,
+                                   rule, "2025", "synthetic", now - 1, now + 30)
+
+    def scoped_source(self, binding, name, policy):
+        from craft_app.archive_filing_catalog import FilingCatalogApproval
+        from craft_archive.catalog import Provenance
+
+        path = self.path.with_name(name + ".pdf")
+        pdf = Canvas(str(path), invariant=True)
+        pdf.drawString(30, 30, name)
+        pdf.save()
+        assignment = replace(self.item, reference=uuid4().hex, source=path, revision=digest(path.read_bytes()),
+                             rule="producer-" + name, suggested_filename=name + ".pdf")
+        filing = SingleFileFiling(self.service, assignment, binding.area.journal, self.operations,
+                                  pin_assignment=lambda _: _hold(assignment, self.root))
+        current = self.rights.store.load()[1]["grants"][self.owner]
+        self.rights.change(self.owner, [*current, *assignment.grants(self.issuer)])
+        with RequestScope() as scope:
+            review = filing.preview(self.token, scope)
+        with RequestScope() as scope:
+            filing.confirm(self.token, review.operation, scope)
+        approval = FilingCatalogApproval(assignment, review.operation, review.filename,
+                    Provenance(name, assignment.revision, (1,)), policy.year, policy.supplier)
+        return filing, approval
+
+    def scoped_registration(self, filing, policy, approval, *, check_policy=None, verify_approval=None,
+                            confirm_only=False, token=None):
+        with RequestScope() as scope, patch.object(self.rights.store, "load", side_effect=AssertionError("Authority reentry")):
+            return filing.register_scoped_placement(token or self.token, scope, policy=policy, approval=approval,
+                check_policy=check_policy or (lambda value: value == policy),
+                verify_approval=verify_approval or (lambda value: policy.rule if value == approval else None),
+                confirm_only=confirm_only)
+
+    @_requires_catalog_registration
+    def test_scoped_registration_reuses_one_direct_right_and_limited_receipt(self):
+        from craft_app.archive_filing_catalog import ScopedFilingReceipt
+        from craft_archive.intake import Intake
+
+        binding, first = self.catalog_fixture()
+        policy = self.scoped_catalog(binding)
+        register = policy.register_grant()
+        self.rights.change(self.owner, [self.read, self.write, register])
+        second, second_approval = self.scoped_source(binding, "next-source", policy)
+        third, third_approval = self.scoped_source(binding, "stale-source", policy)
+        direct = self.rights.store.load()[1]["grants"][self.owner]
+        foreign = uuid4().hex
+        self.rights.change(foreign, direct)
+        foreign_token = self.rights.issue(foreign)
+        source_inventory = {path: stamp for path, stamp in self.observed_files().items() if path != binding.area.database}
+
+        with patch.object(Intake, "resume_archive", side_effect=AssertionError("transfer replay")):
+            for filing, approval in ((self.filing, first), (second, second_approval)):
+                self.assertEqual(self.scoped_registration(filing, policy, approval), ScopedFilingReceipt(approval.operation))
+            with self.assertRaises(ArchiveUnavailable) as stale:
+                self.scoped_registration(third, policy, third_approval,
+                    verify_approval=lambda _: replace(policy.rule, revision=2))
+            with self.assertRaises(ArchiveUnavailable) as unrelated:
+                self.scoped_registration(self.filing, policy, first, token=foreign_token, confirm_only=True)
+            self.assertEqual(str(stale.exception), str(unrelated.exception))
+            with self.assertRaises(ArchiveUnavailable):
+                self.scoped_registration(third, policy, replace(third_approval, supplier="other"))
+
+            first_row, second_row = sorted(self.catalog_rows(binding), key=lambda row: row.original_name.lower())
+            self.assertEqual({row.provenance for row in (first_row, second_row)},
+                             {first.provenance, second_approval.provenance})
+            saved = self.observed_files()
+            with self.assertRaises(ArchiveUnavailable):
+                self.scoped_registration(self.filing, policy, first, confirm_only=True)
+            self.rights.change(self.owner, [*direct, policy.receipt_grant()])
+            self.assertEqual(self.scoped_registration(self.filing, policy, first, confirm_only=True),
+                             ScopedFilingReceipt(first.operation))
+            with self.assertRaises(ArchiveUnavailable):
+                self.register_placement(binding, first, confirm_only=True)
+            with self.assertRaises(ArchiveUnavailable):
+                self.scoped_registration(third, policy, third_approval, confirm_only=True)
+
+            other = replace(policy, approval_sha256=digest(b"another approved scope"))
+            self.rights.change(self.owner, [*direct, other.register_grant(), other.receipt_grant()])
+            with self.assertRaises(ArchiveUnavailable):
+                self.scoped_registration(self.filing, other, first, confirm_only=True)
+            self.assertEqual(self.observed_files(), saved)
+        self.assertEqual({path: stamp for path, stamp in self.observed_files().items() if path != binding.area.database},
+                         source_inventory)
+
+    @_requires_catalog_registration
+    def test_scoped_registration_rechecks_the_policy_and_provenance_at_commit(self):
+        from craft_archive.catalog import Catalog
+
+        binding, approval = self.catalog_fixture()
+        policy = self.scoped_catalog(binding)
+        self.rights.change(self.owner, [self.read, self.write, policy.register_grant(), policy.receipt_grant()])
+        before = self.observed_files()
+        apply = Catalog.register_confirmed_archive
+
+        def late_denial(catalog, *args, before_commit, **kwargs):
+            def at_commit():
+                nonlocal checked, live, now
+                self.assertEqual(catalog._db.execute("SELECT count(*) FROM occurrences").fetchone(), (1,))
+                if reason == "policy":
+                    checked = False
+                elif reason == "proof":
+                    live = None
+                else:
+                    now = policy.valid_until
+                return before_commit()
+
+            return apply(catalog, *args, before_commit=at_commit, **kwargs)
+
+        for reason in ("policy", "proof", "expiry"):
+            checked, live, now = True, policy.rule, policy.valid_from + 1
+            with self.subTest(reason=reason), patch.object(Catalog, "register_confirmed_archive", late_denial), \
+                    patch.object(self.rights.store, "now", lambda: now):
+                with self.assertRaises(ArchiveUnavailable):
+                    self.scoped_registration(self.filing, policy, approval, check_policy=lambda _: checked,
+                                             verify_approval=lambda _: live)
+            self.assertEqual(self.catalog_rows(binding), [])
+        self.assertEqual({path: (record[0], record[2]) for path, record in self.observed_files().items()},
+                         {path: (record[0], record[2]) for path, record in before.items()})
+
+        self.assertEqual(self.scoped_registration(self.filing, policy, approval).operation, approval.operation)
+        self.rights.change(self.owner, [self.read, self.write, policy.receipt_grant()])
+        with self.assertRaises(ArchiveUnavailable):
+            self.scoped_registration(self.filing, policy, approval, confirm_only=True)
+
     @_requires_catalog_registration
     def test_catalog_confirms_one_filing_after_lost_reply_and_checks_exact_read_right(self):
         from craft_archive import transfer
