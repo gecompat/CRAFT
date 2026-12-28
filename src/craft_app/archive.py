@@ -444,7 +444,7 @@ class ArchiveService:
 
     @_unavailable
     def preview_inventory(self, token, scope, *, binding, rule, deliver, exception_actions=False,
-                          pin_delivery=None):
+                          pin_delivery=None, allowed_grants=None):
         """Deliver a read-only area preview to a trusted local application.
 
         The application binds the catalog and chooses the rule server-side.
@@ -454,11 +454,16 @@ class ArchiveService:
         that holds an independent approval through delivery. It must leave the
         snapshot unchanged and use the provided clock without re-entering either
         store. On denial it raises PermissionError. Exit releases its lease.
+        With that pin, a trusted caller may supply allowed_grants as a frozenset
+        of the approved area, occurrence and target-observe labels. The service
+        requires all three as current direct rights and limits the preview to
+        them. The caller must pin the same approval that supplied those labels.
         """
         from .archive_inventory import preview_inventory
 
         return preview_inventory(self, token, scope, binding, rule, deliver,
-                                 exception_actions=exception_actions, pin_delivery=pin_delivery)
+                                 exception_actions=exception_actions, pin_delivery=pin_delivery,
+                                 allowed_grants=allowed_grants)
 
     @_unavailable
     def confirm_inventory_exception(self, token, scope, *, binding, rule, selection, operation_id,

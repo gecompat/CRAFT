@@ -134,7 +134,7 @@ class ConfirmedBatchExceptionProof:
     check: object
 
 
-def _access(service, token, scope, binding):
+def _access(service, token, scope, binding, *, allowed_grants=None):
     _check_scope(scope)
     authority = service._authority
     generation, snapshot = authority.load()
@@ -149,6 +149,10 @@ def _access(service, token, scope, binding):
         direct = allowed.intersection(state["grants"][actor])
         if binding.area_grant not in direct:
             raise _Denied("access")
+        if allowed_grants is not None:
+            if not allowed_grants <= direct:
+                raise _Denied("access")
+            return actor, allowed_grants, allowed_grants
         return actor, direct, allowed
 
     actor, granted, _ = authorize(generation, snapshot)
@@ -202,12 +206,20 @@ def _catalog_view(binding, rule, lock, actor, granted, current, scope):
         yield catalog, proposals, originals, targets
 
 
-def preview_inventory(service, token, scope, binding, rule, deliver, *, exception_actions=False, pin_delivery=None):
+def preview_inventory(service, token, scope, binding, rule, deliver, *, exception_actions=False, pin_delivery=None,
+                      allowed_grants=None):
     if (type(binding) is not CatalogPreviewBinding or type(rule) is not reclassify.Rule
             or not callable(deliver) or type(exception_actions) is not bool
             or pin_delivery is not None and not callable(pin_delivery)):
         raise _Denied("input")
-    authority, authorize, actor, granted = _access(service, token, scope, binding)
+    if allowed_grants is not None:
+        if (pin_delivery is None or type(allowed_grants) is not frozenset or len(allowed_grants) != 3
+                or binding.area_grant not in allowed_grants
+                or not all(any(type(label) is str and label.startswith(prefix) and _hex(label[len(prefix):], 64)
+                               for label in allowed_grants)
+                           for prefix in ("archive-preview-read-", "archive-preview-observe-"))):
+            raise _Denied("input")
+    authority, authorize, actor, granted = _access(service, token, scope, binding, allowed_grants=allowed_grants)
     lock = binding.verify()
     try:
         acquire_read_only = transfer._read_only_file_lock

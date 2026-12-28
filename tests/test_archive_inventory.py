@@ -1,6 +1,6 @@
 """Use real CRAFT grants and a registered synthetic archive for area preview."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import importlib.util
 import os
@@ -116,6 +116,62 @@ class ArchiveInventoryTests(unittest.TestCase):
         self.assertEqual(delivered, [])
         provider.assert_not_called()
         self.assertEqual(self.preview(), {"files": []})
+
+    def test_delivery_grant_ceiling_limits_two_independently_authorized_occurrences(self):
+        rights, actor = self.owner.rights, self.owner.actor
+        _, _, raw = next(row for row in self.owner.rows() if row[0] != self.original.entry.key)
+        second = _decode(raw)
+        second_read = self.binding.occurrence_grant(second)
+        second_target = self.binding.target_grant(self.rule.target(self.owner.area.root, second.entry))
+        combined = {*self.labels, second_read, second_target}
+        ceiling = frozenset(self.labels)
+
+        def verify_approval(state, clock):
+            self.assertTrue(ceiling <= set(state["grants"][actor]))
+            self.assertGreater(clock(), 0)
+            return nullcontext()
+
+        proof = Mock(side_effect=verify_approval)
+        delivered = Mock()
+        rights.change(actor, self.labels)
+        expected = self.preview()
+        compute = reclassify.preview
+
+        def add_during_preview(*args, **kwargs):
+            result = compute(*args, **kwargs)
+            rights.change(actor, combined)
+            return result
+
+        with patch.object(reclassify, "preview", side_effect=add_during_preview):
+            with self.assertRaises(ArchiveUnavailable):
+                self.preview(allowed_grants=ceiling, pin_delivery=proof, deliver=delivered)
+        delivered.assert_not_called()
+        proof.assert_not_called()
+
+        # Both entries are legitimate under the legacy Authority projection.
+        self.assertEqual({row["current"] for row in self.preview()["files"]},
+                         {self.item.path.name, second.entry.path.name})
+        with patch.object(reclassify, "_review", wraps=reclassify._review) as review:
+            self.assertEqual(self.preview(allowed_grants=ceiling, pin_delivery=proof), expected)
+        review.assert_called_once()
+        self.assertEqual(review.call_args.args[0], self.item)
+        proof.assert_called_once()
+
+        other_destination = frozenset((self.binding.area_grant, self.occurrence, second_target))
+        with patch.object(reclassify, "_review", wraps=reclassify._review) as review:
+            self.assertEqual(self.preview(allowed_grants=other_destination, pin_delivery=lambda *_: nullcontext()),
+                             {"files": []})
+        review.assert_not_called()
+
+        with self.assertRaises(ArchiveUnavailable):
+            self.preview(allowed_grants=ceiling, deliver=delivered)
+        rights.change(actor, combined - {self.target})
+        with patch("craft_app.archive_inventory.Catalog", wraps=Catalog) as opened:
+            with self.assertRaises(ArchiveUnavailable):
+                self.preview(allowed_grants=ceiling, pin_delivery=proof, deliver=delivered)
+            opened.assert_not_called()
+        proof.assert_called_once()
+        delivered.assert_not_called()
 
     def test_delivery_pin_requires_current_approval_and_remains_held_through_output(self):
         authority = self.owner.rights.store
