@@ -177,6 +177,41 @@ class SingleFileFilingTests(TestCase):
         self.assertEqual(self.operations_count(), 0)
         self.assertFalse(list((self.root / "journal").iterdir()))
 
+    def test_interrupted_transfer_belongs_to_its_original_confirmation(self):
+        from craft_archive import transfer
+
+        self.rights.change(self.owner, [self.read, self.write])
+        first = self.preview()
+        with patch.object(transfer, "_publish", side_effect=OSError("synthetic publication interruption")):
+            with self.assertRaisesRegex(ArchiveRegistrationError, "Resume the same operation"):
+                self.confirm(first)
+        self.assertEqual(self.operations_count(), 1)
+        destination = self.item.destination / first.filename
+        self.assertFalse(destination.exists())
+        staged, = self.item.destination.iterdir()
+        journal = self.root / "journal"
+        before = {path: (path.stat().st_ino, path.read_bytes()) for path in [*journal.iterdir(), staged]}
+
+        competing = self.preview(first.filename)
+        self.assertNotEqual(first.operation, competing.operation)
+        with self.assertRaises(ArchiveUnavailable) as conflict:
+            self.confirm(competing)
+        self.assertEqual(self.service.diagnostic(conflict.exception.reference).cause, "operation_binding")
+        self.assertEqual(self.operations_count(), 1)
+        self.assertEqual(set(journal.iterdir()) | set(self.item.destination.iterdir()), set(before))
+        self.assertEqual({path: (path.stat().st_ino, path.read_bytes()) for path in before}, before)
+        with self.assertRaises(ArchiveUnavailable):
+            self.resume(competing)
+
+        recovered = self.resume(first)
+        self.assertEqual(recovered.operation, first.operation)
+        self.assertTrue(recovered.source_retained)
+        self.assertEqual(self.operations_count(), 1)
+        self.assertEqual(list(self.item.destination.iterdir()), [destination])
+        self.assertEqual(destination.read_bytes(), self.original)
+        self.assertEqual(self.path.stat().st_ino, self.old_identity)
+        self.assertEqual(self.path.read_bytes(), self.original)
+
     def test_neutral_owner_and_revision_and_portable_filename(self):
         self.rights.change(self.owner, [self.read, self.write])
         other = uuid4().hex

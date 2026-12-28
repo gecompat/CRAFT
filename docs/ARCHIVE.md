@@ -72,6 +72,9 @@ both current grants. Pass an assignment pin that protects the approved rule
 and producer generation and serializes destination writers across cooperating
 processes. Acquisition precedes the CRAFT Authority pin. Use a separate
 private Archive transfer journal and an initialized private `OperationStore`.
+All cooperating filings in the same destination area share both stores.
+The operation store binds each physical transfer to its first confirmation
+across restarts, including an interruption before the final name is published.
 
 Call `preview(token, scope)` for the suggested name. To edit it, call `preview`
 again with `filename` set to the new PDF basename. Call

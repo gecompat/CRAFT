@@ -64,10 +64,11 @@ class SingleFileFiling:
     ``pin_assignment(reference)`` yields the current assignment and holds the
     rule/producer generation and exclusive cooperating destination control until
     exit. The pin must be shared across processes, cover all competing writers
-    and perform no Authority I/O while held. Storage is local, with a private
-    transfer journal and separate initialized operation store. Callers must
-    preserve the reviewed operation ID and filename across a retry. Trusted
-    setup validates that exact PDF revision before creating the assignment.
+    and perform no Authority I/O while held. All filings in the same
+    destination area share one private transfer journal and one separate,
+    initialized private operation store. Callers must preserve the reviewed
+    operation ID and filename across a retry. Trusted setup validates that
+    exact PDF revision before creating the assignment.
     """
 
     def __init__(self, service, assignment, journal, operations, *, pin_assignment):
@@ -193,13 +194,17 @@ class SingleFileFiling:
                         if actor == item.owner and identifier == operation else None)
         observed = intake.observe(item.owner, item.reference)
         planned = intake.prepare(item.owner, observed, self._journal)
-        if expected is not None and planned.transfer.operation_id != expected:
+        transfer_id = planned.transfer.operation_id
+        if expected is not None and transfer_id != expected:
             raise _Denied("source_revision")
+        # A physical Archive transfer has one owner even if the request stops
+        # before the destination is published and another review names it.
+        reservation = _fingerprint(["single-pdf-filing-transfer", transfer_id])[:32]
         binding = _fingerprint(["single-pdf-filing", self._service._issuer, item.binding(),
-                                operation, filename, planned.transfer.operation_id])
+                                operation, filename, transfer_id])
         approved = replace(planned, approval_id=operation)
         check()
-        self._operations._bind(operation, binding, confirm_only=resuming)
+        self._operations._bind(reservation, binding, confirm_only=resuming)
 
         try:
             result = intake.resume_archive(item.owner, operation)
