@@ -98,8 +98,40 @@ the dependent commit, using the same scope and without acquiring the same
 authority again. A missing, interrupted or replaced copy is unavailable.
 This check creates neither a copy nor a catalog record.
 
-Use synthetic PDFs in this local pilot. Browser delivery and catalog
-registration require separate integration.
+Use synthetic PDFs in this local pilot. Browser delivery requires separate
+integration.
+
+### Register one filed PDF in the Archive catalog
+
+After confirming the copy, trusted application code can call
+`filing.register_placement(token, scope, binding=binding, approval=approval,
+check_approval=check_approval)`. Use an existing initialized catalog with
+`Catalog.register_confirmed_archive` and an owner-bound
+`CatalogPreviewBinding` for the same transfer journal. Supply a
+`FilingCatalogApproval` from `craft_app.archive_filing_catalog` that binds the
+assignment, original operation and reviewed name to independently verified
+source provenance and classification. Provenance includes the source ID,
+whole-file revision and complete one-based page sequence. The service derives
+the stable occurrence key. The browser does not supply these records or
+receive the internal entry and path.
+
+The application must verify that `check_approval(approval)` still matches the
+independently approved original under the held assignment lease. This check
+must neither reacquire a held lease nor enter the Authority or catalog again
+or write state. Use distinct locks for the catalog area and the producer or
+assignment. The service acquires the catalog area lock before the assignment
+lease, CRAFT Authority and existing transfer lock. Both setup paths must
+preserve that order across cooperating processes.
+
+Use the ordinary Authority writer to grant the exact
+`approval.register_grant(binding)` directly and separately from the filing
+rights. When registration returns without confirmation, repeat the same
+request with `confirm_only=True`. This opens the clean catalog read-only and
+also requires the current direct `binding.occurrence_grant(occurrence)` for the
+exact registered occurrence. Setup derives this label from the independently
+verified catalog occurrence. A readback cannot create a missing row. The
+service records placement metadata and page provenance. It does not publish
+document text to the search index.
 
 ## Diagnose failures and restart
 
