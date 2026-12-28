@@ -72,3 +72,25 @@ The adapter records the knowledge identity, generation and issuer before admitti
 Search and skill lists omit results already expired at admission. A withdrawal, grant or deadline crossed during selection or response encoding affects the next call. The portal buffers the status, headers and body together. Standard output uses a complete JSON-RPC line. A changed delivery context or a missing or physically altered original still blocks handoff.
 
 The client has no tools for granting permissions, publishing, recording interactions or calling external services. Skills return live statements and cannot execute arbitrary code. Reload after changes. Revocation blocks subsequent authorized reads but cannot recall text already delivered. Close the session and dispose of its isolated test resources when finished.
+
+## Bounded delivery for trusted adapters
+
+When the installed Knowledgebase supports prepared reads, a trusted adapter
+can use `service.prepare_knowledge_request(token, name, value, owner=(issuer, actor))`
+for `knowledge_search` and `knowledge_open`. Resolve the issuer and actor
+from the current application session and obtain the domain and customer from
+the bound service configuration.
+
+Call the returned handoff once as `handoff(write, max_duration=seconds)`.
+The writer receives the existing public response shape and must complete its
+synchronous handoff within the declared positive duration, including any
+serialization. The application checks the current session, applicable access,
+the original revisions and the live authority clock before output. It holds
+the authority, catalog and witnessed Knowledgebase revision, in that order,
+through the writer. Separately approved releases retain their origin check.
+The writer must avoid opening these stores again.
+
+A denied handoff returns no prepared result. Admit a fresh request to retry.
+Handle a writer failure at the transport boundary because output may already
+have started. The existing portal and MCP commands continue to use their
+ordinary admission snapshots.
