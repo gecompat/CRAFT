@@ -123,14 +123,15 @@ class ArchiveAssignmentAdministration:
     def _owner_end(state, assignment, label, now, enable):
         issuer, actor = assignment.owner
         try:
-            require_active_actor(state, actor)
             account = state["local_accounts"][actor]
-            start, end = window(*state.get("validity", {}).get(actor, (None, None)))
             _require(state["issuer"] == issuer and actor in state["grants"] and
-                     not account.get("administrator") and not account.get("admin_only") and
-                     (start is None or start <= now) and (end is None or now < end))
-            if enable:
-                _require(label not in state["retired"] and label not in state.get("denied", {}).get(actor, ()))
+                     not account.get("administrator") and not account.get("admin_only"))
+            if not enable:
+                return None
+            require_active_actor(state, actor)
+            start, end = window(*state.get("validity", {}).get(actor, (None, None)))
+            _require((start is None or start <= now) and (end is None or now < end)
+                     and label not in state["retired"] and label not in state.get("denied", {}).get(actor, ()))
         except (PermissionError, KeyError, TypeError, ValueError):
             raise PermissionError(_DENIED) from None
         return end

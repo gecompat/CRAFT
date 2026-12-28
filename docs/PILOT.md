@@ -108,6 +108,9 @@ administrator's current factor stable throughout the operation. Clients
 provide an operation identifier and the expected assignment revision.
 The two actions require separate system scopes, `archive-assignment:assign`
 and `archive-assignment:revoke`, and the corresponding confirmed system mode.
+The account must be active and within its access window when the grant is
+added. Revocation can remove a grant already bound to the same existing
+account and profile when that account is blocked or outside its access window.
 
 The authority stores the direct grant and its operation receipt in one timed
 write. Use `confirm_only=True` with the original operation, revision and

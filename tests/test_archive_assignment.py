@@ -112,6 +112,45 @@ class ArchiveAssignmentTests(TestCase):
         self.assertEqual(self.store.load(), before)
         self.assertEqual(self.apply(mode, "assign", operation, 0), approved)
 
+    def test_revoke_removes_a_bound_grant_from_a_blocked_owner(self):
+        mode = self.start(ASSIGN_SCOPE)
+        self.apply(mode, "assign", uuid4().hex, 0)
+        self.accounts.block("synthetic-owner", admin=("synthetic-control", _PASSWORD))
+        self.assertIn(self.label, self.store.load()[1]["grants"][self.owner])
+        with self.assertRaises(PermissionError):
+            self.rights.session(self.owner_token)
+        wrong = replace(self.profile, profile_sha256="7" * 64)
+        revoke = self.start(REVOKE_SCOPE)
+        before = self.store.load()
+        with self.assertRaises(PermissionError):
+            self.apply(revoke, "revoke", uuid4().hex, 1, profile=wrong)
+        self.assertEqual(self.store.load(), before)
+        removed = self.apply(revoke, "revoke", uuid4().hex, 1)
+        self.assertEqual(removed["status"], "revoked")
+        _, state = self.store.load()
+        self.assertEqual(state["grants"][self.owner], ["ordinary-owner-document"])
+        self.assertIn(self.owner, state["blocked_actors"])
+        after = self.store.load()
+        with self.assertRaises(PermissionError):
+            self.apply(self.start(ASSIGN_SCOPE), "assign", uuid4().hex, 2)
+        self.assertEqual(self.store.load()[1]["grants"], after[1]["grants"])
+
+    def test_revoke_cannot_reappear_when_an_expired_owner_becomes_current(self):
+        mode = self.start(ASSIGN_SCOPE)
+        self.apply(mode, "assign", uuid4().hex, 0)
+        self.rights.policy(self.owner, valid_until=self.now)
+        new_operation = uuid4().hex
+        with self.assertRaises(PermissionError):
+            self.apply(mode, "assign", new_operation, 0, profile=replace(self.profile, reference=uuid4().hex))
+        self.assertEqual(self.rights.session(self.owner_token)[1], set())
+        revoke = self.start(REVOKE_SCOPE)
+        operation = uuid4().hex
+        removed = self.apply(revoke, "revoke", operation, 1)
+        self.assertEqual(removed["status"], "revoked")
+        self.rights.policy(self.owner)
+        self.assertEqual(self.rights.session(self.owner_token)[1], {"ordinary-owner-document"})
+        self.assertEqual(self.apply(revoke, "revoke", operation, 1, confirm_only=True), removed)
+
     def test_expiry_at_compare_and_set_and_concurrent_scope_withdrawal(self):
         mode = self.start(ASSIGN_SCOPE)
         operation = uuid4().hex
