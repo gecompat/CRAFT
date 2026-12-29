@@ -105,6 +105,32 @@ The result includes only the acknowledgement reference and whether it is
 new. Filing requires its own separate workflow. This entry point adds no
 scanner, upload endpoint, directory listing or automatic placement.
 
+### Keep the producer's completion original
+
+For one already protected raw input, trusted local code can use
+`WatchedProducer(service, assignment, owner, area)` from
+`craft_app.archive_watched_producer`. Provision a separate private completion
+directory with a regular `completion.lock` file, then call
+`WatchedCompletionArea.bind(directory)` and retain that trusted binding.
+The source and completion areas must both be private to the service owner.
+On Windows use private ACLs. On Linux use owner-only files and directories.
+All cooperating producers for the same completion use the same area and lock.
+
+After the trusted delivery has explicitly ended, call
+`producer.finish(token, scope, revision=sha256, source_stamp=stamp)` with its
+independently confirmed digest and file stamp. The producer verifies the
+current assignment, actor, inspection right and exact unchanged bytes.
+A retry of the same completed original reports `False` and leaves the file
+and completion record intact. Pass `producer.pin_completion` as the trusted
+lookup to `acknowledge_watched`. The point lookup reopens durable state after
+restart. Only the CRAFT consumer may use it for an authorized acknowledgement.
+
+The producer neither creates, restores nor extends a grant. A fresh service
+instance still needs its independently authorized current assignment and
+inspection binding. The persisted completion alone does not restore the
+process-local CRAFT binding. The source remains in place. The calling
+application supplies the actual delivery completion signal.
+
 ## File one confirmed PDF
 
 Trusted application code can use `craft_app.archive_filing.SingleFileFiling`
