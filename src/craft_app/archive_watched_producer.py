@@ -138,7 +138,8 @@ class WatchedProducer:
                     if transfer._single(assignment.source) != source_stamp:
                         raise _Denied("source_revision")
                     if check_original is not None:
-                        check_original()
+                        current_actor, _, _ = service._resolve(state, token, clock())
+                        check_original(current_actor)
                     actor, allowed, _ = service._resolve(state, token, clock())
                     if (actor != self._owner or label not in allowed
                             or check_original is not None and label not in state["grants"][actor]

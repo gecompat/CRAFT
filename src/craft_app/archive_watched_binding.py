@@ -122,7 +122,9 @@ def binding_original(producer, token, scope, approved):
                     raise _Denied("binding")
                 check()
                 if approved is not None:
-                    def check_original():
+                    def check_original(actor):
+                        if actor != producer._owner:
+                            raise _Denied("access")
                         parent, _, area_id = transfer._locations(assignment.source, assignment.source,
                                                                  producer._area.directory)
                         lock = producer._area.directory / "completion.lock"

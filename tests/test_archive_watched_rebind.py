@@ -226,6 +226,42 @@ class WatchedRebindTests(unittest.TestCase):
             self.restore(approval)
         self.assertEqual(self.store.load()[1]["grants"][self.owner], [])
 
+    def test_restored_binding_rejects_another_actor_with_same_label_and_own_completion(self):
+        approval = self.seal()
+        self.restore(approval)
+        other = uuid4().hex
+        self.rights.change(other, [self.label])
+        token = self.rights.issue(other)
+
+        other_directory = self.root / "other-completion"
+        other_directory.mkdir(mode=0o700)
+        (other_directory / "completion.lock").touch(mode=0o600)
+        other_area = WatchedCompletionArea.bind(other_directory)
+        # A separate trusted producer can make a genuine completion for the
+        # other actor under the original, non-restored service.
+        independent = WatchedProducer(self.service, self.assignment, other, other_area)
+        with RequestScope() as scope:
+            self.assertTrue(independent.finish(token, scope, revision=self.assignment.revision,
+                                               source_stamp=self.source_stamp))
+        other_record = other_directory / "completed.json"
+        saved = other_record.read_bytes()
+        restored = self.producer._service
+        foreign = WatchedProducer(restored, self.assignment, other, other_area)
+        with RequestScope() as scope, self.assertRaises(ArchiveUnavailable) as ack_denied:
+            restored.acknowledge_watched(token, self.assignment.key, scope, journal=self.journal,
+                                         pin_completion=foreign.pin_completion)
+        with RequestScope() as scope, self.assertRaises(ArchiveUnavailable) as finish_denied:
+            foreign.finish(token, scope, revision=self.assignment.revision, source_stamp=self.source_stamp)
+        self.assertEqual(restored.diagnostic(ack_denied.exception.reference).cause, "access")
+        self.assertEqual(restored.diagnostic(finish_denied.exception.reference).cause, "access")
+        self.assertEqual(list(self.journal.directory.glob("intake-*.json")), [])
+        self.assertEqual(other_record.read_bytes(), saved)
+        with RequestScope() as scope:
+            result = restored.acknowledge_watched(self.token, self.assignment.key, scope, journal=self.journal,
+                                                  pin_completion=self.producer.pin_completion)
+        self.assertTrue(result["new"])
+        self.assertEqual(self.source.read_bytes(), self.raw)
+
     def test_equal_source_bytes_with_a_different_identity_do_not_restore(self):
         approval = self.seal()
         replacement = self.source.with_suffix(".tmp")
