@@ -72,6 +72,39 @@ to the separately authorized caller. A future filing operation still needs
 its own authorization and integrity check. This adapter does not copy,
 move or remove source files.
 
+## Acknowledge one watched raw input
+
+This internal call uses an Archive wheel that provides `WatchedIntake`. It
+keeps the normal review and filing paths compatible with earlier wheels.
+Trusted setup calls `service.bind_watched(assignment)` with an inspect-only
+`Assignment`, `mode="watched"`, an
+opaque 32-hex key, a local source and an independently confirmed SHA-256
+revision and rule version. This binding requires no page metadata. Assign
+its returned inspect label through the existing CRAFT rights authority. Keep the
+[private watched journal](https://github.com/gecompat/CRAFT_Archive/blob/5a7456a196e906b5bf9a6a67400ed55a17487525/docs/PILOT.md#acknowledge-a-watched-input-after-restart)
+and its trusted binding across restarts.
+
+When the approved delivery is complete, the trusted producer supplies
+`WatchedCompletion(assignment, owner, source_stamp)` with the exact
+assignment, actor and file stamp. Get the SHA-256 and stamp from the same
+verified file read. The producer's `pin_completion(reference)` context
+must keep the completed original current. It yields a point lookup
+callable returning the completion or `None`. This callback runs under the
+existing Authority pin and must avoid acquiring it again. Incomplete
+delivery, ordinary file events and an unchanged file size are insufficient
+to supply a completion. Resolve the file and rule server-side.
+
+With a fresh Shared `RequestScope`, call
+`service.acknowledge_watched(token, reference, scope, journal=journal, pin_completion=pin_completion)`.
+On restart restore the same approved assignment and current inspect right
+via the existing binding workflow. Replay the same assignment reference
+with `reconcile=True`. A previously recorded acknowledgement returns the
+same opaque receipt reference with `new=False`. A missed first event may
+create the receipt once if the completion and authorization are current.
+The result includes only the acknowledgement reference and whether it is
+new. Filing requires its own separate workflow. This entry point adds no
+scanner, upload endpoint, directory listing or automatic placement.
+
 ## File one confirmed PDF
 
 Trusted application code can use `craft_app.archive_filing.SingleFileFiling`

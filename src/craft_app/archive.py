@@ -175,6 +175,7 @@ class ArchiveService:
             raise _Denied("input")
         self._authority, self._issuer = authority, issuer
         self._bindings, self._keys, self._pending = {}, {}, {}
+        self._watched = {}
 
     def _record(self, operation, cause, *, category=None, stage=None, message=None, public_message=None):
         reference = uuid4().hex
@@ -233,6 +234,26 @@ class ArchiveService:
             self._keys[assignment.key] = handle
             self._bindings[handle] = entry
         return handle, entry.filing_grants.copy()
+
+    @_unavailable
+    def bind_watched(self, assignment):
+        """Bind one trusted raw-input assignment and return its separate inspect label."""
+        if (type(assignment) is not self._assignment or not assignment.revision
+                or not re.fullmatch(r"[a-f0-9]{32}", assignment.key)
+                or assignment.mode != "watched" or assignment.action != "inspect"
+                or assignment.source.parent != self._root):
+            raise _Denied("input")
+        grant = self._grants(("inspect",))["inspect"]
+        with self._lock:
+            self._watched[assignment.key] = (assignment, grant)
+        return grant
+
+    @_unavailable
+    def acknowledge_watched(self, token, reference, scope, *, journal, pin_completion, reconcile=False):
+        """Acknowledge one exact completed watched input or recover the same receipt."""
+        from .archive_watched import acknowledge
+
+        return acknowledge(self, token, reference, scope, journal, pin_completion, reconcile)
 
     @_unavailable
     def review_sheets(self, token, handle, scope):
