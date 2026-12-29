@@ -38,6 +38,7 @@ def acknowledge(service, token, reference, scope, journal, pin_completion, recon
             def check_access():
                 _check_scope(scope)
                 current_actor, allowed, _ = service._resolve(state, token, clock())
+                _check_scope(scope)
                 if (current_actor != actor or grant not in allowed
                         or service._watched.get(reference) is not binding):
                     raise _Denied("access")
@@ -61,6 +62,7 @@ def acknowledge(service, token, reference, scope, journal, pin_completion, recon
                 check_access()
                 if transfer._single(assignment.source) != original.source_stamp:
                     raise _Denied("source_revision")
+                _check_scope(scope)
                 return True
 
             owner = f"{service._issuer}:{actor}"
@@ -80,4 +82,5 @@ def acknowledge(service, token, reference, scope, journal, pin_completion, recon
             check()
             if accepted.receipt.source_stamp != original.source_stamp:
                 raise _Denied("source_revision")
-            return {"reference": accepted.reference, "new": accepted.new}
+    _check_scope(scope)
+    return {"reference": accepted.reference, "new": accepted.new}

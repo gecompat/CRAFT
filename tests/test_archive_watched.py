@@ -11,6 +11,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from craft_app.archive import ArchiveService, ArchiveUnavailable
@@ -85,7 +86,10 @@ def _interrupted_receipt():
     raise AssertionError("The simulated producer reply was not interrupted")
 
 
-@unittest.skipUnless(find_spec("craft_archive"), "Optional local Archive package required")
+@unittest.skipUnless(
+    find_spec("craft_archive") and find_spec("craft_archive.watched"),
+    "Optional Archive wheel with watched intake required",
+)
 class WatchedCallerTests(unittest.TestCase):
     def setUp(self):
         from craft_archive.intake import Assignment
@@ -169,6 +173,108 @@ class WatchedCallerTests(unittest.TestCase):
         self.assertEqual(str(revoked.exception), str(missing.exception))
         self.assertEqual(self.receipts(), [record])
         self.assertEqual(record.read_bytes(), saved)
+
+    def test_closed_scope_at_final_clock_withholds_receipt(self):
+        from craft_archive.watched import WatchedIntake
+
+        self.producer.finish()
+        pin = self.store.pinned_with_clock
+        observe = WatchedIntake.observe
+        armed = False
+        reads_after_observe = 0
+
+        def observe_then_arm(*args):
+            nonlocal armed
+            result = observe(*args)
+            armed = True
+            return result
+
+        with RequestScope() as scope:
+            @contextmanager
+            def pin_with_closing_clock():
+                with pin() as (generation, state, clock):
+                    def current():
+                        nonlocal reads_after_observe
+                        if armed:
+                            reads_after_observe += 1
+                            if reads_after_observe == 2:
+                                scope.close()
+                        return clock()
+
+                    yield generation, state, current
+
+            with (
+                patch.object(self.store, "pinned_with_clock", pin_with_closing_clock),
+                patch.object(WatchedIntake, "observe", observe_then_arm),
+            ):
+                with self.assertRaises(ArchiveUnavailable) as denied:
+                    self.service.acknowledge_watched(self.token, self.item.key, scope, journal=self.journal,
+                                                     pin_completion=self.producer.pin)
+        self.assertEqual(reads_after_observe, 2)
+        self.assertEqual(self.service.diagnostic(denied.exception.reference).cause, "scope")
+        self.assertEqual(len(self.receipts()), 1)
+        self.assertFalse(self.call(reconcile=True)["new"])
+
+    def test_closed_scope_at_journal_publication_leaves_no_receipt(self):
+        from craft_archive import transfer
+
+        self.producer.finish()
+        pin = self.store.pinned_with_clock
+        publish = transfer._replace_record
+        authorizing_publish = False
+        reads_before_publish = 0
+
+        def publish_with_final_check(path, record, identity, check):
+            checks = 0
+
+            def check_before_replace():
+                nonlocal checks, authorizing_publish
+                checks += 1
+                authorizing_publish = checks == 2
+                check()
+
+            publish(path, record, identity, check_before_replace)
+
+        with RequestScope() as scope:
+            @contextmanager
+            def pin_with_closing_clock():
+                with pin() as (generation, state, clock):
+                    def current():
+                        nonlocal reads_before_publish
+                        if authorizing_publish:
+                            reads_before_publish += 1
+                            if reads_before_publish == 4:
+                                scope.close()
+                        return clock()
+
+                    yield generation, state, current
+
+            with (
+                patch.object(self.store, "pinned_with_clock", pin_with_closing_clock),
+                patch.object(transfer, "_replace_record", publish_with_final_check),
+            ):
+                with self.assertRaises(ArchiveUnavailable):
+                    self.service.acknowledge_watched(self.token, self.item.key, scope, journal=self.journal,
+                                                     pin_completion=self.producer.pin)
+        self.assertEqual(reads_before_publish, 4)
+        self.assertEqual(self.receipts(), [])
+
+    def test_closed_scope_during_producer_release_withholds_receipt(self):
+        self.producer.finish()
+
+        with RequestScope() as scope:
+            @contextmanager
+            def close_after_release(reference):
+                with self.producer.pin(reference) as current:
+                    yield current
+                scope.close()
+
+            with self.assertRaises(ArchiveUnavailable) as denied:
+                self.service.acknowledge_watched(self.token, self.item.key, scope, journal=self.journal,
+                                                 pin_completion=close_after_release)
+        self.assertEqual(self.service.diagnostic(denied.exception.reference).cause, "scope")
+        self.assertEqual(len(self.receipts()), 1)
+        self.assertFalse(self.call(reconcile=True)["new"])
 
     def test_replaced_source_and_wrong_rule_cannot_reuse_finish(self):
         self.producer.finish()
