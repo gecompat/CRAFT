@@ -266,11 +266,13 @@ class SystemAdministration:
             binding, end = self._mode_access(state, token, SESSION_SETTINGS_SCOPE, expected, factor, now)
             current = state.get(NORMAL_SESSION_SETTINGS, {})
             operations = current.get("operations", {})
-            request = digest(json.dumps([*binding[:2], operation, revision, policy.idle_seconds,
+            owner_operation = [*binding[:2], operation]
+            key = digest(json.dumps(owner_operation, separators=(",", ":")).encode())
+            request = digest(json.dumps([*owner_operation, revision, policy.idle_seconds,
                                          policy.max_seconds], separators=(",", ":")).encode())
             receipt = {"operation": operation, "revision": revision + 1, "receipt": request}
-            if operation in operations:
-                if operations[operation] != receipt or clock() >= end:
+            if key in operations:
+                if operations[key] != receipt or clock() >= end:
                     raise PermissionError(_DENIED)
                 return receipt
             if confirm_only:
@@ -278,7 +280,7 @@ class SystemAdministration:
             if current.get("revision", 0) != revision:
                 raise StaleSessionSettings("Session settings revision changed")
             state[NORMAL_SESSION_SETTINGS] = {"revision": revision + 1, "idle": policy.idle_seconds,
-                "maximum": policy.max_seconds, "operations": operations | {operation: receipt}}
+                "maximum": policy.max_seconds, "operations": operations | {key: receipt}}
 
         # The same generation guards the mode, grant, account and policy. SQL
         # evaluates the end bound after obtaining the writer lock.

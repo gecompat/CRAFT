@@ -108,6 +108,33 @@ class SystemAdministrationTests(unittest.TestCase):
                 self.settings(mode, operation="b" * 32, confirm_only=True)
             write.assert_not_called()
 
+    def test_session_settings_receipt_is_visible_only_to_its_own_authorized_account(self):
+        mode = self.settings_mode()
+        first = self.settings(mode)
+        other_actor = self.accounts.provision("test-other-admin", "Other Synthetic Editor", _PASSWORD)
+        other_token = self.accounts.sign_in("test-other-admin", _PASSWORD)
+        self.admin.assign(other_actor, SESSION_SETTINGS_SCOPE, enabled=True)
+        other_mode = self.admin.start(other_token, SESSION_SETTINGS_SCOPE, _PASSWORD,
+                                     consume_factor=lambda: (_FACTOR, 20))
+
+        def other(operation, revision, *, confirm_only):
+            return self.admin.change_session_settings(other_token, other_mode, factor=_FACTOR, operation=operation,
+                revision=revision, policy=SessionPolicy(4200, 7200), confirm_only=confirm_only)
+
+        before = self.store.load()
+        denied = []
+        for operation in (first["operation"], "b" * 32):
+            with self.assertRaises(SessionSettingsUnconfirmed) as refusal:
+                other(operation, 0, confirm_only=True)
+            denied.append(str(refusal.exception))
+        self.assertEqual(denied[0], denied[1])
+        self.assertEqual(self.store.load(), before)
+        second = other(first["operation"], 1, confirm_only=False)
+        self.assertEqual(second["revision"], 2)
+        self.assertNotEqual(second["receipt"], first["receipt"])
+        self.assertEqual(other(first["operation"], 1, confirm_only=True), second)
+        self.assertEqual(self.settings(mode, confirm_only=True), first)
+
     def test_remembered_session_selects_the_current_settings_at_issuance(self):
         browser = RememberedBrowsers(self.rights)
         reference, scope, key, factor = "a" * 32, "b" * 64, "c" * 64, "d" * 64
