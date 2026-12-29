@@ -13,9 +13,10 @@ import re
 import secrets
 
 from .accounts import _authenticated, _password
-from .authority import identifier, require_active_actor, resolve_session, session_window, window
+from .authority import (NORMAL_SESSION_SETTINGS, SessionPolicy, configured_session_policy, identifier,
+                        require_active_actor, resolve_session, session_window, window)
 from .service import _authority, digest
-from .store import CommitWindowClosed, StaleGeneration
+from .store import CommitNotApplied, CommitOutcomeUnknown, CommitWindowClosed, StaleGeneration
 
 
 _GRANTS = "system_admin_grants"
@@ -25,6 +26,24 @@ _DENIED = "System administration is unavailable. Check your current authorizatio
 _CONFIRM_SECONDS = 60
 _MODE_SECONDS = 600
 _RECEIPT = re.compile(r"[A-Za-z0-9_-]{43}")
+_OPERATION = re.compile(r"[a-f0-9]{32}")
+_MAX_REVISION = 2**53 - 1
+SESSION_SETTINGS_SCOPE = "reference-lan:session-settings"
+
+
+class StaleSessionSettings(ValueError):
+    """The editor's expected policy revision is no longer current."""
+
+
+class SessionSettingsUnconfirmed(RuntimeError):
+    """Confirm the same operation before attempting another change."""
+
+
+def require_session_settings_rollback(state, legacy_policy):
+    """Use under the rollout's authority pin before reopening an older issuer."""
+    current = configured_session_policy(state, legacy_policy)
+    if legacy_policy.idle_seconds > current.idle_seconds or legacy_policy.max_seconds > current.max_seconds:
+        raise PermissionError("The older issuer would extend the confirmed session settings")
 
 
 def _named(value):
@@ -227,6 +246,49 @@ class SystemAdministration:
         scope, expected, factor = _named(scope), _receipt(mode), _factor(factor)
         _, state = self._store.load()
         return self._remaining(state, token, scope, expected, factor, self._store.now())
+
+    def session_settings(self, default):
+        """Read both active values and their policy revision from one snapshot."""
+        _, state = self._store.load()
+        policy = configured_session_policy(state, default)
+        revision = state.get(NORMAL_SESSION_SETTINGS, {}).get("revision", 0)
+        return {"idleSeconds": policy.idle_seconds, "maxSeconds": policy.max_seconds, "revision": revision}
+
+    def change_session_settings(self, token, mode, *, factor, operation, revision, policy, confirm_only=False):
+        """Commit one policy pair and its receipt under the current exact admin scope."""
+        if (type(operation) is not str or _OPERATION.fullmatch(operation) is None or operation == "0" * 32
+                or type(revision) is not int or not 0 <= revision < _MAX_REVISION
+                or type(policy) is not SessionPolicy or type(confirm_only) is not bool):
+            raise ValueError("Invalid session settings request")
+        expected, factor = _receipt(mode), _factor(factor)
+        with self._store.pinned_with_clock() as (generation, state, clock):
+            now = clock()
+            binding, end = self._mode_access(state, token, SESSION_SETTINGS_SCOPE, expected, factor, now)
+            current = state.get(NORMAL_SESSION_SETTINGS, {})
+            operations = current.get("operations", {})
+            request = digest(json.dumps([*binding[:2], operation, revision, policy.idle_seconds,
+                                         policy.max_seconds], separators=(",", ":")).encode())
+            receipt = {"operation": operation, "revision": revision + 1, "receipt": request}
+            if operation in operations:
+                if operations[operation] != receipt or clock() >= end:
+                    raise PermissionError(_DENIED)
+                return receipt
+            if confirm_only:
+                raise SessionSettingsUnconfirmed("Session settings operation was not confirmed")
+            if current.get("revision", 0) != revision:
+                raise StaleSessionSettings("Session settings revision changed")
+            state[NORMAL_SESSION_SETTINGS] = {"revision": revision + 1, "idle": policy.idle_seconds,
+                "maximum": policy.max_seconds, "operations": operations | {operation: receipt}}
+
+        # The same generation guards the mode, grant, account and policy. SQL
+        # evaluates the end bound after obtaining the writer lock.
+        try:
+            self._store.commit(generation, state, valid_during=(now, end))
+        except (CommitWindowClosed, StaleGeneration):
+            raise PermissionError(_DENIED) from None
+        except (CommitNotApplied, CommitOutcomeUnknown):
+            raise SessionSettingsUnconfirmed("Session settings operation was not confirmed") from None
+        return receipt
 
     @contextmanager
     def guard(self, token, scope, mode, *, factor):

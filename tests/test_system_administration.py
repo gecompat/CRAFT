@@ -4,10 +4,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 from craft_app.accounts import LocalAccounts
+from craft_app.authority import SessionPolicy, session_policy, session_window
 from craft_app.remembered_browser import RememberedBrowsers
 from craft_app.service import Rights, _authority, digest
 from craft_app.store import CommitOutcomeUnknown, Store
-from craft_app.system_administration import SystemAdministration
+from craft_app.system_administration import (SESSION_SETTINGS_SCOPE, SessionSettingsUnconfirmed, StaleSessionSettings,
+                                             SystemAdministration, require_session_settings_rollback)
 
 
 _SCOPE = "portal-system"
@@ -32,6 +34,95 @@ class SystemAdministrationTests(unittest.TestCase):
 
     def check(self, mode):
         return self.admin.check(self.token, _SCOPE, mode, factor=_FACTOR)
+
+    def settings_mode(self):
+        self.admin.assign(self.actor, SESSION_SETTINGS_SCOPE, enabled=True)
+        return self.admin.start(self.token, SESSION_SETTINGS_SCOPE, _PASSWORD, consume_factor=lambda: (_FACTOR, 10))
+
+    def settings(self, mode, *, operation="a" * 32, revision=0, confirm_only=False):
+        return self.admin.change_session_settings(self.token, mode, factor=_FACTOR, operation=operation,
+            revision=revision, policy=SessionPolicy(4200, 7200), confirm_only=confirm_only)
+
+    def test_session_settings_default_revision_and_exact_scope(self):
+        self.admin.assign(self.actor, _SCOPE, enabled=True)
+        default = SessionPolicy(3600, 28800)
+        self.assertEqual(self.admin.session_settings(default), {"revision": 0, "idleSeconds": 3600, "maxSeconds": 28800})
+        with self.assertRaises(PermissionError):
+            self.settings(self.start(sequence=9))
+        mode = self.settings_mode()
+        receipt = self.settings(mode)
+        self.assertEqual(receipt["revision"], 1)
+        current = self.store.load()
+        self.assertEqual(SystemAdministration(Rights(self.store)).session_settings(default),
+                         {"revision": 1, "idleSeconds": 4200, "maxSeconds": 7200})
+        self.assertEqual(self.settings(mode), receipt)
+        self.assertEqual(self.settings(mode, confirm_only=True), receipt)
+        with self.assertRaises(StaleSessionSettings):
+            self.settings(mode, operation="b" * 32)
+        self.assertEqual(self.store.load(), current)
+        with self.assertRaises(PermissionError):
+            require_session_settings_rollback(current[1], default)
+        require_session_settings_rollback(current[1], SessionPolicy(3600, 7200))
+        self.assertEqual(session_policy(current[1]["sessions"][digest(self.token.encode())]), SessionPolicy())
+
+    def test_session_settings_account_entitlement_and_clock_hold_until_commit(self):
+        mode = self.settings_mode()
+        commit = self.store.commit
+
+        def expire(*args, **kwargs):
+            self.now = kwargs["valid_during"][1]
+            return commit(*args, **kwargs)
+
+        before = self.store.load()
+        with patch.object(self.store, "commit", expire), self.assertRaises(PermissionError):
+            self.settings(mode)
+        self.assertEqual(self.store.load(), before)
+        self.now -= 1
+
+        def withdraw(*args, **kwargs):
+            generation, state = self.store.load()
+            del state["system_admin_grants"][self.actor][SESSION_SETTINGS_SCOPE]
+            commit(generation, state)
+            return commit(*args, **kwargs)
+
+        with patch.object(self.store, "commit", withdraw), self.assertRaises(PermissionError):
+            self.settings(mode)
+        self.assertEqual(self.admin.session_settings(SessionPolicy(3600))["revision"], 0)
+        with self.assertRaises(PermissionError):
+            self.settings(mode, confirm_only=True)
+
+    def test_session_settings_lost_acknowledgement_is_confirmed_without_a_write(self):
+        mode = self.settings_mode()
+        commit = self.store.commit
+
+        def unknown(*args, **kwargs):
+            commit(*args, **kwargs)
+            raise CommitOutcomeUnknown()
+
+        with patch.object(self.store, "commit", side_effect=unknown) as write, self.assertRaises(SessionSettingsUnconfirmed):
+            self.settings(mode)
+        write.assert_called_once()
+        with patch.object(self.store, "commit") as write:
+            self.assertEqual(self.settings(mode, confirm_only=True)["revision"], 1)
+            with self.assertRaises(SessionSettingsUnconfirmed):
+                self.settings(mode, operation="b" * 32, confirm_only=True)
+            write.assert_not_called()
+
+    def test_remembered_session_selects_the_current_settings_at_issuance(self):
+        browser = RememberedBrowsers(self.rights)
+        reference, scope, key, factor = "a" * 32, "b" * 64, "c" * 64, "d" * 64
+        self.accounts.provision("test-browser", "Synthetic Browser Reader", _PASSWORD)
+        original = self.accounts.sign_in("test-browser", _PASSWORD)
+        browser.enroll(original, reference=reference, scope=scope, key_fingerprint=key, factor=factor,
+                       expires_at=self.now + 6000, verified_until=self.now + 60)
+        self.settings(self.settings_mode())
+        sequence = browser.sequence(reference, scope=scope, key_fingerprint=key)
+        token, _, expires = browser.resume(reference, scope=scope, key_fingerprint=key,
+            sequence=sequence, verified_until=self.now + 30, check=lambda *_: factor,
+            session_policy=SessionPolicy(3600), use_configured_policy=True)
+        ticket = self.store.load()[1]["sessions"][digest(token.encode())]
+        self.assertEqual(session_policy(ticket), SessionPolicy(4200, 7200))
+        self.assertEqual(session_window(ticket), (self.now + 4200, expires))
 
     def test_denies_legacy_admin_users_create_and_content_grants(self):
         self.accounts.set_user_creation(self.actor, _SCOPE, enabled=True)

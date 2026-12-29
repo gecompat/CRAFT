@@ -8,6 +8,7 @@ from math import isfinite
 SESSION_IDLE_SECONDS = 900
 SESSION_MAX_SECONDS = 28800
 _SESSION_POLICY_FIELD = "session_policy"
+NORMAL_SESSION_SETTINGS = "normal_session_settings"
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,16 @@ class SessionPolicy:
 
 
 _DEFAULT_SESSION_POLICY = SessionPolicy()
+
+
+def configured_session_policy(state, default):
+    """Select the confirmed settings within a trusted issuer's state snapshot."""
+    if type(default) is not SessionPolicy:
+        raise ValueError("An explicit session policy default is required")
+    if NORMAL_SESSION_SETTINGS not in state:
+        return default
+    settings = state[NORMAL_SESSION_SETTINGS]
+    return SessionPolicy(settings["idle"], settings["maximum"])
 
 
 def session_policy(ticket):

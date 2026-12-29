@@ -13,7 +13,8 @@ from math import isfinite
 import re
 import secrets
 
-from .authority import SessionPolicy, require_active_actor, resolve_session, session_policy, session_window, window
+from .authority import (SessionPolicy, configured_session_policy, require_active_actor, resolve_session,
+                        session_policy, session_window, window)
 from .service import digest
 from .store import StaleGeneration
 
@@ -222,7 +223,8 @@ class RememberedBrowsers:
         except PermissionError:
             raise PermissionError(_DENIED) from None
 
-    def resume(self, reference, *, scope, key_fingerprint, sequence, verified_until, check, session_policy=None):
+    def resume(self, reference, *, scope, key_fingerprint, sequence, verified_until, check, session_policy=None,
+               use_configured_policy=False):
         """Consume the verified challenge sequence and return a fresh normal session.
 
         The adapter's read-only check receives the stored issuer and actor only
@@ -237,6 +239,8 @@ class RememberedBrowsers:
         _hex_id(key_fingerprint, 64)
         _hex_id(sequence, 32)
         _time(verified_until)
+        if type(use_configured_policy) is not bool or use_configured_policy and type(session_policy) is not SessionPolicy:
+            raise ValueError("An explicit session policy default is required")
 
         def resume(state, now):
             record, limit = self._registration(state, reference, scope, key_fingerprint, now)
@@ -246,6 +250,8 @@ class RememberedBrowsers:
             actor, last, expires = record["actor"], record["last"], record["expires"]
             _drop_sessions(state, reference)
             policy = _browser_policy(record) if session_policy is None else session_policy
+            if use_configured_policy:
+                policy = configured_session_policy(state, policy)
             token = self._rights._issue_session(state, actor, session_policy=policy)
             session = state["sessions"][digest(token.encode())]
             session.update({_REFERENCE: reference, "expires": expires})
