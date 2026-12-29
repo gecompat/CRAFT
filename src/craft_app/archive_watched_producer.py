@@ -176,6 +176,13 @@ class WatchedProducer:
         return binding_original(self, token, scope, None)
 
     @_unavailable
+    def seal_prepared_binding(self, token, scope, prepared, added):
+        """Seal one independently approved pre-grant original and its confirmed Add."""
+        from .archive_watched_binding import seal_prepared
+
+        return seal_prepared(self, token, scope, prepared, added)
+
+    @_unavailable
     def restore_binding(self, token, scope, approved):
         """Reopen only a separately attested and still authorized local binding."""
         from .archive_watched_binding import binding_original, WatchedBindingOriginal

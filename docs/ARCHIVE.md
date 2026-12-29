@@ -138,6 +138,29 @@ Authority store. The producer saves one separate private original. Keep its
 returned SHA-256 and file stamp as independent trusted approval. The
 completion record alone cannot be used as approval.
 
+When first-time setup and grant confirmation run in separate processes, a
+trusted installer can call
+`producer.seal_prepared_binding(token, scope, prepared, added)`.
+`WatchedPreGrantOriginal` and `WatchedInspectAddOriginal` each supply an
+independently approved SHA-256 and exact file stamp. They attest the fixed
+private files `pre-grant.json` and `inspect-add.json` in the bound
+completion directory. Both use canonical compact JSON with sorted keys
+and a final newline.
+
+The schema-1 pre-grant record uses purpose `watched-inspect-pre-grant`.
+Its `seal` is the proposed ordinary inspect binding for the exact source
+and label originally issued by CRAFT. It also names the completion directory
+and lock identities as `area` and `lock`, the separately approved
+grant-binding digest as `grant`, and the permitted `issued_at` and
+`valid_until` times. The independent Add receipt must confirm that grant
+binding and the same store, owner and label. The owner must have a current
+session and the same effective direct right when the seal is written.
+
+This call produces only the private seal, with no replacement of an existing
+file. An exact interrupted publication can be confirmed under the same
+approvals. Conflicting or incomplete metadata requires operator review.
+Approve the resulting seal independently before calling `restore_binding`.
+
 After a restart, reopen the same configured Authority, provisioned area
 and assignment. With a fresh user session and scope, call
 `producer.restore_binding(token, scope, approved)`. It opens the approved

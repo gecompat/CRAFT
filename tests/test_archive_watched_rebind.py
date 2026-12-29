@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from importlib.util import find_spec
 import json
 import os
@@ -17,7 +18,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from craft_app.archive import ArchiveService, ArchiveUnavailable
-from craft_app.archive_watched_binding import WatchedBindingOriginal
+from craft_app.archive_watched_binding import WatchedBindingOriginal, WatchedInspectAddOriginal, WatchedPreGrantOriginal
 from craft_app.archive_watched_producer import WatchedCompletionArea, WatchedProducer
 from craft_app.service import Rights
 from craft_app.store import Store, StaleGeneration
@@ -358,3 +359,244 @@ class WatchedRebindTests(unittest.TestCase):
         replacement.replace(self.source)
         with self.assertRaises(ArchiveUnavailable):
             self.restore(approval)
+
+
+@unittest.skipUnless(
+    find_spec("craft_archive") and find_spec("craft_archive.watched"),
+    "Optional Archive wheel with watched intake required",
+)
+class WatchedPreparedSealTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = fixture = WatchedRebindTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        producer = fixture.producer
+        generation, _ = fixture.store.load()
+        self.seal_record = {"schema": 1, "purpose": "watched-inspect-binding",
+                            "store": [fixture.store._database, fixture.store._identity],
+                            "issuer": fixture.issuer, "owner": fixture.owner,
+                            "reference": fixture.assignment.key,
+                            "source": producer._completion_data(fixture.source_stamp)["binding"],
+                            "source_stamp": list(fixture.source_stamp), "label": fixture.label}
+        now = int(fixture.store.now())
+        self.pre = {"schema": 1, "purpose": "watched-inspect-pre-grant", "seal": self.seal_record,
+                    "area": list(fixture.area.identity), "lock": list(fixture.area.lock_stamp),
+                    "grant": sha256(b"synthetic approved grant binding").hexdigest(),
+                    "issued_at": now - 1, "valid_until": now + 60}
+        purpose = "portal-archive-watched-inspect-grant"
+        operation = sha256(self.canonical([purpose, fixture.store._identity, [fixture.issuer, fixture.owner],
+                                            fixture.label, "add"])).hexdigest()[:32]
+        self.receipt = {"schema": 1, "purpose": purpose, "run": operation, "action": "add",
+                        "binding": self.pre["grant"], "added": None, "approval": "b" * 64,
+                        "result": "added", "generation": generation - 1}
+        self.pre_path = fixture.area.directory / "pre-grant.json"
+        self.add_path = fixture.area.directory / "inspect-add.json"
+        self.pending = fixture.area.directory / "binding.first-seal.pending"
+        self.prepared, self.added = self.proofs()
+
+    @staticmethod
+    def canonical(value):
+        return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+
+    @staticmethod
+    def write(path, raw):
+        from craft_archive import transfer
+
+        with transfer._open(path, "xb") as stream:
+            stream.write(raw)
+        return sha256(raw).hexdigest(), transfer._single(path)
+
+    def proofs(self):
+        self.pre_path.unlink(missing_ok=True)
+        self.add_path.unlink(missing_ok=True)
+        return (WatchedPreGrantOriginal(*self.write(self.pre_path, self.canonical(self.pre))),
+                WatchedInspectAddOriginal(*self.write(self.add_path, self.canonical(self.receipt))))
+
+    def first_seal(self, *, producer=None, token=None, approvals=None):
+        fixture = self.fixture
+        with RequestScope() as scope:
+            return (producer or fixture.producer).seal_prepared_binding(
+                token or fixture.token, scope, *(approvals if approvals is not None else (self.prepared, self.added)))
+
+    def assert_unopened(self):
+        self.assertFalse(self.fixture.producer._service._watched)
+        self.assertFalse(self.fixture.producer._path.exists())
+
+    def test_exact_first_seal_repeats_and_only_existing_restore_opens_it(self):
+        fixture = self.fixture
+        before = fixture.store.load()
+        result = self.first_seal()
+        self.assertEqual(self.first_seal(), result)
+        self.assertEqual(fixture.path.read_bytes(), json.dumps(self.seal_record).encode("ascii"))
+        self.assertEqual(fixture.store.load(), before)
+        self.assert_unopened()
+        with RequestScope() as scope, self.assertRaises(ArchiveUnavailable):
+            fixture.producer.finish(fixture.token, scope, revision=fixture.assignment.revision,
+                                    source_stamp=fixture.source_stamp)
+        fixture.restore(result)
+        with RequestScope() as scope:
+            self.assertTrue(fixture.producer.finish(fixture.token, scope, revision=fixture.assignment.revision,
+                                                    source_stamp=fixture.source_stamp))
+        self.assertEqual(fixture.source.read_bytes(), fixture.raw)
+
+    def test_foreign_owner_and_foreign_store_are_denied_even_with_the_same_right(self):
+        fixture = self.fixture
+        other = uuid4().hex
+        fixture.rights.change(other, [fixture.label])
+        token = fixture.rights.issue(other)
+        foreign = WatchedProducer(fixture.producer._service, fixture.assignment, other, fixture.area)
+        with self.assertRaises(ArchiveUnavailable):
+            self.first_seal(producer=foreign, token=token)
+        store = _TestAuthority(fixture.root / "different-first-seal.sqlite", initialize=True)
+        store.commit(0, fixture.store.load()[1])
+        with self.assertRaises(ArchiveUnavailable):
+            self.first_seal(producer=fixture.reopen(store=store))
+        self.assertFalse(fixture.path.exists())
+        self.assert_unopened()
+
+    def test_missing_and_byte_identical_replaced_proofs_are_denied(self):
+        for path in (self.pre_path, self.add_path):
+            with self.subTest(original=path.name):
+                raw = path.read_bytes()
+                path.unlink()
+                with self.assertRaises(ArchiveUnavailable):
+                    self.first_seal()
+                self.prepared, self.added = self.proofs()
+                replacement = path.with_suffix(".replacement")
+                self.write(replacement, raw)
+                replacement.replace(path)
+                with self.assertRaises(ArchiveUnavailable):
+                    self.first_seal()
+                self.prepared, self.added = self.proofs()
+        self.assertFalse(self.fixture.path.exists())
+        self.assert_unopened()
+
+    def test_add_for_a_different_mark_and_expired_scope_are_denied(self):
+        fixture = self.fixture
+        purpose = self.receipt["purpose"]
+        operation = sha256(self.canonical([purpose, fixture.store._identity, [fixture.issuer, fixture.owner],
+                                           "archive-" + uuid4().hex, "add"])).hexdigest()[:32]
+        actual = self.receipt["run"]
+        self.receipt["run"] = operation
+        with self.assertRaises(ArchiveUnavailable):
+            self.first_seal(approvals=self.proofs())
+        self.receipt["run"] = actual
+        self.pre["valid_until"] = int(fixture.store.now())
+        with self.assertRaises(ArchiveUnavailable):
+            self.first_seal(approvals=self.proofs())
+        self.assertFalse(fixture.path.exists())
+        self.assert_unopened()
+
+    def test_missing_direct_grant_and_denial_override_are_rejected(self):
+        fixture = self.fixture
+        fixture.rights.group("first_seal_fixture", [fixture.label])
+        fixture.rights.policy(fixture.owner, groups=["first_seal_fixture"])
+        fixture.rights.change(fixture.owner, [])
+        with self.assertRaises(ArchiveUnavailable):
+            self.first_seal()
+        fixture.rights.change(fixture.owner, [fixture.label])
+        fixture.rights.policy(fixture.owner, denied=[fixture.label])
+        with self.assertRaises(ArchiveUnavailable):
+            self.first_seal()
+        self.assertFalse(fixture.path.exists())
+        self.assert_unopened()
+
+    def test_same_bytes_with_a_new_source_identity_are_denied(self):
+        fixture = self.fixture
+        replacement = fixture.source.with_suffix(".replacement")
+        self.write(replacement, fixture.raw)
+        replacement.replace(fixture.source)
+        with self.assertRaises(ArchiveUnavailable):
+            self.first_seal()
+        self.assertFalse(fixture.path.exists())
+        self.assert_unopened()
+
+    def test_completion_area_reopened_with_a_replaced_lock_cannot_reuse_proof(self):
+        fixture = self.fixture
+        path = fixture.area.directory / "completion.lock"
+        replacement = path.with_suffix(".replacement")
+        self.write(replacement, path.read_bytes())
+        replacement.replace(path)
+        rebound = WatchedProducer(fixture.producer._service, fixture.assignment, fixture.owner,
+                                  WatchedCompletionArea.bind(fixture.area.directory))
+        with self.assertRaises(ArchiveUnavailable):
+            self.first_seal(producer=rebound)
+        self.assertFalse(fixture.path.exists())
+        self.assert_unopened()
+
+    def test_late_add_replacement_after_resolving_authority_cannot_publish(self):
+        fixture = self.fixture
+        service = fixture.producer._service
+        resolve = service._resolve
+
+        def replaced(*args):
+            decision = resolve(*args)
+            path = self.add_path.with_suffix(".replacement")
+            self.write(path, self.add_path.read_bytes())
+            path.replace(self.add_path)
+            return decision
+
+        with patch.object(service, "_resolve", replaced), self.assertRaises(ArchiveUnavailable):
+            self.first_seal()
+        self.assertFalse(fixture.path.exists())
+        self.assert_unopened()
+
+    def test_closed_request_during_last_file_check_cannot_publish(self):
+        fixture = self.fixture
+        from craft_archive import transfer
+
+        original = transfer._single
+        with RequestScope() as scope:
+            def close_after_stage(path):
+                value = original(path)
+                if path == self.pending:
+                    scope.close()
+                return value
+
+            with patch.object(transfer, "_single", close_after_stage), self.assertRaises(ArchiveUnavailable):
+                fixture.producer.seal_prepared_binding(fixture.token, scope, self.prepared, self.added)
+        self.assertFalse(fixture.path.exists())
+        self.assert_unopened()
+
+    def test_exact_interrupted_link_can_be_confirmed_without_replacement(self):
+        fixture = self.fixture
+        link = os.link
+
+        def link_then_fail(source, destination):
+            link(source, destination)
+            raise OSError("synthetic response lost after link")
+
+        with patch.object(os, "link", link_then_fail), self.assertRaises(ArchiveUnavailable):
+            self.first_seal()
+        self.assert_unopened()
+        self.assertEqual(fixture.path.stat().st_nlink, 2)
+        inode = fixture.path.stat().st_ino
+        result = self.first_seal()
+        self.assertEqual(result.digest, sha256(fixture.path.read_bytes()).hexdigest())
+        self.assertEqual(fixture.path.stat().st_ino, inode)
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(fixture.path.stat().st_nlink, 1)
+
+    def test_conflicting_file_is_never_replaced_in_the_link_window(self):
+        fixture = self.fixture
+        link = os.link
+
+        def competing_link(source, destination):
+            self.write(destination, b"unrelated private file")
+            return link(source, destination)
+
+        with patch.object(os, "link", competing_link), self.assertRaises(ArchiveUnavailable):
+            self.first_seal()
+        with self.assertRaises(ArchiveUnavailable):
+            self.first_seal()
+        self.assertEqual(fixture.path.read_bytes(), b"unrelated private file")
+        self.assert_unopened()
+
+    def test_incomplete_staging_is_preserved_without_a_seal(self):
+        partial = b'{"schema":'
+        self.write(self.pending, partial)
+        with self.assertRaises(ArchiveUnavailable):
+            self.first_seal()
+        self.assertEqual(self.pending.read_bytes(), partial)
+        self.assertFalse(self.fixture.path.exists())
+        self.assert_unopened()
