@@ -1,5 +1,6 @@
 """Keep and reopen one independently attested watched inspect binding."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -55,10 +56,13 @@ def binding_original(producer, token, scope, approved):
     authority = service._authority
     realm = _realm(authority)
     path = producer._area.directory / "binding.json"
-    inserted = None
+    restored = None
 
-    try:
-        with producer._held() as check_area, service._lock:
+    # Acquire producer -> service -> Authority as usual. Keep the service
+    # lock through both context exits and publish only after the final check.
+    with ExitStack() as locks:
+        with producer._held() as check_area:
+            locks.enter_context(service._lock)
             existing = service._watched.get(assignment.key)
             with authority.pinned_with_clock() as (_, state, clock):
                 original = transfer._entry(path)
@@ -134,17 +138,9 @@ def binding_original(producer, token, scope, approved):
                                 or _read(path, approved.stamp) != encoded):
                             raise _Denied("binding")
 
-                    inserted = (assignment, label, check_original)
-                    service._watched[assignment.key] = inserted
+                    restored = (assignment, label, check_original)
                 result = WatchedBindingOriginal(sha256(raw).hexdigest(), original)
         _check_scope(scope)
+        if restored is not None:
+            service._watched[assignment.key] = restored
         return result
-    except BaseException:
-        if inserted is not None:
-            with service._lock:
-                if service._watched.get(assignment.key) is inserted:
-                    if existing is None:
-                        del service._watched[assignment.key]
-                    else:
-                        service._watched[assignment.key] = existing
-        raise

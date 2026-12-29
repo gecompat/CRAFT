@@ -1,15 +1,19 @@
 """Restart a watched binding on a persistent synthetic Authority without granting rights."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event, get_ident
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from craft_app.archive import ArchiveService, ArchiveUnavailable
@@ -261,6 +265,90 @@ class WatchedRebindTests(unittest.TestCase):
                                                   pin_completion=self.producer.pin_completion)
         self.assertTrue(result["new"])
         self.assertEqual(self.source.read_bytes(), self.raw)
+
+    def test_scope_closed_on_producer_exit_never_exposes_binding_to_competing_ack(self):
+        approval = self.seal()
+        service = self.producer._service
+        original_producer_hold = self.producer._held
+        service_lock = service._lock
+        producer_released = Event()
+        finish_restore = Event()
+        attempted_service_lock = Queue()
+        restore_scope = None
+        contender = None
+        second_token = self.rights.issue(self.owner)
+        second_producer = WatchedProducer(service, self.assignment, self.owner, self.area)
+
+        @contextmanager
+        def delayed_producer_exit():
+            with original_producer_hold() as check:
+                yield check
+            producer_released.set()
+            if not finish_restore.wait(timeout=10):
+                raise AssertionError("restore exit was not released")
+            restore_scope.close()
+
+        class ObservedLock:
+            def __enter__(self):
+                if get_ident() == contender and attempted_service_lock.empty():
+                    obtained = service_lock.acquire(blocking=False)
+                    attempted_service_lock.put(obtained)
+                    if obtained:
+                        return
+                service_lock.acquire()
+
+            def __exit__(self, *_):
+                service_lock.release()
+
+        def restore():
+            nonlocal restore_scope
+            with RequestScope() as scope:
+                restore_scope = scope
+                self.producer.restore_binding(self.token, scope, approval)
+
+        def acknowledge():
+            nonlocal contender
+            contender = get_ident()
+            with RequestScope() as scope:
+                return service.acknowledge_watched(second_token, self.assignment.key, scope, journal=self.journal,
+                                                   pin_completion=second_producer.pin_completion)
+
+        with (
+            patch.object(self.producer, "_held", delayed_producer_exit),
+            patch.object(service, "_lock", ObservedLock()),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            restoring = pool.submit(restore)
+            try:
+                self.assertTrue(producer_released.wait(timeout=10))
+                checking = pool.submit(acknowledge)
+                self.assertFalse(attempted_service_lock.get(timeout=10))
+                self.assertEqual(list(self.journal.directory.glob("intake-*.json")), [])
+            finally:
+                finish_restore.set()
+            with self.assertRaises(ArchiveUnavailable) as cancelled:
+                restoring.result(timeout=10)
+            with self.assertRaises(ArchiveUnavailable):
+                checking.result(timeout=10)
+        self.assertEqual(service.diagnostic(cancelled.exception.reference).cause, "scope")
+        self.assertFalse(service._watched)
+        self.assertEqual(list(self.journal.directory.glob("intake-*.json")), [])
+
+    def test_authority_exit_failure_does_not_publish_binding(self):
+        approval = self.seal()
+        pin = self.store.pinned_with_clock
+
+        @contextmanager
+        def failing_exit():
+            with pin() as held:
+                yield held
+            raise OSError("synthetic read transaction exit failure")
+
+        with patch.object(self.store, "pinned_with_clock", failing_exit):
+            with self.assertRaises(ArchiveUnavailable):
+                self.restore(approval)
+        self.assertFalse(self.producer._service._watched)
+        self.assertEqual(list(self.journal.directory.glob("intake-*.json")), [])
 
     def test_equal_source_bytes_with_a_different_identity_do_not_restore(self):
         approval = self.seal()
