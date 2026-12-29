@@ -245,7 +245,7 @@ class ArchiveService:
             raise _Denied("input")
         grant = self._grants(("inspect",))["inspect"]
         with self._lock:
-            self._watched[assignment.key] = (assignment, grant)
+            self._watched[assignment.key] = (assignment, grant, None)
         return grant
 
     @_unavailable

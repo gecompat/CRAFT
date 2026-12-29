@@ -30,16 +30,19 @@ def acknowledge(service, token, reference, scope, journal, pin_completion, recon
         binding = service._watched.get(reference)
         if binding is None:
             raise _Denied("binding")
-        assignment, grant = binding
+        assignment, grant, check_original = binding
 
         with service._authority.pinned_with_clock() as (_, state, clock):
             actor, _, _ = service._resolve(state, token, clock())
 
             def check_access():
                 _check_scope(scope)
+                if check_original is not None:
+                    check_original()
                 current_actor, allowed, _ = service._resolve(state, token, clock())
                 _check_scope(scope)
                 if (current_actor != actor or grant not in allowed
+                        or check_original is not None and grant not in state["grants"][actor]
                         or service._watched.get(reference) is not binding):
                     raise _Denied("access")
 

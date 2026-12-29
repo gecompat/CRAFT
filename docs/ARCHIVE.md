@@ -125,11 +125,29 @@ and completion record intact. Pass `producer.pin_completion` as the trusted
 lookup to `acknowledge_watched`. The point lookup reopens durable state after
 restart. Only the CRAFT consumer may use it for an authorized acknowledgement.
 
-The producer neither creates, restores nor extends a grant. A fresh service
-instance still needs its independently authorized current assignment and
-inspection binding. The persisted completion alone does not restore the
-process-local CRAFT binding. The source remains in place. The calling
-application supplies the actual delivery completion signal.
+The producer neither creates, restores nor extends a grant. The source
+remains in place. The calling application supplies the actual delivery
+completion signal.
+
+### Reopen an approved inspect binding
+
+For an explicitly enrolled reference, trusted setup calls
+`producer.seal_binding(token, scope)` after the current assignment and its
+direct inspect label are already authorized in the configured CRAFT
+Authority store. The producer saves one separate private original. Keep its
+returned SHA-256 and file stamp as independent trusted approval. The
+completion record alone cannot be used as approval.
+
+After a restart, reopen the same configured Authority, provisioned area
+and assignment. With a fresh user session and scope, call
+`producer.restore_binding(token, scope, approved)`. It opens the approved
+original under the producer lock and checks the exact store, owner, rule,
+source revision and original file identity. The same direct inspect label
+must still be effective. This step restores only the process-local
+assignment binding. Later requests recheck the protected original and the
+current direct right. Missing approvals, changed originals and withdrawn
+rights require separate operator review. There is no session export or
+automatic setup on a read request.
 
 ## File one confirmed PDF
 

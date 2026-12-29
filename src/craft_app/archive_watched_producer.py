@@ -130,14 +130,18 @@ class WatchedProducer:
             binding = service._watched.get(assignment.key)
             if binding is None or not assignment.matches(binding[0]):
                 raise _Denied("binding")
+            _, label, check_original = binding
             with service._authority.pinned_with_clock() as (_, state, clock):
                 def check():
                     _check_scope(scope)
                     check_area()
                     if transfer._single(assignment.source) != source_stamp:
                         raise _Denied("source_revision")
+                    if check_original is not None:
+                        check_original()
                     actor, allowed, _ = service._resolve(state, token, clock())
-                    if (actor != self._owner or binding[1] not in allowed
+                    if (actor != self._owner or label not in allowed
+                            or check_original is not None and label not in state["grants"][actor]
                             or service._watched.get(assignment.key) is not binding):
                         raise _Denied("access")
                     _check_scope(scope)
@@ -162,6 +166,22 @@ class WatchedProducer:
                 check()
         _check_scope(scope)
         return was_new
+
+    @_unavailable
+    def seal_binding(self, token, scope):
+        """Seal the already configured direct inspect label for independent approval."""
+        from .archive_watched_binding import binding_original
+
+        return binding_original(self, token, scope, None)
+
+    @_unavailable
+    def restore_binding(self, token, scope, approved):
+        """Reopen only a separately attested and still authorized local binding."""
+        from .archive_watched_binding import binding_original, WatchedBindingOriginal
+
+        if type(approved) is not WatchedBindingOriginal:
+            raise _Denied("binding")
+        binding_original(self, token, scope, approved)
 
     @contextmanager
     def pin_completion(self, reference):
