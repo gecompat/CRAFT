@@ -109,7 +109,8 @@ class WindowsSetupOwnerTests(TestCase):
         parent = Path("synthetic-parent")
         tk.simpledialog.askstring.return_value = "synthetic-selection"
         tk.messagebox.askokcancel.return_value = False
-        with patch.dict(sys.modules, {"tkinter": tk}):
+        with patch.dict(sys.modules, {"tkinter": tk}), \
+                patch.object(_preview_desktop, "gethostname", return_value="synthetic-setup-host"):
             dialogs = _preview_desktop.WindowsDialogs(install=True)
             self.assertEqual(dialogs.choose_name(parent, install=True), "synthetic-selection")
             self.assertEqual(dialogs.choose_port(1234), "synthetic-selection")
@@ -121,6 +122,7 @@ class WindowsSetupOwnerTests(TestCase):
         name_prompt = tk.simpledialog.askstring.call_args_list[0].kwargs
         self.assertIn(str(parent), name_prompt["prompt"])
         self.assertIn("on this computer", name_prompt["prompt"])
+        self.assertIn("synthetic-setup-host", name_prompt["prompt"])
         self.assertIn("after you confirm", name_prompt["prompt"])
         self.assertEqual(name_prompt["initialvalue"], "CRAFT")
         tk.messagebox.askokcancel.assert_called_once_with(
@@ -154,12 +156,14 @@ class WindowsSetupOwnerTests(TestCase):
 class LinuxFolderPromptTests(TestCase):
     def test_setup_shows_selected_location_and_a_suggested_name(self):
         dialogs = object.__new__(_preview_desktop.LinuxDialogs)
-        with patch.object(dialogs, "_entry", return_value="CRAFT") as entry:
+        with patch.object(dialogs, "_entry", return_value="CRAFT") as entry, \
+                patch.object(_preview_desktop, "gethostname", return_value="synthetic-setup-host"):
             self.assertEqual(dialogs.choose_name(Path("synthetic-parent"), install=True), "CRAFT")
         self.assertEqual(entry.call_args.args, (b"CRAFT local setup", b"New folder name", b"Use name", b"CRAFT"))
         prompt = entry.call_args.kwargs["description"].decode()
         self.assertIn("synthetic-parent", prompt)
         self.assertIn("on this computer", prompt)
+        self.assertIn("synthetic-setup-host", prompt)
         self.assertIn("after you confirm", prompt)
 
 

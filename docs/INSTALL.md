@@ -114,8 +114,8 @@ graphical browser. On WSL, the GTK session and browser must be able to reach
 the same loopback listener. The starter needs no online package source.
 
 Choose an existing parent folder on the computer running the starter. The
-next dialog shows that location and suggests `CRAFT` as the child folder
-name. If a folder with that name already exists, enter another unused name.
+next dialog shows the computer and that location, then suggests `CRAFT` as
+the child folder name. If that name already exists, enter another unused name.
 Cancel either dialog to return without opening the preview. The chosen name
 is used only for the existing read-only location check. Select **Run checks**
 to see the package, port and location results, and **Close preview** to end

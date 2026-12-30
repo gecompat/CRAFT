@@ -3,6 +3,7 @@
 import ctypes
 from contextlib import contextmanager
 from pathlib import Path
+from socket import gethostname
 import os
 import sys
 
@@ -78,7 +79,7 @@ def _folder_prompt(parent, *, install):
     purpose = ("Set up CRAFT on this computer." if install else "Check a location for CRAFT on this computer.")
     next_step = ("Setup creates the folder after you confirm the installation." if install
                  else "The preview checks the location without creating the folder.")
-    return (f"{purpose}\n\nSelected parent folder:\n{parent}\n\n"
+    return (f"{purpose}\nComputer running the starter: {gethostname()}\n\nSelected parent folder:\n{parent}\n\n"
             "Enter an unused folder name, for example CRAFT. Enter just the name.\n"
             f"{next_step}")
 
