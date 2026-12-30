@@ -13,11 +13,21 @@
 
 ## Routing and context
 
-The proposed design places two responsibilities in the CRAFT base application. A **capability router** would select skills, tools and agents for a request. A **context broker** would determine which approved information the selected integration may receive. The proposal covers bounded requests. It does not introduce an autonomous agent platform.
+The proposed design places two responsibilities in the CRAFT base application. A **capability router** would resolve a permitted capability and select an eligible provider for the request. Skills, tools and agents can offer capabilities within that routing model. A **context broker** would determine which approved information the selected integration may receive. The proposal covers bounded requests. It does not introduce an autonomous agent platform.
 
 ### Selecting a capability
 
-Each integration would register a versioned description of its capabilities, inputs, outputs, security requirements and dependencies. Discovery would first filter entries by current access and integration policy. An exact identifier would select the requested compatible version. For a request in natural language, semantic search could rank the permitted descriptions. If a requested version is unavailable, the caller should see that limitation before choosing an alternative.
+The base application owns capability routing and integration policy. The design distinguishes three levels.
+
+| Level | Responsibility |
+| --- | --- |
+| Capability | Stable identifier and versioned contract for the task, including inputs, outputs, quality and permission requirements. |
+| Provider | Implementation or adapter offering one or more compatible capabilities, with declared limits, side effects and failure behavior. |
+| Operating form and instance | Deployment and runtime of a provider, including prerequisites, authorization, readiness, on-demand availability and capacity. |
+
+Several implementations or instances can offer the same capability. Registration describes an option. Installation, data access, invocation and writes each require authorization appropriate to that action. The caller can depend on the capability contract and may specify an eligible provider when policy permits. Routing considers the source, user or tenant, protection requirements, quality, latency, cost and available hardware. Defaults, alternatives and fallbacks stay inside the same permission and transfer limits.
+
+Discovery would first filter entries by current access and integration policy. An exact identifier would select the requested compatible version. For a request in natural language, semantic search could rank the permitted descriptions. If a requested version is unavailable, the caller should see that limitation before choosing an alternative.
 
 Discovery would reveal a short description first. CRAFT would load protected instructions and detailed tool definitions only when needed and permitted. A composite capability could delegate individual steps within the original request's limits on total cost, latency and delegation depth. Each step would need its own access check and share the remaining budget. The workflow would specify whether each capability is required, recommended or optional.
 
@@ -28,6 +38,20 @@ Discovery would reveal a short description first. CRAFT would load protected ins
 | Optional | Omit the step and continue with the available results. |
 
 For example, without Knowledgebase, CRAFT could still search permitted documents and open citations. A request that specifically requires a reviewed lesson would report that the lesson cannot be checked.
+
+### Integrating providers and applications
+
+A capability can be provided by native CRAFT code, a library or SDK, an on-demand program, a worker, a service, or an external application. Select the smallest integration that meets the functional and operational need, accounting for lifecycle cost, data control and failure recovery. Suitable existing applications and their data can stay in use. CRAFT can also expose its own capabilities to authorized external clients. Independent CRAFT instances can exchange capabilities within explicitly configured trust and permission boundaries.
+
+Each integration specifies who owns originals, metadata, changes and access decisions. References preserve provenance, revision and synchronization state. For reading, writing and bidirectional exchange, enforce the source system's rights, verify identity and delegation, and apply explicit transfer and action permissions. Versioned interfaces, validation, controlled side effects and conflict handling apply to synchronization in either direction, including preventing update loops. Keep originals at the reliable source where possible and follow the owning module's retention rules for transferred originals.
+
+The design preserves fully standalone operation. CRAFT supplies the base functions needed for independent operation without requiring external applications or optional providers. An optional integration adds no operational dependency for an unrelated module. The dependency policy above governs requests that explicitly require a capability the installation lacks.
+
+### Planning execution and resources
+
+The base application owns execution policy. The execution planner would work with routing to determine when and where an eligible request runs. The resource-pool authority would admit work against actual capacity. This is a shared architecture responsibility, extending existing [model pool coordination](MODEL_POOL.md) to resource-intensive components across CRAFT where their trust and isolation requirements permit it. Reuse existing coordination mechanisms where suitable and keep one designated execution authority per resource pool. Any change to service topology requires a separate decision.
+
+The planner would consider supported resource budgets, concurrency limits, interactive and background priority, backpressure, startup and cache costs, and local or remote capacity. CRAFT may start, reuse, keep warm and release components under its lifecycle control. Independently operated applications keep control of their lifecycle. For remote providers, CRAFT controls its requests and uses only the resource controls the provider explicitly exposes. Cancellation, timeout and restart handling must preserve request permissions and account for capacity still in use.
 
 ### Continuing work across AI applications
 
