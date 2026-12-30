@@ -113,7 +113,9 @@ existing GTK 3 library. Both require a working graphical session and a local
 graphical browser. On WSL, the GTK session and browser must be able to reach
 the same loopback listener. The starter needs no online package source.
 
-Choose an existing parent folder, then enter one new folder name.
+Choose an existing parent folder on the computer running the starter. The
+next dialog shows the computer and that location, then suggests `CRAFT` as
+the child folder name. If that name already exists, enter another unused name.
 Cancel either dialog to return without opening the preview. The chosen name
 is used only for the existing read-only location check. Select **Run checks**
 to see the package, port and location results, and **Close preview** to end
@@ -156,6 +158,9 @@ the owner and access rules of the parent and the new folder. It requires
 inheritable full control for your account as the owner and allows entries
 for SYSTEM and Administrators. If the check fails, choose another private
 parent folder.
+The selected location is on the computer running local setup. After you
+choose a parent folder, confirm or replace the suggested child name. Setup
+creates the child folder only after you confirm the installation.
 Setup leaves existing permissions unchanged. On Linux choose a new folder
 under a private local directory you own, from your regular account. Keep
 the selected directory and prepared inputs under your control during setup.

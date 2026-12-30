@@ -3,6 +3,7 @@
 import ctypes
 from contextlib import contextmanager
 from pathlib import Path
+from socket import gethostname
 import os
 import sys
 
@@ -74,6 +75,15 @@ def windows_local_appdata():
     return path
 
 
+def _folder_prompt(parent, *, install):
+    purpose = ("Set up CRAFT on this computer." if install else "Check a location for CRAFT on this computer.")
+    next_step = ("Setup creates the folder after you confirm the installation." if install
+                 else "The preview checks the location without creating the folder.")
+    return (f"{purpose}\nComputer running the starter: {gethostname()}\n\nSelected parent folder:\n{parent}\n\n"
+            "Enter an unused folder name, for example CRAFT. Enter just the name.\n"
+            f"{next_step}")
+
+
 @contextmanager
 def _windows_setup_window():
     import tkinter
@@ -125,7 +135,8 @@ class WindowsDialogs:
 
             frame = ttk.Frame(window, padding=16)
             frame.grid(sticky="nsew")
-            ttk.Label(frame, text="Choose the parent folder for a new local CRAFT installation.").grid(
+            ttk.Label(frame, text="Install CRAFT on this computer. First choose an existing private parent folder.",
+                      wraplength=420).grid(
                 row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
             ttk.Button(frame, text="Cancel", command=close).grid(row=1, column=0, sticky="e", padx=(0, 8))
             ttk.Button(frame, text="Choose folder...", command=choose).grid(row=1, column=1, sticky="w")
@@ -208,11 +219,11 @@ class WindowsDialogs:
         finally:
             uninitialize()
 
-    def choose_name(self):
+    def choose_name(self, parent, *, install=False):
         from tkinter import simpledialog
 
-        return self._ask(simpledialog.askstring, "CRAFT local setup" if self._install else "CRAFT preview",
-                         prompt="Name of the new folder:")
+        return self._ask(simpledialog.askstring, "CRAFT local setup" if install else "CRAFT preview",
+                         prompt=_folder_prompt(parent, install=install), initialvalue="CRAFT")
 
 
 class LinuxDialogs:
@@ -262,13 +273,15 @@ class LinuxDialogs:
         finally:
             self._destroy(dialog)
 
-    def choose_name(self):
-        return self._entry(b"CRAFT preview", b"New folder name", b"Use name")
+    def choose_name(self, parent, *, install=False):
+        title = b"CRAFT local setup" if install else b"CRAFT preview"
+        description = _folder_prompt(parent, install=install).encode("utf-8", errors="replace")
+        return self._entry(title, b"New folder name", b"Use name", b"CRAFT", description=description)
 
     def choose_port(self, default):
         return self._entry(b"CRAFT local setup", b"Local portal port", b"Check port", str(default).encode())
 
-    def _entry(self, title, prompt, accept, initial=None):
+    def _entry(self, title, prompt, accept, initial=None, *, description=None):
         pointer, integer, string = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
         dialog = self._call("gtk_dialog_new", [], pointer)
         try:
@@ -277,6 +290,12 @@ class LinuxDialogs:
             add_button(dialog, b"Cancel", -6)
             add_button(dialog, accept, -3)
             content = self._call("gtk_dialog_get_content_area", [pointer], pointer, dialog)
+            if description is not None:
+                label = self._call("gtk_label_new", [string], pointer, description)
+                self._call("gtk_label_set_line_wrap", [pointer, integer], None, label, 1)
+                self._call("gtk_label_set_max_width_chars", [pointer, integer], None, label, 64)
+                self._call("gtk_box_pack_start", [pointer, pointer, integer, integer, ctypes.c_uint],
+                           None, content, label, 0, 0, 12)
             entry = self._call("gtk_entry_new", [], pointer)
             self._call("gtk_entry_set_placeholder_text", [pointer, string], None, entry, prompt)
             if initial is not None:
