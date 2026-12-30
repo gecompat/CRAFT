@@ -20,7 +20,9 @@ from craft_shared.documents import extract_pdf, virtual_chunks
 from craft_shared.governor import Governor
 from craft_shared.policy import Route, Limits, Policy, Step
 from craft_shared.request import RequestScope
-from .authority import SessionPolicy, identifier, identifiers, require_active_actor, resolve_session, session_window, window
+from .authority import (
+    SessionPolicy, bind_portal_mfa, identifier, identifiers, require_active_actor, resolve_session, session_window, window,
+)
 from .search import PROFILES, TopicPriority, definition_topic
 from .store import dump_snapshot, read_snapshot
 
@@ -233,7 +235,7 @@ class Rights:
         self.store.commit(version, state)
         return token
 
-    def _issue_session(self, state, actor, *, verified_factor=None, session_policy=None):
+    def _issue_session(self, state, actor, *, verified_factor=None, session_policy=None, verified_portal_mfa=None):
         if session_policy is not None and type(session_policy) is not SessionPolicy:
             raise ValueError("Invalid session policy")
         if identifier(actor) not in state.get("grants", {}):
@@ -250,12 +252,15 @@ class Rights:
                     or type(verified_factor[1]) is not int or type(factor.get("last_event")) is not int
                     or not 0 <= factor["last_event"] < verified_factor[1] < 2**63):
                 raise PermissionError("Local sign-in denied")
-            factor["last_event"] = verified_factor[1]
         token = secrets.token_urlsafe(32)
         now = self.store.now()
         ticket = {"actor": actor, "start": now, "last": now}
         if session_policy is not None:
             session_policy._write(ticket)
+        if verified_portal_mfa is not None:
+            bind_portal_mfa(state, ticket, verified_portal_mfa, activation_factor=verified_factor)
+        if verified_factor is not None:
+            factor["last_event"] = verified_factor[1]
         state.setdefault("sessions", {})[digest(token.encode())] = ticket
         return token
 

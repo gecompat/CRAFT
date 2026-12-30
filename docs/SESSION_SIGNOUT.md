@@ -63,6 +63,21 @@ and compare the returned revision with the attempted revision. Status does
 not return the invitation. To replace a confirmed but lost invitation,
 confirm a separate `issue` action against the observed revision.
 
+## Use a fully authenticated portal session
+
+A trusted portal adapter can bind the verified initial MFA event to the ticket
+in the same sign-in write. It supplies the current factor identity for the same
+account at each protected action. System operations check their exact grant and
+the current account and ticket deadlines. Password-only and remembered-browser
+tickets carry ordinary session access.
+
+For local account operations, the adapter uses the exact creation grant to
+request a one-use confirmation bound to the operation, account fields and
+reference. Invitation changes also bind their applicable revisions and
+expiration. The write consumes that confirmation in the same authority update.
+The recipient completes their existing personal activation with their own
+password and factor.
+
 ## Optional operating system proof
 
 Run the launcher directly under the everyday OS account. To opt in, link the

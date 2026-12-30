@@ -1,6 +1,7 @@
 """Local account operations for a trusted launcher using the live authority."""
 
 import json
+from math import ceil
 import re
 import secrets
 from threading import Lock
@@ -10,7 +11,7 @@ from cryptography.exceptions import InvalidKey
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from .authority import (
-    identifier, require_active_actor, resolve_session, session_window, window,
+    identifier, portal_mfa_access, require_active_actor, resolve_session, session_window, window,
 )
 from .creation_confirmation import UserCreationBinding, UserCreationChallenge, VerifiedFactorEvent
 from .departure import DepartureScope, analyze, validate_request
@@ -84,6 +85,26 @@ def _confirmation_digest(confirmation):
     if type(confirmation) is not str or not confirmation.isascii() or not 1 <= len(confirmation) <= 64:
         raise PermissionError(_USER_CREATION_DENIED)
     return digest(confirmation.encode())
+
+
+def _creation_operation(action, reference, login, display_name, revision=None, previous_revision=None, expires_at=None):
+    def opaque(value):
+        return type(value) is str and _CREATION_REFERENCE.fullmatch(value) is not None
+
+    if not opaque(reference):
+        raise ValueError("Invalid user creation reference")
+    if action in ("create", "issue"):
+        if (not opaque(revision) or revision == previous_revision or expires_at is None
+                or previous_revision is not None and (action != "issue" or not opaque(previous_revision))):
+            raise ValueError("Invalid invitation revision")
+        window(None, expires_at)
+    elif action == "revoke":
+        if revision is not None or not opaque(previous_revision) or expires_at is not None:
+            raise ValueError("Invalid invitation withdrawal")
+    elif action != "prepare" or any(value is not None for value in (revision, previous_revision, expires_at)):
+        raise ValueError("Invalid user creation operation")
+    return digest(json.dumps([action, reference, _login(login), _display_name(display_name),
+                              revision, previous_revision, expires_at], separators=(",", ":")).encode("ascii"))
 
 
 def _password(value):
@@ -278,6 +299,45 @@ class LocalAccounts:
         except (PermissionError, KeyError, TypeError, ValueError):
             raise PermissionError(_USER_CREATION_DENIED) from None
 
+    def _session_user_creation(self, state, token, scope, factor, now):
+        issuer, actor, bounds = self._user_creation_authority(state, token, scope, now)
+        try:
+            portal_mfa_access(state, token, factor, now)
+        except (KeyError, PermissionError, TypeError):
+            raise PermissionError(_USER_CREATION_DENIED) from None
+        return UserCreationBinding(issuer, actor, digest(token.encode()), "users:create", scope, factor), bounds
+
+    def check_user_creation_session(self, token, scope, *, factor):
+        """Return the remaining time on the same live creation authorization."""
+        store = self._rights.store
+        _, state = store.load()
+        now = store.now()
+        _, (_, end) = self._session_user_creation(state, token, scope, factor, now)
+        return ceil(end - now)
+
+    def confirm_user_creation_from_session(self, token, scope, login, display_name, *, factor, action, reference,
+                                           revision=None, previous_revision=None, expires_at=None):
+        """Issue one operation approval from the fully authenticated portal session."""
+        try:
+            operation = _creation_operation(action, reference, login, display_name, revision, previous_revision, expires_at)
+        except ValueError:
+            raise PermissionError(_USER_CREATION_DENIED) from None
+        confirmation = secrets.token_urlsafe(32)
+        store = self._rights.store
+
+        def issue(_version, state):
+            now = store.now()
+            binding, (_, end) = self._session_user_creation(state, token, scope, factor, now)
+            expires = min(end, now + _USER_CREATION_FRESHNESS_SECONDS)
+            ticket = state["sessions"][binding.session]
+            ticket[_USER_CREATION_CONFIRMATION] = {
+                "digest": _confirmation_digest(confirmation), "binding": list(binding),
+                "operation": operation, "window": [now, expires],
+            }
+            return confirmation, (now, expires)
+
+        return self._write_user_creation(issue)
+
     def confirm_user_creation(self, token, scope, password, factor_response):
         """Issue a one-use confirmation after fresh password and factor verification.
 
@@ -386,27 +446,40 @@ class LocalAccounts:
             "The user creation confirmation change was not saved. Check the current session before starting again."
         ) from None
 
-    def _commit_user_creation(self, token, scope, prepare, *, confirmation=None, deadline=None):
+    def _commit_user_creation(self, token, scope, prepare, *, confirmation=None, deadline=None,
+                              session_factor=None, operation=None):
         """Consume a live confirmation and publish the trusted prepared write together."""
         expected = _confirmation_digest(confirmation)
 
         def consume(version, state, issuer, actor):
-            binding, factor = self._user_creation_binding(state, token, scope, issuer, actor)
+            store = self._rights.store
+            if session_factor is None:
+                binding, factor = self._user_creation_binding(state, token, scope, issuer, actor)
+            else:
+                binding, _ = self._session_user_creation(state, token, scope, session_factor, store.now())
             ticket = state["sessions"][binding.session]
             try:
                 record = ticket[_USER_CREATION_CONFIRMATION]
-                sequence = record["event"]
-                if (record["binding"] != list(binding) or type(sequence) is not int
-                        or not 0 <= sequence <= factor["last_event"]
-                        or not secrets.compare_digest(record["digest"], expected)):
+                if record["binding"] != list(binding) or not secrets.compare_digest(record["digest"], expected):
+                    raise PermissionError()
+                if session_factor is None:
+                    sequence = record["event"]
+                    if type(sequence) is not int or not 0 <= sequence <= factor["last_event"]:
+                        raise PermissionError()
+                elif operation is None or record.get("operation") != operation:
                     raise PermissionError()
                 start, end = window(*record["window"])
-                if not start <= self._rights.store.now() < end:
+                if not start <= store.now() < end:
                     raise PermissionError()
             except (PermissionError, KeyError, TypeError, ValueError, OverflowError):
                 raise PermissionError(_USER_CREATION_DENIED) from None
             del ticket[_USER_CREATION_CONFIRMATION]
-            return prepare(version, state, issuer, actor), (start, end)
+            result = prepare(version, state, issuer, actor)
+            if session_factor is not None:
+                current, _ = self._session_user_creation(state, token, scope, session_factor, store.now())
+                if current != binding:
+                    raise PermissionError(_USER_CREATION_DENIED)
+            return result, (start, end)
 
         scoped = self._prepare_user_creation(token, scope, consume)
 
@@ -420,7 +493,7 @@ class LocalAccounts:
 
         return self._write_user_creation(bounded)
 
-    def prepare_user_account(self, token, scope, login, display_name, *, reference, confirmation=None):
+    def prepare_user_account(self, token, scope, login, display_name, *, reference, confirmation=None, session_factor=None):
         """Reserve a local login with one confirmation, without creating an account.
 
         The trusted caller supplies the exact scope and a stable, opaque operation
@@ -444,7 +517,12 @@ class LocalAccounts:
 
         def receipt():
             with store.pinned() as (_, state):
-                issuer, actor, _ = self._user_creation_authority(state, token, scope, store.now())
+                now = store.now()
+                if session_factor is None:
+                    issuer, actor, _ = self._user_creation_authority(state, token, scope, now)
+                else:
+                    creator, _ = self._session_user_creation(state, token, scope, session_factor, now)
+                    issuer, actor = creator.issuer, creator.actor
                 pending = _pending_user_creations(state)
                 if reference not in pending:
                     return None
@@ -460,8 +538,12 @@ class LocalAccounts:
             return existing
         if confirmation is None:
             raise PermissionError(_USER_CREATION_DENIED)
+        options = {}
+        if session_factor is not None:
+            options = {"session_factor": session_factor,
+                       "operation": _creation_operation("prepare", reference, name, display_name)}
         try:
-            self._commit_user_creation(token, scope, reserve, confirmation=confirmation)
+            self._commit_user_creation(token, scope, reserve, confirmation=confirmation, **options)
         except (PermissionError, RuntimeError) as write_error:
             # Only an exact current receipt can resolve a concurrent completion
             # or a lost acknowledgement. Preserve the write outcome otherwise.

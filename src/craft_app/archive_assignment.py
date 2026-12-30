@@ -77,10 +77,18 @@ class ArchiveAssignmentAdministration:
         for the same actor and purpose can read the original result. No paths, provider
         changes or new accounts are accepted.
         """
+        return self._change(token, mode, action, operation, revision, hold, confirm_only, portal_session=False)
+
+    def change_from_session(self, token, action, operation, revision, *, hold, confirm_only=False):
+        """Use the same Archive scope and CAS from a fully authenticated portal session."""
+        return self._change(token, None, action, operation, revision, hold, confirm_only, portal_session=True)
+
+    def _change(self, token, mode, action, operation, revision, hold, confirm_only, *, portal_session):
         _require(type(action) is str and action in _SCOPES and _identifier(operation, _ID)
                  and type(revision) is int and 0 <= revision < 2**63 - 1
                  and type(confirm_only) is bool and callable(hold))
-        scope, mode_digest = _SCOPES[action], _receipt(mode)
+        scope = _SCOPES[action]
+        mode_digest = None if portal_session else _receipt(mode)
         enable = action == "assign"
 
         with hold() as held:
@@ -93,12 +101,16 @@ class ArchiveAssignmentAdministration:
 
             with self._store.pinned_with_clock() as (generation, state, clock):
                 now = clock()
-                administrator, mode_end = SystemAdministration._mode_access(state, token, scope, mode_digest,
-                                                                            factor, now)
+                if portal_session:
+                    administrator, access_end = SystemAdministration._session_access(state, token, scope, factor, now)
+                else:
+                    administrator, access_end = SystemAdministration._mode_access(state, token, scope, mode_digest,
+                                                                                  factor, now)
                 grant_end = self._owner_end(state, assignment, label, now, enable)
-                end = min(bound for bound in (mode_end, assignment.valid_until, grant_end) if bound is not None)
+                end = min(bound for bound in (access_end, assignment.valid_until, grant_end) if bound is not None)
                 _require(assignment.valid_from <= now < end)
-                request = _fingerprint((administrator[:2], action, binding, revision, operation))
+                operator = administrator if portal_session else administrator[:2]
+                request = _fingerprint((operator, action, binding, revision, operation))
                 operations = state.setdefault(_OPERATIONS, {})
                 existing = operations.get(operation)
                 if existing is not None:
