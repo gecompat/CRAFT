@@ -53,6 +53,8 @@ CRAFT keeps original PDFs separate from the catalog. A hit includes the document
 
 Private source material and a lesson approved for sharing have separate permissions. Knowledgebase requires a human release decision and a valid origin for the lesson. The lookup pilot is for synthetic records. Personal files and secrets are outside the public pilot's scope. [Knowledgebase access guide](https://github.com/gecompat/CRAFT_Knowledgebase/blob/main/docs/ACCESS.md)
 
+**Planned sources and actions.** Mail is a candidate source for search alongside documents. The [routing and context plan](docs/PLAN.md#routing-and-context) describes how an AI application could pass approved context to another application. The pilot has no mail connector. Permission to search a message would grant no permission to send one.
+
 ## Operating options
 
 Start with the simulated check on a workstation. The full PDF pilot uses an isolated SQL Server setup, local OCR and a locally supplied model. A configured installation can serve the portal on the same machine or use the documented HTTPS options. Operators can use the Windows and Linux installer with approved wheels for supervised operation in a qualified test setup. MCP clients use the configured local `craft-universe` process and the same access rules as the portal. [Pilot and portal setup](docs/PILOT.md) · [Installer guide](docs/INSTALL.md)
