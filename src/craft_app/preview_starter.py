@@ -290,7 +290,7 @@ def run_bound(executable, interpreter_digest, wheelhouse, manifest, manifest_dig
         parent = dialogs.choose_install_parent() if windows_install else dialogs.choose_parent()
         if parent is None:
             return 0
-        name = dialogs.choose_name()
+        name = dialogs.choose_name(parent, install=install)
         if name is None:
             return 0
     except Exception:

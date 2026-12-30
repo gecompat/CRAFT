@@ -106,25 +106,35 @@ class WindowsSetupOwnerTests(TestCase):
 
     def test_name_port_and_confirmation_use_visible_owners_only_for_installation(self):
         tk, window, _ = self.fake_desktop()
+        parent = Path("synthetic-parent")
         tk.simpledialog.askstring.return_value = "synthetic-selection"
         tk.messagebox.askokcancel.return_value = False
         with patch.dict(sys.modules, {"tkinter": tk}):
             dialogs = _preview_desktop.WindowsDialogs(install=True)
-            self.assertEqual(dialogs.choose_name(), "synthetic-selection")
+            self.assertEqual(dialogs.choose_name(parent, install=True), "synthetic-selection")
             self.assertEqual(dialogs.choose_port(1234), "synthetic-selection")
             self.assertFalse(dialogs.confirm_install("Confirm synthetic plan"))
             dialogs.installed("Synthetic result")
         self.assertEqual(window.wait_visibility.call_count, 4)
         self.assertEqual(window.destroy.call_count, 4)
         window.withdraw.assert_not_called()
+        name_prompt = tk.simpledialog.askstring.call_args_list[0].kwargs
+        self.assertIn(str(parent), name_prompt["prompt"])
+        self.assertIn("on this computer", name_prompt["prompt"])
+        self.assertIn("after you confirm", name_prompt["prompt"])
+        self.assertEqual(name_prompt["initialvalue"], "CRAFT")
         tk.messagebox.askokcancel.assert_called_once_with(
             title="CRAFT local setup", parent=window, message="Confirm synthetic plan", default="cancel")
 
         tk, window, _ = self.fake_desktop()
         with patch.dict(sys.modules, {"tkinter": tk}):
-            _preview_desktop.WindowsDialogs().choose_name()
-        tk.simpledialog.askstring.assert_called_once_with(
-            title="CRAFT preview", parent=window, prompt="Name of the new folder:")
+            _preview_desktop.WindowsDialogs().choose_name(parent)
+        tk.simpledialog.askstring.assert_called_once()
+        preview_prompt = tk.simpledialog.askstring.call_args.kwargs
+        self.assertEqual(preview_prompt["title"], "CRAFT preview")
+        self.assertIs(preview_prompt["parent"], window)
+        self.assertIn(str(parent), preview_prompt["prompt"])
+        self.assertIn("without creating", preview_prompt["prompt"])
         window.withdraw.assert_called_once()
         window.wait_visibility.assert_not_called()
 
@@ -139,6 +149,18 @@ class WindowsSetupOwnerTests(TestCase):
         with patch.dict(sys.modules, {"tkinter": tk}):
             self.assertIsNone(_preview_desktop.WindowsDialogs(install=True).confirm_install("Synthetic plan"))
         window.destroy.assert_called_once()
+
+
+class LinuxFolderPromptTests(TestCase):
+    def test_setup_shows_selected_location_and_a_suggested_name(self):
+        dialogs = object.__new__(_preview_desktop.LinuxDialogs)
+        with patch.object(dialogs, "_entry", return_value="CRAFT") as entry:
+            self.assertEqual(dialogs.choose_name(Path("synthetic-parent"), install=True), "CRAFT")
+        self.assertEqual(entry.call_args.args, (b"CRAFT local setup", b"New folder name", b"Use name", b"CRAFT"))
+        prompt = entry.call_args.kwargs["description"].decode()
+        self.assertIn("synthetic-parent", prompt)
+        self.assertIn("on this computer", prompt)
+        self.assertIn("after you confirm", prompt)
 
 
 def create_windows_fixture(path, *, other_users=False):
