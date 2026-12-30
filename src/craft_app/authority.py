@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 from math import isfinite
 
 
@@ -9,6 +10,8 @@ SESSION_IDLE_SECONDS = 900
 SESSION_MAX_SECONDS = 28800
 _SESSION_POLICY_FIELD = "session_policy"
 NORMAL_SESSION_SETTINGS = "normal_session_settings"
+PORTAL_FULL_MFA = "portal_full_mfa"
+_PORTAL_MFA_EVENTS = "portal_mfa_events"
 
 
 @dataclass(frozen=True)
@@ -119,4 +122,49 @@ def resolve_session(state, token, now):
             allowed.clear()
         return actor, allowed, identifier(state["issuer"]), state["revision"]
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        raise PermissionError() from None
+
+
+def _credential_pin(account):
+    return sha256(json.dumps([account["login"], account["password"]], sort_keys=True).encode("ascii")).hexdigest()
+
+
+def bind_portal_mfa(state, ticket, verified, *, activation_factor):
+    """Bind the trusted sign-in adapter's already consumed event to a new ticket."""
+    try:
+        if type(verified) is not tuple or len(verified) != 4:
+            raise PermissionError()
+        issuer, actor, factor, sequence = verified
+        account = state["local_accounts"][ticket["actor"]]
+        if (issuer != state["issuer"] or actor != ticket["actor"] or account.get("admin_only")
+                or not 1 <= len(identifier(factor)) <= 128 or not factor.isprintable()
+                or type(sequence) is not int or not 0 <= sequence < 2**63
+                or activation_factor is not None and activation_factor != (factor, sequence)):
+            raise PermissionError()
+        events = state.get(_PORTAL_MFA_EVENTS, {}).get(actor, {})
+        if sequence <= events.get(factor, -1):
+            raise PermissionError()
+        proof = {
+            "issuer": issuer, "actor": actor, "factor": factor, "credential": _credential_pin(account),
+            "activation": activation_factor is not None,
+        }
+        state.setdefault(_PORTAL_MFA_EVENTS, {}).setdefault(actor, {})[factor] = sequence
+        ticket[PORTAL_FULL_MFA] = proof
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise PermissionError("Full portal sign-in denied") from None
+
+
+def portal_mfa_access(state, token, factor, now):
+    """Check the exact live ticket and current credential under the caller's authority."""
+    try:
+        actor, _, issuer, _ = resolve_session(state, token, now)
+        ticket = state["sessions"][sha256(token.encode()).hexdigest()]
+        proof = ticket[PORTAL_FULL_MFA]
+        account = state["local_accounts"][actor]
+        if (account.get("admin_only") or "remembered_browser" in ticket or type(factor) is not str
+                or (proof["issuer"], proof["actor"], proof["factor"]) != (issuer, actor, factor)
+                or proof["credential"] != _credential_pin(account)
+                or proof["activation"] and account.get("activation_factor", {}).get("id") != factor):
+            raise PermissionError()
+    except (AttributeError, KeyError, TypeError, ValueError):
         raise PermissionError() from None

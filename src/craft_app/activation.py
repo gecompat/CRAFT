@@ -1,13 +1,13 @@
 """Personal, single-use enrollment in a live local authority."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import wraps
 import secrets
 from uuid import uuid4
 
 from .accounts import (
-    _CREATION_REFERENCE, _creation_scope, _credential, _display_name, _login,
+    _CREATION_REFERENCE, _creation_operation, _creation_scope, _credential, _display_name, _login,
     _password, _pending_user_creations, _reserve_user_login, UserCreationWriteNotApplied,
     UserCreationWriteUnconfirmed,
 )
@@ -144,7 +144,7 @@ class FirstActivation:
 
     @_neutral
     def issue(self, token, scope, login, display_name, *, reference, confirmation, expires_at,
-              revision=None, previous_revision=_UNSPECIFIED):
+              revision=None, previous_revision=_UNSPECIFIED, session_factor=None):
         """Return the sole private copy, invalidating any earlier invitation.
 
         The trusted adapter supplies a fresh, random revision per attempt and
@@ -153,11 +153,11 @@ class FirstActivation:
         """
         return self._change(token, scope, login, display_name, reference, confirmation,
                             revoke=False, expires_at=expires_at, previous_revision=previous_revision,
-                            revision=uuid4().hex if revision is None else _opaque(revision))
+                            revision=uuid4().hex if revision is None else _opaque(revision), session_factor=session_factor)
 
     @_neutral
     def prepare_and_issue(self, token, scope, login, display_name, *, reference, confirmation,
-                          expires_at, revision):
+                          expires_at, revision, session_factor=None):
         """Reserve an unused login and issue its first invitation with one confirmation.
 
         Keep the attempt's reference and revision before calling. On an uncertain
@@ -165,23 +165,33 @@ class FirstActivation:
         """
         return self._change(token, scope, login, display_name, _opaque(reference), confirmation,
                             revoke=False, expires_at=expires_at, previous_revision=None,
-                            revision=_opaque(revision), reserve=True)
+                            revision=_opaque(revision), reserve=True, session_factor=session_factor)
 
     @_neutral
     def revoke(self, token, scope, login, display_name, *, reference, confirmation,
-               previous_revision=_UNSPECIFIED):
+               previous_revision=_UNSPECIFIED, session_factor=None):
         return self._change(token, scope, login, display_name, reference, confirmation,
-                            revoke=True, expires_at=None, previous_revision=previous_revision)
+                            revoke=True, expires_at=None, previous_revision=previous_revision,
+                            session_factor=session_factor)
 
     def _change(self, token, scope, login, display_name, reference, confirmation, *, revoke, expires_at,
-                previous_revision, revision=None, reserve=False):
-        with _write_pin(self._admin(token)) as admin_end:
+                previous_revision, revision=None, reserve=False, session_factor=None):
+        options = {}
+        if session_factor is None:
+            pin = self._admin(token)
+        else:
+            pin = nullcontext()
+            action = "revoke" if revoke else "create" if reserve else "issue"
+            operation = _creation_operation(action, reference, login, display_name, revision, previous_revision, expires_at)
+            options = {"session_factor": session_factor, "operation": operation}
+
+        with _write_pin(pin) as admin_end:
             now = self._store.now()
-            deadline = _deadline(now, admin_end)
+            deadline = _deadline(now, admin_end) if session_factor is None else None
             if not revoke:
                 if _deadline(now, expires_at) > now + 86400:
                     raise PermissionError()
-                deadline = min(deadline, expires_at)
+                deadline = expires_at if deadline is None else min(deadline, expires_at)
                 invitation = secrets.token_urlsafe(32)
 
             def change(_version, state, issuer, actor):
@@ -211,18 +221,23 @@ class FirstActivation:
                     return {"reference": reference, "status": "invited", "revision": revision, "expires_at": end}
 
             result = self._accounts._commit_user_creation(token, scope, change, confirmation=confirmation,
-                                                           deadline=deadline)
+                                                            deadline=deadline, **options)
             if reserve:
                 return {**result, "invitation": invitation}
             return {"reference": reference, "status": "revoked"} if revoke else invitation
 
     @_neutral
-    def status(self, token, scope, login, display_name, *, reference):
+    def status(self, token, scope, login, display_name, *, reference, session_factor=None):
         """Resolve uncertain acknowledgements without replaying or disclosing a secret."""
-        with self._admin(token) as end, self._store.pinned() as (_, state):
+        pin = self._admin(token) if session_factor is None else nullcontext()
+        with pin as end, self._store.pinned() as (_, state):
             now = self._store.now()
-            _deadline(now, end)
-            issuer, actor, _ = self._accounts._user_creation_authority(state, token, scope, now)
+            if session_factor is None:
+                _deadline(now, end)
+                issuer, actor, _ = self._accounts._user_creation_authority(state, token, scope, now)
+            else:
+                binding, _ = self._accounts._session_user_creation(state, token, scope, session_factor, now)
+                issuer, actor = binding.issuer, binding.actor
             record = _entry(state, reference, _binding(issuer, actor, scope, login, display_name))
             status = record["status"] if record else "pending"
             if status == "invited" and not record["window"][0] <= now < record["window"][1]:

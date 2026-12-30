@@ -14,7 +14,7 @@ import secrets
 
 from .accounts import _authenticated, _password
 from .authority import (NORMAL_SESSION_SETTINGS, SessionPolicy, configured_session_policy, identifier,
-                        require_active_actor, resolve_session, session_window, window)
+                        portal_mfa_access, require_active_actor, resolve_session, session_window, window)
 from .service import _authority, digest
 from .store import CommitNotApplied, CommitOutcomeUnknown, CommitWindowClosed, StaleGeneration
 
@@ -247,6 +247,36 @@ class SystemAdministration:
         _, state = self._store.load()
         return self._remaining(state, token, scope, expected, factor, self._store.now())
 
+    @classmethod
+    def _session_access(cls, state, token, scope, factor, now):
+        binding, _, _, end = cls._access(state, token, scope, now)
+        try:
+            portal_mfa_access(state, token, factor, now)
+        except PermissionError:
+            raise PermissionError(_DENIED) from None
+        return binding, end
+
+    def check_session(self, token, scope, *, factor):
+        """Check an exact scope on the live, fully authenticated portal ticket."""
+        scope, factor = _named(scope), _factor(factor)
+        _, state = self._store.load()
+        now = self._store.now()
+        _, end = self._session_access(state, token, scope, factor, now)
+        return math.ceil(end - now)
+
+    @contextmanager
+    def guard_session(self, token, scope, *, factor):
+        """Pin the exact portal authority while a short, separate store action runs."""
+        scope, factor = _named(scope), _factor(factor)
+        with self._store.pinned() as (_, state):
+            def recheck():
+                now = self._store.now()
+                _, end = self._session_access(state, token, scope, factor, now)
+                return math.ceil(end - now)
+
+            recheck()
+            yield recheck
+
     def session_settings(self, default):
         """Read both active values and their policy revision from one snapshot."""
         _, state = self._store.load()
@@ -256,19 +286,32 @@ class SystemAdministration:
 
     def change_session_settings(self, token, mode, *, factor, operation, revision, policy, confirm_only=False):
         """Commit one policy pair and its receipt under the current exact admin scope."""
+        def access(state, now):
+            return self._mode_access(state, token, SESSION_SETTINGS_SCOPE, _receipt(mode), _factor(factor), now)
+
+        return self._change_session_settings(access, operation, revision, policy, confirm_only, portal_session=False)
+
+    def change_session_settings_from_session(self, token, *, factor, operation, revision, policy, confirm_only=False):
+        """Use the current portal session with the existing policy CAS and receipt."""
+        def access(state, now):
+            return self._session_access(state, token, SESSION_SETTINGS_SCOPE, _factor(factor), now)
+
+        return self._change_session_settings(access, operation, revision, policy, confirm_only, portal_session=True)
+
+    def _change_session_settings(self, access, operation, revision, policy, confirm_only, *, portal_session):
         if (type(operation) is not str or _OPERATION.fullmatch(operation) is None or operation == "0" * 32
                 or type(revision) is not int or not 0 <= revision < _MAX_REVISION
                 or type(policy) is not SessionPolicy or type(confirm_only) is not bool):
             raise ValueError("Invalid session settings request")
-        expected, factor = _receipt(mode), _factor(factor)
         with self._store.pinned_with_clock() as (generation, state, clock):
             now = clock()
-            binding, end = self._mode_access(state, token, SESSION_SETTINGS_SCOPE, expected, factor, now)
+            binding, end = access(state, now)
             current = state.get(NORMAL_SESSION_SETTINGS, {})
             operations = current.get("operations", {})
             owner_operation = [*binding[:2], operation]
             key = digest(json.dumps(owner_operation, separators=(",", ":")).encode())
-            request = digest(json.dumps([*owner_operation, revision, policy.idle_seconds,
+            authorization = [binding[2]] if portal_session else []
+            request = digest(json.dumps([*owner_operation, *authorization, revision, policy.idle_seconds,
                                          policy.max_seconds], separators=(",", ":")).encode())
             receipt = {"operation": operation, "revision": revision + 1, "receipt": request}
             if key in operations:
