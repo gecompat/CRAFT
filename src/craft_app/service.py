@@ -23,7 +23,7 @@ from craft_shared.request import RequestScope
 from .authority import (
     SessionPolicy, bind_portal_mfa, identifier, identifiers, require_active_actor, resolve_session, session_window, window,
 )
-from .search import PROFILES, TopicPriority, definition_topic
+from .search import PROFILES, SearchSource, TopicPriority, definition_topic
 from .store import dump_snapshot, read_snapshot
 
 
@@ -472,20 +472,26 @@ class Catalog:
 
     @measured
     @admitted
-    def search(self, token, query, mode="hybrid", *, touch_activity=True):
-        return self._search(token, query, mode, kind="interactive", touch_activity=touch_activity)
+    def search(self, token, query, mode="hybrid", *, touch_activity=True,
+               required_source: SearchSource | None = None):
+        if required_source is not None and touch_activity is not False:
+            raise ValueError("Confirm activity separately for a source-bound search")
+        return self._search(token, query, mode, kind="interactive", touch_activity=touch_activity,
+                            required_source=required_source)
 
     def _followup_search(self, token, query, budget):
         with _measure(self, "search_followup", budget.scope), self.db._traffic():
             budget.remaining()
             return self._search(token, query, "hybrid", kind="background", budget=budget)
 
-    def _search(self, token, query, mode, *, kind, budget=None, touch_activity=True):
+    def _search(self, token, query, mode, *, kind, budget=None, touch_activity=True, required_source=None):
         if mode not in ("exact", "semantic", "hybrid") or not query.strip() or len(query) > 1024:
             raise ValueError("Invalid search")
         topic = definition_topic(query) if mode == "semantic" else None
         with self.db.request(self.rights.store, token, action="search", query=query,
                              fulltext=mode == "hybrid", touch_activity=touch_activity) as request:
+            if required_source is not None:
+                request.require_search_source(required_source)
             self.checkpoint("after_scope")
             profiles = set(request.profiles)
             selected = profiles & self.available & self.allowed_profiles

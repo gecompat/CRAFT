@@ -39,6 +39,15 @@ class TopicPriority(IntEnum):
     PHRASE = 2
 
 
+class SearchSource(NamedTuple):
+    """Source and authority revision captured by a trusted search caller."""
+
+    document: str
+    revision: str
+    issuer: str
+    authority_revision: int
+
+
 class DefinitionTopic(NamedTuple):
     phrases: tuple[str, ...]
     word_groups: tuple[tuple[str, ...], ...]
@@ -116,6 +125,15 @@ class Request:
         if not set(anchors) <= self._issued:
             raise PermissionError()
 
+    def require_search_source(self, source: SearchSource):
+        self._check("search")
+        if (type(source) is not SearchSource
+                or type(source.authority_revision) is not int
+                or type(source.document) is not str or type(source.revision) is not str
+                or (source.issuer, source.authority_revision) != (self.issuer, self.revision)
+                or not self._has_search_source(source.document, source.revision)):
+            raise PermissionError("Request unavailable")
+
     def _semantic_query(self, profile, question):
         self._check("search")
         expected = PROFILES.get(profile)
@@ -161,6 +179,10 @@ class MemoryRequest(Request):
                     raise ValueError("Ambiguous page")
                 self.pages[anchor] = (label, item, page)
                 self._spaces.setdefault(item["profile"], set()).add(page["embedding"]["profile"])
+
+    def _has_search_source(self, document, revision):
+        return any(label == document and item["revision"] == revision
+                   for label, item, _ in self.pages.values())
 
     def exact(self):
         from craft_shared.documents import contains_phrase
@@ -273,6 +295,16 @@ class SqlRequest(Request):
 
     def transaction_count(self):
         return self._rows("SELECT @@TRANCOUNT")[0][0]
+
+    def _has_search_source(self, document, revision):
+        return bool(self._rows("""
+            DECLARE @document nvarchar(max)=%s, @revision nvarchar(max)=%s;
+            SELECT TOP (1) 1 FROM #Pages
+            WHERE document COLLATE Latin1_General_100_BIN2=@document
+              AND DATALENGTH(document)=DATALENGTH(@document)
+              AND revision COLLATE Latin1_General_100_BIN2=@revision
+              AND DATALENGTH(revision)=DATALENGTH(@revision);
+        """, (document, revision)))
 
     def exact(self):
         self._check("search")

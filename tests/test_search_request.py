@@ -8,7 +8,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from craft_app.mcp import InvalidArguments, invoke
-from craft_app.search import definition_topic
+from craft_app.search import SearchSource, definition_topic
 from craft_app.service import Catalog, PROFILES, Rights
 from craft_app.sql_search import PROJECT, needle, phrase, project
 from craft_app.store import Store
@@ -305,7 +305,71 @@ def _definition_relevance(case, catalog, authority, *, term="rockfall", hybrid=F
     catalog.commit(generation, previous)
 
 
+def _conditional_search(case, store, authority, *, catalog_store=None):
+    reader = Rights(authority)
+    labels = ["conditional-source", "conditional-other"]
+    reader.change("conditional-reader", labels)
+    token = reader.issue("conditional-reader")
+    generation, snapshot = store.load()
+    items = snapshot.get("items", {}) | {
+        labels[0]: _document("conditional-source", 1, True),
+        labels[1]: _document("conditional-other", 1, True),
+    }
+    generation = store.commit(generation, snapshot | {"items": items})
+    with TemporaryDirectory() as directory:
+        catalog = Catalog(catalog_store if catalog_store is not None else store, reader, directory)
+        with catalog.db.request(authority, token, action="knowledge") as read:
+            case.assertIsNotNone(read.source(labels[0], "v1"))
+            binding = SearchSource(labels[0], "v1", read.issuer, read.revision)
+
+        def exact(source=binding):
+            return catalog.search(token, "alpha", "exact", touch_activity=False,
+                                  required_source=source)["hits"]
+
+        with case.assertRaisesRegex(ValueError, "Confirm activity separately"):
+            catalog.search(token, "alpha", "exact", required_source=binding)
+        case.assertEqual(exact(), exact(None))
+        case.assertEqual({hit["document"] for hit in exact()}, set(labels))
+        for invalid in (binding._replace(document="Conditional-source"),
+                        binding._replace(document=labels[0] + " "),
+                        binding._replace(revision="v1 "),
+                        binding._replace(issuer="other"),
+                        dict(binding._asdict())):
+            with case.assertRaisesRegex(PermissionError, "^Request unavailable$"):
+                exact(invalid)
+
+        def withdraw(phase):
+            if phase == "after_scope":
+                reader.change("conditional-reader", [labels[1]])
+
+        catalog.checkpoint = withdraw
+        case.assertEqual({hit["document"] for hit in exact()}, set(labels))
+        catalog.checkpoint = lambda _: None
+        with case.assertRaisesRegex(PermissionError, "^Request unavailable$"):
+            exact()
+        case.assertEqual({hit["document"] for hit in exact(None)}, {labels[1]})
+        with catalog.db.request(authority, token, action="knowledge") as read:
+            unavailable = binding._replace(authority_revision=read.revision)
+        for invalid in (unavailable, unavailable._replace(document="conditional-missing")):
+            with case.assertRaisesRegex(PermissionError, "^Request unavailable$"):
+                exact(invalid)
+
+        reader.change("conditional-reader", labels)
+        with catalog.db.request(authority, token, action="knowledge") as read:
+            current = binding._replace(authority_revision=read.revision)
+        case.assertEqual({hit["document"] for hit in exact(current)}, set(labels))
+        items[labels[0]]["revision"] = "v2"
+        generation = store.commit(generation, snapshot | {"items": items})
+        with case.assertRaisesRegex(PermissionError, "^Request unavailable$"):
+            exact(current)
+        case.assertEqual({hit["document"] for hit in exact(current._replace(revision="v2"))}, set(labels))
+    store.commit(generation, snapshot)
+
+
 class RequestTests(TestCase):
+    def test_conditional_search_checks_the_source_in_its_own_request(self):
+        _conditional_search(self, Store(), Store())
+
     def test_memory_contract(self):
         _contract(self, Store(), Store(), sql=False)
 
@@ -398,6 +462,7 @@ def exercise_sql(connect_catalog, connect_authority):
     _contract(case, catalog, authority, sql=True)
     _activity_contract(case, catalog, authority)
     _search_relevance(case, catalog, authority)
+    _conditional_search(case, catalog, authority)
     _definition_relevance(case, catalog, authority, hybrid=True)
     _definition_relevance(case, catalog, authority, term="rock-fall")
     rights = Rights(authority)

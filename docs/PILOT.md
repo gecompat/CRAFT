@@ -40,6 +40,12 @@ Check that `request_scope` and `live_channels` both report `passed`. When a gran
 
 After the run, remove the disposable environment, temporary package builds and any model copies created only for this check. Retain the report only if needed and safe to share. See [search and recovery](RECOVERY.md) for the limits of the result.
 
+### Conditional search for trusted callers
+
+`Catalog.search(..., touch_activity=False, required_source=SearchSource(document, revision, issuer, authority_revision))` lets an application require a previously selected source before using a query derived from it. CRAFT checks the source, authority issuer and authority revision inside the same authorized read context used to rank results. The source must have a readable indexed page at that revision. Results can still include other documents in the authorized catalog. Missing, stale and unreadable sources produce the same denial. Record user activity through the caller's confirmed-activity path after success.
+
+The trusted application obtains the binding from an earlier authorized request. It must separately bind the selection to the user's session and input, obtain any required confirmation and handle expiration or replay. This argument is for in-process callers. The existing browser and MCP search inputs do not accept it.
+
 ## Start the configured portal
 
 The configured portal and MCP session accept `CRAFT_MODEL_POOL=distributed` for one model pool shared through the verified authority database. Follow the [model pool setup and cutover](MODEL_POOL.md) before selecting it. The PDF pilot uses the default legacy pool in its disposable database.
